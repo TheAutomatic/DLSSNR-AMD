@@ -671,7 +671,8 @@ bool Device::create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height,
                      (d3d11_keyed_handover() ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED);
     ID3D11Texture2D* texture = nullptr;
     HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
-    if (FAILED(hr) && (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) {
+    if (FAILED(hr) && (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && external_ok(vk, base, type, &dedicated)) {
+        storage = false;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         hr = device->CreateTexture2D(&desc, nullptr, &texture);
     }

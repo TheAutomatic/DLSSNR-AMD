@@ -242,11 +242,12 @@ struct State {
     std::mutex m;                                          // lists' map, frame, retired
     std::unordered_map<void*, List> lists;                 // never erased (threads keep pointers to the entries)
     std::vector<Rec> frame;                                // the executed lists' writes, in the GPU's order
-    struct Retired { ID3D12Resource* r; uint32_t presents; ULONGLONG ms; };
-    std::vector<Retired> retired;                          // earlier copies' images, released after >= 64 Presents and >= 2 s
+    struct Retired { ID3D12Resource* r; uint32_t presents; ULONGLONG ms; nr::gpu::Uses uses; };
+    std::vector<Retired> retired;                          // earlier copies' images, released after >= 64 Presents, >= 2 s, and tracked GPU uses
     uint64_t presents = 0;
     std::atomic<ULONGLONG> last_present_ms{0};
     ID3D12Device* hudless_device = nullptr;                // caller device pointer that created g.hudless (comparison only)
+    nr::gpu::Uses hudless_uses;                            // command lists that wrote/read g.hudless (under g.m)
     bool device_hooked = false, lists_hooked = false, late = false;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     // the chain capture (chain_m: the copies' images, the picked and refused images, the check's state)
@@ -348,21 +349,38 @@ void transition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_
     l->ResourceBarrier(1, &x);
 }
 
+void touch_use(nr::gpu::Uses& uses, const nr::gpu::Ticket& ticket) {
+    uses.tickets.erase(std::remove_if(uses.tickets.begin(), uses.tickets.end(),
+                                      [](const nr::gpu::Ticket& t) { return !t || t->ready(); }),
+                       uses.tickets.end());
+    if (ticket && std::find(uses.tickets.begin(), uses.tickets.end(), ticket) == uses.tickets.end())
+        uses.tickets.push_back(ticket);
+}
+
 // A write of `kind` on back buffer `b` in `cl` (`state`: what the game has it in for that write): first the copy, where
 // an overlay follows a scene write or opens the list.
 void write(ID3D12GraphicsCommandList* cl, List& s, uint64_t b, uint8_t kind, D3D12_RESOURCE_STATES state) {
     if (kind == kOverlay && s.last != kOverlay) {
-        ID3D12Resource* h = g.hudless.load(std::memory_order_acquire);
-        if (h && !s.in_pass && g.copies.fetch_add(1, std::memory_order_relaxed) < nr::hudcap::kMaxCopies) {
-            ++t_own;
-            ID3D12Resource* back = reinterpret_cast<ID3D12Resource*>(b);
-            transition(cl, back, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            transition(cl, h, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-            cl->CopyResource(h, back);
-            transition(cl, h, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            transition(cl, back, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
-            --t_own;
-            s.recs.push_back({kCopy, b, reinterpret_cast<uint64_t>(h)});
+        if (!s.in_pass && g.hudless.load(std::memory_order_acquire) &&
+            g.copies.fetch_add(1, std::memory_order_relaxed) < nr::hudcap::kMaxCopies) {
+            const nr::gpu::Ticket tk = d3d12_recording(cl);
+            ID3D12Resource* h = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(g.m);
+                h = g.hudless.load(std::memory_order_relaxed);
+                if (h) touch_use(g.hudless_uses, tk);
+            }
+            if (h) {
+                ++t_own;
+                ID3D12Resource* back = reinterpret_cast<ID3D12Resource*>(b);
+                transition(cl, back, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(cl, h, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                cl->CopyResource(h, back);
+                transition(cl, h, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                transition(cl, back, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+                --t_own;
+                s.recs.push_back({kCopy, b, reinterpret_cast<uint64_t>(h)});
+            }
         }
     }
     if (s.recs.size() >= nr::hudcap::kMaxRecs) {   // never executed: kept short, the frame not trusted
@@ -1474,7 +1492,7 @@ bool same_resource_device(ID3D12Resource* res, ID3D12Device* created_with, ID3D1
     return !back_checked_unwrapped && created_with && created_with == device;
 }
 
-// Sweep g.retired once at least 64 Presents and 2 s have elapsed; release COM objects outside g.m.
+// Sweep g.retired once at least 64 Presents, 2 s, and tracked GPU uses have completed; release COM objects outside g.m.
 void sweep_retired(bool from_present) {
     const ULONGLONG now = GetTickCount64();
     if (from_present) {
@@ -1491,7 +1509,7 @@ void sweep_retired(bool from_present) {
         if (g.retired.empty()) return;
         g.retired.erase(std::remove_if(g.retired.begin(), g.retired.end(), [&](State::Retired& e) {
             if (e.presents) --e.presents;
-            if (e.presents || now < e.ms) return false;
+            if (e.presents || now < e.ms || !e.uses.ready()) return false;
             if (e.r) drop.push_back(e.r);
             return true;
         }), g.retired.end());
@@ -1505,10 +1523,11 @@ bool ensure_hudless(ID3D12Device* device, ID3D12Resource* back, DXGI_FORMAT form
         const D3D12_RESOURCE_DESC d = cur->GetDesc();
         const bool same = same_resource_device(cur, g.hudless_device, device, back);
         if (same && d.Width == w && d.Height == h && d.Format == format) return true;
+        std::lock_guard<std::mutex> lk(g.m);
         g.hudless.store(nullptr, std::memory_order_release);
         g.hudless_device = nullptr;
-        std::lock_guard<std::mutex> lk(g.m);
-        g.retired.push_back({cur, 64u, GetTickCount64() + 2000});
+        g.retired.push_back({cur, 64u, GetTickCount64() + 2000, std::move(g.hudless_uses)});
+        g.hudless_uses = {};
     }
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1522,8 +1541,12 @@ bool ensure_hudless(ID3D12Device* device, ID3D12Resource* back, DXGI_FORMAT form
         log("[nr] HUD FIX capture: its image (format %u, %ux%u) could not be made", unsigned(format), w, h);
         return false;
     }
-    g.hudless_device = device;
-    g.hudless.store(r, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(g.m);
+        g.hudless_device = device;
+        g.hudless_uses = {};
+        g.hudless.store(r, std::memory_order_release);
+    }
     return true;
 }
 
@@ -1618,6 +1641,7 @@ struct FgState {
     std::mutex m;
     ID3D12Resource* copy = nullptr;   // ours
     ID3D12Device* copy_device = nullptr;   // caller device pointer that created copy (comparison only)
+    nr::gpu::Uses copy_uses;               // command lists that wrote/read copy (under gf.m)
     uint32_t w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     // the last hand-over
@@ -1679,6 +1703,8 @@ void fg_note(void* caller, ID3D12Resource* r, D3D12_RESOURCE_STATES state, ID3D1
         if (!t_in_present && hudless) gf.offered_ms.store(GetTickCount64());   // (HUD FIX's method: HUD-less ones)
         return;
     }
+    const bool will_copy = list && reinterpret_cast<uintptr_t>(list) > 0xFFFF && gf.list_copies.load();
+    const nr::gpu::Ticket list_tk = will_copy ? d3d12_recording(list) : nr::gpu::Ticket{};
     std::lock_guard<std::mutex> lk(gf.m);
     // The declared HUD-less source and the interpolation's presentColor can be different textures (e.g.
     // after a menu changes the render path). A same-frame unlabelled presentColor must not downgrade it.
@@ -1715,7 +1741,8 @@ void fg_note(void* caller, ID3D12Resource* r, D3D12_RESOURCE_STATES state, ID3D1
     gf.hudless = hudless;
     gf.copied = false;
     gf.refused.clear();
-    if (list && reinterpret_cast<uintptr_t>(list) > 0xFFFF && gf.list_copies.load()) {   // copied now, on the game's list (XeSS-FG's fake list: 1)
+    if (will_copy) {   // copied now, on the game's list (XeSS-FG's fake list: 1)
+        touch_use(gf.copy_uses, list_tk);
         ++t_own;
         transition(list, r, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transition(list, gf.copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2868,8 +2895,28 @@ nr::gpu::Ticket d3d12_recording(ID3D12GraphicsCommandList* list) {
 void d3d12_executed(unsigned count, ID3D12CommandList* const* lists, ID3D12CommandQueue* queue) { executed(count, lists, queue); }
 
 void d3d12_use_chain(const Frame& frame) {
-    if (frame.chain_keep) std::static_pointer_cast<ChainSnapshot>(frame.chain_keep)->touch(nr::gpu::current());
-    if (frame.fg.ui_keep) std::static_pointer_cast<ChainSnapshot>(frame.fg.ui_keep)->touch(nr::gpu::current());
+    const nr::gpu::Ticket cur = nr::gpu::current();
+    if (frame.chain_keep) std::static_pointer_cast<ChainSnapshot>(frame.chain_keep)->touch(cur);
+    if (frame.fg.ui_keep) std::static_pointer_cast<ChainSnapshot>(frame.fg.ui_keep)->touch(cur);
+    if (cur && frame.hudless) {
+        std::lock_guard<std::mutex> lk(g.m);
+        if (g.hudless.load(std::memory_order_relaxed) == frame.hudless) {
+            touch_use(g.hudless_uses, cur);
+        } else {
+            for (auto& e : g.retired)
+                if (e.r == frame.hudless) { touch_use(e.uses, cur); break; }
+        }
+    }
+    if (cur && frame.fg.copy) {
+        std::lock_guard<std::mutex> lk(gf.m);
+        if (gf.copy == frame.fg.copy) {
+            touch_use(gf.copy_uses, cur);
+        } else {
+            std::lock_guard<std::mutex> lk2(g.m);
+            for (auto& e : g.retired)
+                if (e.r == frame.fg.copy) { touch_use(e.uses, cur); break; }
+        }
+    }
 }
 
 void chain_checked(uint64_t image, uint32_t hud, uint32_t total) {
@@ -3076,7 +3123,8 @@ Frame d3d12_present(ID3D12Device* device, IDXGISwapChain* sc, ID3D12CommandQueue
             if (!gf.copy || other_device || gf.w != w || gf.h != h || gf.format != format) {
                 if (gf.copy) {
                     std::lock_guard<std::mutex> lk2(g.m);
-                    g.retired.push_back({gf.copy, 64u, GetTickCount64() + 2000});
+                    g.retired.push_back({gf.copy, 64u, GetTickCount64() + 2000, std::move(gf.copy_uses)});
+                    gf.copy_uses = {};
                     gf.copy = nullptr;
                     gf.copy_device = nullptr;
                 }
