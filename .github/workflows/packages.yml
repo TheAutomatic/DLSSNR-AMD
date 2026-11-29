@@ -43,8 +43,34 @@ jobs:
 
       - name: Install build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build mingw-w64 g++-multilib python3 p7zip-full
+          pkgs=(cmake ninja-build mingw-w64 g++-multilib python3 p7zip-full)
+          mirrors=(
+            "http://azure.archive.ubuntu.com/ubuntu/"
+            "http://archive.ubuntu.com/ubuntu/"
+            "http://us.archive.ubuntu.com/ubuntu/"
+            "https://mirror.math.princeton.edu/pub/ubuntu/"
+          )
+          installed=0
+          for m in "${mirrors[@]}"; do
+            if ! curl -fsSI -4 --max-time 4 "${m}dists/noble/InRelease" >/dev/null 2>&1; then
+              echo "Skipping unreachable mirror: $m"
+              continue
+            fi
+            echo "Using Ubuntu mirror: $m"
+            if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+              printf '%s\n' "$m" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            fi
+            if sudo DEBIAN_FRONTEND=noninteractive timeout 120 apt-get \
+                 -o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update && \
+               sudo DEBIAN_FRONTEND=noninteractive timeout 240 apt-get \
+                 -o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+                 install -y --no-install-recommends "${pkgs[@]}"; then
+              installed=1
+              break
+            fi
+            echo "Mirror failed or timed out, trying next: $m"
+          done
+          [[ "$installed" == 1 ]] || { echo "All apt mirrors failed" >&2; exit 1; }
 
       - name: Cache pinned dependencies
         uses: actions/cache@v6
@@ -85,15 +111,37 @@ jobs:
 
       - name: Install build tools
         run: |
-          if [[ -f /etc/apt/apt-mirrors.txt ]] && grep -q 'ec2\.archive\.ubuntu\.com' /etc/apt/apt-mirrors.txt; then
-            printf 'https://mirrors.edge.kernel.org/ubuntu/\nhttp://archive.ubuntu.com/ubuntu/\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-          fi
           pkgs=(g++-mingw-w64-x86-64-win32 g++-mingw-w64-i686-posix osslsigncode)
           for pair in cmake:cmake ninja:ninja-build g++:g++ python3:python3 7z:p7zip-full openssl:openssl curl:curl git:git; do
             command -v "${pair%%:*}" >/dev/null || pkgs+=("${pair#*:}")
           done
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends "${pkgs[@]}"
+          mirrors=(
+            "http://azure.archive.ubuntu.com/ubuntu/"
+            "http://archive.ubuntu.com/ubuntu/"
+            "http://us.archive.ubuntu.com/ubuntu/"
+            "https://mirror.math.princeton.edu/pub/ubuntu/"
+          )
+          installed=0
+          for m in "${mirrors[@]}"; do
+            if ! curl -fsSI -4 --max-time 4 "${m}dists/noble/InRelease" >/dev/null 2>&1; then
+              echo "Skipping unreachable mirror: $m"
+              continue
+            fi
+            echo "Using Ubuntu mirror: $m"
+            if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+              printf '%s\n' "$m" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            fi
+            if sudo DEBIAN_FRONTEND=noninteractive timeout 120 apt-get \
+                 -o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update && \
+               sudo DEBIAN_FRONTEND=noninteractive timeout 240 apt-get \
+                 -o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+                 install -y --no-install-recommends "${pkgs[@]}"; then
+              installed=1
+              break
+            fi
+            echo "Mirror failed or timed out, trying next: $m"
+          done
+          [[ "$installed" == 1 ]] || { echo "All apt mirrors failed" >&2; exit 1; }
 
       # GE-Proton's tarball is cached, its unpacked copy (1.6 GB) is not.
       - name: Cache pinned dependencies
@@ -141,6 +189,36 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Fetch upstream CJK language pack
+        run: |
+          fallback_url='https://gitlab.com/api/v4/projects/88319462/packages/generic/dlssnr-amd/0.1.0-hotfix/DLSSNR-AMD-lang-CJK-0.1.0-hotfix.zip'
+          lang_url=$(python3 - <<'PY' || true
+          import json, urllib.request
+          req = urllib.request.Request(
+              'https://gitlab.com/api/v4/projects/88319462/releases?per_page=1',
+              headers={'User-Agent': 'DLSSNR-AMD-CI'},
+          )
+          with urllib.request.urlopen(req, timeout=15) as r:
+              rels = json.load(r)
+          for rel in rels:
+              for link in rel.get('assets', {}).get('links', []):
+                  name = link.get('name', '')
+                  url = link.get('url', '')
+                  if name.startswith('DLSSNR-AMD-lang-CJK-') and name.endswith('.zip') and url:
+                      print(url)
+                      raise SystemExit(0)
+          PY
+          )
+          [[ -n "$lang_url" ]] || lang_url="$fallback_url"
+          lang_name=$(basename "$lang_url")
+          echo "Downloading CJK language pack: $lang_name ($lang_url)"
+          if curl -fsSL --retry 3 --max-time 60 -o "dist/$lang_name" "$lang_url" && python3 -m zipfile -t "dist/$lang_name" >/dev/null; then
+            ls -lh "dist/$lang_name"
+          else
+            echo "::warning::Failed to fetch a valid CJK language pack from $lang_url"
+            rm -f "dist/$lang_name"
+          fi
 
       - name: Release
         env:
