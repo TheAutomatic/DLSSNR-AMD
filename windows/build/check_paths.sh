@@ -13,4 +13,12 @@ if [[ -n $bad ]]; then
   echo "$bad" >&2
   exit 1
 fi
+# Narrow %ls/%ws format wide strings through the C runtime locale (nr_pe_optifix.cpp only passes ASCII module literals L"dxgi.dll" / L"OptiScaler.dll" via m.name; wide format literals like L"...%ls..." in swprintf stay in UTF-16).
+wide_files=$(printf '%s\n' "$files" | grep -v -e nr_pe_optifix.cpp)
+bad_wide=$(grep -nP '%[0-9.*-]*[lw]s' $wide_files | grep -vP '^\S+:\d+:\s*//' | grep -vP 'L"[^"]*%[0-9.*-]*[lw]s')
+if [[ -n $bad_wide ]]; then
+  echo 'check_paths: %ls/%ws formats wide strings through the C runtime locale (use nr::u8::narrow + %s):' >&2
+  echo "$bad_wide" >&2
+  exit 1
+fi
 echo "check_paths: OK"

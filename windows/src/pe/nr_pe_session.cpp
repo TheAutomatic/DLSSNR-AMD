@@ -4840,8 +4840,9 @@ Session::Impl::Twin* Session::Impl::twin11(ID3D11Device* d11, ID3D10Device* d10,
     if (!t) {
         if (depth && !depth_warned) { depth_warned = true; log("[nr] bridge: running without depth: %s", why.c_str()); }
         else if (!depth) {
-            thread_local std::string said;
-            if (said != why) { said = why; log("[nr] bridge: a texture is not carried: %s", why.c_str()); }
+            thread_local std::set<std::string> said;
+            if (said.size() < 16 && said.insert(why).second)
+                log("[nr] bridge: a texture is not carried: %s", why.c_str());
         }
         return nullptr;
     }
