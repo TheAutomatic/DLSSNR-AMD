@@ -4,15 +4,15 @@
       "kernels": 113,
       "mach": "0x44",
       "path": "windows/data/aco/rdna3/d3d12_outer.nra",
-      "sha256": "2cfc0c1d062dc0d7731263ad1cb8507430c87f1d0b7eeee1b312571cfa7fc941",
-      "size": 846707
+      "sha256": "6baed0d89758fe716caa15610c27a230e01377cd3bb11bd5cbddf2c655d1b913",
+      "size": 847835
     },
     "rdna4": {
       "kernels": 113,
       "mach": "0x4E",
       "path": "windows/data/aco/d3d12_outer.nra",
-      "sha256": "923d4e08ecc35c268a18b44636217c48a4703355ff8687efba7ea2624b6c9540",
-      "size": 871083
+      "sha256": "1bf8ebb24104db18045e26f53addd9e60f80d84e1cbfd43d663a87e035411a2d",
+      "size": 872075
     }
   },
   "inputs": {
@@ -49,7 +49,7 @@
     "windows/shaders/rdna4/include/temporal_history.glsl": "c467ff5fe489bfc0b6fa9b1bca742a8216f57606a048a370f9edbc7251eff3fe",
     "windows/shaders/rdna4/include/vit_attn_vt_chunk.glsl": "6581bdee11438ad12eab5cb52c0a7aba2a7ed57420f30d624b8da53a305afdf7",
     "windows/shaders/renodx-fast/il.comp": "679e23cf4563f5cef5363e96dbbe00828b082cdd900cd9617721945b341e9552",
-    "windows/shaders/renodx-fast/il0.comp": "91aa1f67fe788b772410f261f377e94406f4ff5375c6d1bec83c1836115d67d3",
+    "windows/shaders/renodx-fast/il0.comp": "af79650cf328511ee43ea047772c8d4a2d0ef810dac90eed03d4acbf8f05bbcd",
     "windows/shaders/renodx-fast/il_mv.comp": "8e67e545f7a04b00a4e4882d770444dcee26b6b49c6870ad3dbd8c0f196492a9",
     "windows/shaders/renodx-fast/il_pp.comp": "fff06c33f148ffc6aab676c4533b8cac0043e54aec7cbeeb895217a4f5791ee9",
     "windows/shaders/renodx-fast/st_apply.comp": "2475083cb5be2ecc1c08506c891de57a26682f45306a3d8d7bf298262b952c2c",

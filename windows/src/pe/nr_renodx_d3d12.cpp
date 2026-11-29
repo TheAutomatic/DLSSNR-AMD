@@ -1124,13 +1124,26 @@ struct Stage::Impl {
             il_docc_said = int(s.fast_interleaved_depth_disocclusion);
             nr::pe::log("[nr] RenoDX stage (D3D12): Interleaved depth disocclusion check %s", il_docc_said ? "on" : "off");
         }
+        // The fill's shape travels in gflags, the push block's tail (nr_renodx.cpp's il block: the same keys and
+        // defaults - level 6, the network's input on the fill). FILL_L bits 1..3, FILL_INPUT=0 bit 16.
+        static const uint32_t il_fill_l = [] { const char* e = std::getenv("NR_IL_FILL_L"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
+        static const bool il_fill_input = [] { const char* e = std::getenv("NR_IL_FILL_INPUT"); return e && e[0] ? e[0] != '0' : true; }();
+        uint32_t gflags = 0u;
+        if (il_fill_l >= 1u) gflags |= (std::min<uint32_t>(il_fill_l, 6u) << 1u);
+        if (!il_fill_input) gflags |= 16u;
+        static bool il_fill_said = false;
+        if (!il_fill_said) {
+            il_fill_said = true;
+            nr::pe::log("[nr] RenoDX stage (D3D12): Interleaved's fill: FILL=1 DFILL=%d, level %u at most, input %s",
+                        depth ? 1 : 0, il_fill_l ? std::min<uint32_t>(il_fill_l, 6u) : 6u, il_fill_input ? "filled" : "own");
+        }
         struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, slot, n, flags; float k0, k1;
-                 uint32_t dbase[2], dgrid[2]; uint32_t styles; float pad0; float inten[4]; } ip{
+                 uint32_t dbase[2], dgrid[2]; uint32_t styles; float pad0; float inten[4]; uint32_t gflags; } ip{
             {NW, NH}, {motion_direct ? m_rx : 0u, motion_direct ? m_ry : 0u},
             {motion_direct ? m_rw : f.motion_w, motion_direct ? m_rh : f.motion_h},
             {f.motion_scale_x * s.mvec_scale_x * float(NW), f.motion_scale_y * s.mvec_scale_y * float(NH)}, 0u, 0u, n, 0u,
-            0.02f, 0.06f, {f.depth_x, f.depth_y}, {dw, dh}, 0u, 0.f, {1.f, 1.f, 1.f, 1.f}};
-        static_assert(sizeof ip == 96, "il's push block");
+            0.02f, 0.06f, {f.depth_x, f.depth_y}, {dw, dh}, 0u, 0.f, {1.f, 1.f, 1.f, 1.f}, gflags};
+        static_assert(sizeof ip == 100, "il's push block");
         // Each pass's Intensity and Style (pass_controls); not plain: the slots' networks run plain and il composes
         bool graded = false;
         for (uint32_t k = 0; k < 4; ++k) {
@@ -1195,7 +1208,7 @@ struct Stage::Impl {
             for (const auto& x : b) {
                 if (d3d12_il::has_binding(k, x.binding, x.write)) used.push_back(x);
             }
-            dispatch_il(cmd, k, used, &ip, 24u, nx, ny);
+            dispatch_il(cmd, k, used, &ip, 25u, nx, ny);
         };
         const auto pyramid = [&] {
             uint32_t sw = NW, sh = NH;
