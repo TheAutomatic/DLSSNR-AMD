@@ -169,10 +169,12 @@ private:
             s.depth.store(1, std::memory_order_release);
             status = MH_EnableHook(target);
             if (status != MH_OK) {
-                MH_RemoveHook(target);
+                // Keep s.target, s.original, and the MinHook trampoline intact (never MH_RemoveHook on
+                // enable failure: MinHook relocates suspended threads into the trampoline before VirtualProtect).
+                // Leaving depth == 0 lets a later retry re-enable this slot without recreating the trampoline.
                 s.depth.store(0, std::memory_order_release);
                 s.stages[0] = {};
-                s.original = nullptr;
+                s.target = target;
                 if (out_next) *out_next = nullptr;
                 return status;
             }

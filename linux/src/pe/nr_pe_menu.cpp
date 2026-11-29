@@ -1666,6 +1666,7 @@ struct D3D12Overlay {
 // hooked to know it (watch_queues).
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 ExecuteFn g_execute = nullptr;
+std::atomic<void*> g_queue_hook_fn{nullptr};
 std::atomic<ExecuteObserver> g_execute_observer{nullptr};   // on_execute
 thread_local ID3D12CommandQueue* t_last_direct = nullptr;
 thread_local ID3D12CommandQueue* t_last_seen = nullptr;
@@ -2128,7 +2129,14 @@ void watch_queues(ID3D12Device* device) {
             MH_CreateHook(fn, reinterpret_cast<void*>(&execute_hook), reinterpret_cast<void**>(&g_execute)) != MH_OK ||
             MH_EnableHook(fn) != MH_OK)
             say("ExecuteCommandLists could not be hooked; no menu over D3D12 swap chains");
+        else
+            g_queue_hook_fn.store(fn, std::memory_order_release);
     });
+}
+
+bool queue_hooked(void* target) {
+    void* const fn = g_queue_hook_fn.load(std::memory_order_acquire);
+    return fn != nullptr && (!target || fn == target);
 }
 
 void on_d3d12_present(D3D12PresentHook hook) { g_d3d12_hook.store(hook); }

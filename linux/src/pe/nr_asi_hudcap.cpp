@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include "nr_pe_log.hpp"
+#include "nr_pe_menu.hpp"
 #include "nr_path_u8.hpp"
 #include "nr_vram_ledger.hpp"
 
@@ -647,7 +648,6 @@ using PFN_LoadGraphics = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, LPCWSTR, const D
                                                      REFIID, void**);
 using PFN_LoadStream = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, LPCWSTR, const StreamDesc*, REFIID, void**);
 
-PFN_Reset real_reset;
 PFN_Draw real_draw;
 PFN_DrawIndexed real_draw_indexed;
 PFN_CopyTextureRegion real_copy_region;
@@ -849,7 +849,7 @@ void STDMETHODCALLTYPE hk_copy_descriptors(PFN_CopyDescriptors real_copy_descrip
     }
 }
 
-HRESULT STDMETHODCALLTYPE hk_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
+HRESULT STDMETHODCALLTYPE hk_reset(PFN_Reset real_reset, ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
     const HRESULT hr = real_reset(cl, a, p);
     if (SUCCEEDED(hr)) nr::gpu::reset(cl);
     if (!t_own && trace().active()) {
@@ -1246,21 +1246,41 @@ struct FailedHooks {
         return fns.insert(fn).second;
     }
 } g_failed_hooks;
+std::mutex g_hook_install_m;
 
 // `object`'s vtable slot hooked with `detour` (once: a function hooked already is left as it is).
 bool hook(void* object, int slot, void* detour, void** real, const char* name) {
     if (!object) return false;
+    std::lock_guard<std::mutex> install_lk(g_hook_install_m);
+    if (*real) return true;
     void* fn = (*reinterpret_cast<void***>(object))[slot];
     if (g_failed_hooks.has(fn)) return false;
-    MH_STATUS st = MH_CreateHook(fn, detour, real);
+    void* orig = nullptr;
+    MH_STATUS st = MH_CreateHook(fn, detour, &orig);
     if (st == MH_OK) {
+        // Publish *real before enabling; never MH_RemoveHook on enable failure (trampoline may have relocated threads).
+        *real = orig;
         st = MH_EnableHook(fn);
         if (st != MH_OK) {
-            MH_RemoveHook(fn);
             *real = nullptr;
+            if (g_failed_hooks.add(fn))
+                log("[nr] HUD FIX capture: %s could not be hooked (%s)", name, MH_StatusToString(st));
+            return false;
         }
+        return true;
     }
-    if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
+    if (g_failed_hooks.add(fn))
+        log("[nr] HUD FIX capture: %s could not be hooked (%s)", name, MH_StatusToString(st));
+    return false;
+}
+template <class Fn>
+bool hook_handler(void* object, int slot, typename nr::hudcap::MethodHook<Fn>::Handler handler, const char* name) {
+    if (!object) return false;
+    std::lock_guard<std::mutex> install_lk(g_hook_install_m);
+    void* fn = (*reinterpret_cast<void***>(object))[slot];
+    if (g_failed_hooks.has(fn)) return false;
+    const MH_STATUS st = nr::hudcap::MethodHook<Fn>::install(object, slot, handler);
+    if (st != MH_OK) {
         if (g_failed_hooks.add(fn))
             log("[nr] HUD FIX capture: %s could not be hooked (%s)", name, MH_StatusToString(st));
         return false;
@@ -1317,10 +1337,7 @@ bool hook_roots(ID3D12Device* device) {
     if (targets.size()>=8) return false;
     const auto slot=targets.size();
     auto st=MH_CreateHook(fn,as(detours[slot]),reinterpret_cast<void**>(&real_create_root[slot]));
-    if (st==MH_OK) {
-        st=MH_EnableHook(fn);
-        if (st!=MH_OK) MH_RemoveHook(fn);
-    }
+    if (st==MH_OK) st=MH_EnableHook(fn);
     if (st!=MH_OK) {
         log("[nr] HUD FIX root metadata: CreateRootSignature hook failed (%s)",MH_StatusToString(st));
         return false;
@@ -1433,7 +1450,7 @@ bool hook_lists(ID3D12Device* device, ID3D12CommandQueue* queue) {
         alloc->Release();
         return false;
     }
-    bool ok = hook(l, 10, as(&hk_reset), reinterpret_cast<void**>(&real_reset), "Reset") &&
+    bool ok = hook_handler<PFN_Reset>(l, 10, &hk_reset, "Reset") &&
               hook(l, 12, as(&hk_draw), reinterpret_cast<void**>(&real_draw), "DrawInstanced") &&
               hook(l, 13, as(&hk_draw_indexed), reinterpret_cast<void**>(&real_draw_indexed), "DrawIndexedInstanced") &&
               hook(l, 16, as(&hk_copy_region), reinterpret_cast<void**>(&real_copy_region), "CopyTextureRegion") &&
@@ -1474,8 +1491,10 @@ bool hook_lists(ID3D12Device* device, ID3D12CommandQueue* queue) {
             l7->Release();
         }
     }
-    if (queue) {   // MH_ERROR_ALREADY_CREATED (NR Control's hook, the usual case): its observer reports to us
-        ok = hook(queue, 10, as(&hk_execute), reinterpret_cast<void**>(&real_execute), "ExecuteCommandLists") && ok;
+    if (queue) {
+        void* const qfn = (*reinterpret_cast<void***>(queue))[10];
+        if (!nr::pe::menu::queue_hooked(qfn))
+            ok = hook(queue, 10, as(&hk_execute), reinterpret_cast<void**>(&real_execute), "ExecuteCommandLists") && ok;
     } else {
         ok = false;
         log("[nr] HUD FIX capture: the swap chain's queue was not found");
@@ -2880,7 +2899,7 @@ void ffx_delay_forget(void* context) {
 nr::gpu::Ticket d3d12_recording(ID3D12GraphicsCommandList* list) {
     static const GUID key = {0x709ae383, 0x15a8, 0x4e89, {0xb5, 0x8c, 0x3a, 0x6a, 0xde, 0x2d, 0xa1, 0x7f}};
     if (auto t = nr::gpu::find(list)) return t;
-    if (!hook(list, 10, as(&hk_reset), reinterpret_cast<void**>(&real_reset), "Reset")) return {};
+    if (!hook_handler<PFN_Reset>(list, 10, &hk_reset, "Reset")) return {};
     struct Lifetime final : IUnknown {
         std::atomic<ULONG> refs{1}; const void* key; nr::gpu::Ticket ticket; bool attached=false;
         Lifetime(const void* k, nr::gpu::Ticket t) : key(k), ticket(std::move(t)) {}
@@ -3061,10 +3080,7 @@ void d3d12_module(HMODULE module) {
     const CreateDeviceFn detours[]={hk_capture_device<0>,hk_capture_device<1>,hk_capture_device<2>,hk_capture_device<3>};
     const auto slot=targets.size();
     auto st=MH_CreateHook(fn,as(detours[slot]),reinterpret_cast<void**>(&real_create_device[slot]));
-    if (st==MH_OK) {
-        st=MH_EnableHook(fn);
-        if (st!=MH_OK) MH_RemoveHook(fn);
-    }
+    if (st==MH_OK) st=MH_EnableHook(fn);
     if (st==MH_OK) targets.push_back(fn);
     else log("[nr] HUD FIX root metadata: D3D12CreateDevice hook failed (%s)",MH_StatusToString(st));
 }
