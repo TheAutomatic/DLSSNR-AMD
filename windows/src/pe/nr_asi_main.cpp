@@ -4634,7 +4634,10 @@ uint32_t hk_ffx_create(void** context, FfxHeader* desc, const void* alloc) {
 }
 template <int S>
 uint32_t hk_ffx_destroy(void** context, const void* alloc) {
-    if (context && *context && game_fg_call(__builtin_return_address(0))) fg_forget(*context);
+    if (context && *context) {
+        if (game_fg_call(__builtin_return_address(0))) fg_forget(*context);
+        nr::asi::hudcap::ffx_delay_forget(*context);   // (anyone's: OptiScaler's own frame generation's inputs are followed too)
+    }
     return g_fg_slot[S].ffx_destroy(context, alloc);
 }
 // FSR 3.0's frame-generation swap chain, made by the game's call: the swap chains its factory calls made are inner ones
@@ -4731,7 +4734,7 @@ void hook_fg_library(HMODULE m) {
     std::lock_guard<std::mutex> guard(lock);
     if (!done.insert(m).second) return;
     if (used >= kFgSlots) {
-        log("[nr] Present layers: more than %d frame-generation libraries; %ls is not followed", kFgSlots, path);
+        log("[nr] Present layers: more than %d frame-generation libraries; %s is not followed", kFgSlots, nr::u8::narrow(path).c_str());
         return;
     }
     const int slot = used++;
@@ -4760,7 +4763,7 @@ void hook_fg_library(HMODULE m) {
         const bool c = hook_one("ffxCreateFrameinterpolationSwapchainForHwndDX12", 8, reinterpret_cast<void**>(&f.fsr3_create_hwnd));
         ok = a || b || c;
     }
-    log("[nr] Present layers: %ls (%s frame generation) %s", path, xefg ? "XeSS" : fsr3 && !ffx ? "FSR 3" : "FSR",
+    log("[nr] Present layers: %s (%s frame generation) %s", nr::u8::narrow(path).c_str(), xefg ? "XeSS" : fsr3 && !ffx ? "FSR 3" : "FSR",
         ok ? "followed: the game's calls adopt the swap chain it presents to" : "not followed");
 }
 struct LdrUnicode { USHORT length, maximum; PWSTR buffer; };
@@ -10710,8 +10713,8 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
         cut_reuse_guides(g_d11_present.sets,h->Id);
         if (!t.vk.said) {
             t.vk.said = true;
-            log("[nr] OptiScaler D3D11 feature %u: no colour, output, depth or motion vector texture DXVK can show; NR "
-                "does not run", h->Id);
+            log("[nr] OptiScaler D3D11 feature %u: no colour, output, depth or motion vector texture %s can show; NR "
+                "does not run", h->Id, g_d11.bdev ? "the Vulkan bridge" : "DXVK");
         }
         guard.unlock();
         return real_d11_evaluate(ctx, h, p, callback);

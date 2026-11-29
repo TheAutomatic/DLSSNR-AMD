@@ -242,9 +242,11 @@ struct State {
     std::mutex m;                                          // lists' map, frame, retired
     std::unordered_map<void*, List> lists;                 // never erased (threads keep pointers to the entries)
     std::vector<Rec> frame;                                // the executed lists' writes, in the GPU's order
-    struct Retired { ID3D12Resource* r; uint64_t at; };
-    std::vector<Retired> retired;                          // earlier copies' images, released 64 Presents later
+    struct Retired { ID3D12Resource* r; uint32_t presents; ULONGLONG ms; };
+    std::vector<Retired> retired;                          // earlier copies' images, released after >= 64 Presents and >= 2 s
     uint64_t presents = 0;
+    std::atomic<ULONGLONG> last_present_ms{0};
+    ID3D12Device* hudless_device = nullptr;                // caller device pointer that created g.hudless (comparison only)
     bool device_hooked = false, lists_hooked = false, late = false;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     // the chain capture (chain_m: the copies' images, the picked and refused images, the check's state)
@@ -1447,17 +1449,66 @@ bool hook_lists(ID3D12Device* device, ID3D12CommandQueue* queue) {
     return ok;
 }
 
-bool ensure_hudless(ID3D12Device* device, DXGI_FORMAT format, uint32_t w, uint32_t h) {
+// Compare resource ownership against the target device. Under interposers like Streamline
+// (sl.interposer.dll), `device` from queue/list::GetDevice() may be a proxy ID3D12Device*
+// while resources returned by CreateCommittedResource() are unwrapped native objects whose
+// GetDevice() returns the underlying ID3D12Device*. Comparing resource-to-resource via
+// `back->GetDevice()` (falling back to `created_with` only when `back` did not expose an
+// unwrapped device) avoids false per-Present recreation while still detecting real device swaps.
+bool same_resource_device(ID3D12Resource* res, ID3D12Device* created_with, ID3D12Device* device, ID3D12Resource* back) {
+    if (!res || !device) return false;
+    ID3D12Device* res_dev = nullptr;
+    if (FAILED(res->GetDevice(IID_PPV_ARGS(&res_dev))) || !res_dev) return false;
+    if (res_dev == device) { res_dev->Release(); return true; }
+    bool back_checked_unwrapped = false;
+    if (back) {
+        ID3D12Device* back_dev = nullptr;
+        if (SUCCEEDED(back->GetDevice(IID_PPV_ARGS(&back_dev))) && back_dev) {
+            const bool match = (res_dev == back_dev);
+            back_checked_unwrapped = (back_dev != device);
+            back_dev->Release();
+            if (match) { res_dev->Release(); return true; }
+        }
+    }
+    res_dev->Release();
+    return !back_checked_unwrapped && created_with && created_with == device;
+}
+
+// Sweep g.retired once at least 64 Presents and 2 s have elapsed; release COM objects outside g.m.
+void sweep_retired(bool from_present) {
+    const ULONGLONG now = GetTickCount64();
+    if (from_present) {
+        g.last_present_ms.store(now, std::memory_order_relaxed);
+    } else {
+        // While d3d12_present is active it drives the Present countdown; fg_delay only drains
+        // retired entries after d3d12_present has stopped running (e.g. leaving Placement=present).
+        const ULONGLONG last = g.last_present_ms.load(std::memory_order_relaxed);
+        if (last && now - last < 500) return;
+    }
+    std::vector<ID3D12Resource*> drop;
+    {
+        std::lock_guard<std::mutex> lk(g.m);
+        if (g.retired.empty()) return;
+        g.retired.erase(std::remove_if(g.retired.begin(), g.retired.end(), [&](State::Retired& e) {
+            if (e.presents) --e.presents;
+            if (e.presents || now < e.ms) return false;
+            if (e.r) drop.push_back(e.r);
+            return true;
+        }), g.retired.end());
+    }
+    for (ID3D12Resource* r : drop) r->Release();
+}
+
+bool ensure_hudless(ID3D12Device* device, ID3D12Resource* back, DXGI_FORMAT format, uint32_t w, uint32_t h) {
     ID3D12Resource* cur = g.hudless.load();
     if (cur) {
         const D3D12_RESOURCE_DESC d = cur->GetDesc();
-        ID3D12Device* of = nullptr;
-        const bool same = SUCCEEDED(cur->GetDevice(IID_PPV_ARGS(&of))) && of == device;
-        if (of) of->Release();
+        const bool same = same_resource_device(cur, g.hudless_device, device, back);
         if (same && d.Width == w && d.Height == h && d.Format == format) return true;
         g.hudless.store(nullptr, std::memory_order_release);
+        g.hudless_device = nullptr;
         std::lock_guard<std::mutex> lk(g.m);
-        g.retired.push_back({cur, g.presents});
+        g.retired.push_back({cur, 64u, GetTickCount64() + 2000});
     }
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1471,6 +1522,7 @@ bool ensure_hudless(ID3D12Device* device, DXGI_FORMAT format, uint32_t w, uint32
         log("[nr] HUD FIX capture: its image (format %u, %ux%u) could not be made", unsigned(format), w, h);
         return false;
     }
+    g.hudless_device = device;
     g.hudless.store(r, std::memory_order_release);
     return true;
 }
@@ -1565,6 +1617,7 @@ struct FgState {
     std::atomic<int> in_present{0};
     std::mutex m;
     ID3D12Resource* copy = nullptr;   // ours
+    ID3D12Device* copy_device = nullptr;   // caller device pointer that created copy (comparison only)
     uint32_t w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     // the last hand-over
@@ -2601,13 +2654,13 @@ void fg_hook_libraries() {
             const bool c = hook_export(mods[i], "ffxConfigure", ffx_detour[slot], reinterpret_cast<void**>(&real_ffx_configure[slot]));
             const bool d = hook_export(mods[i], "ffxDispatch", ffx_dispatch_detour[slot], reinterpret_cast<void**>(&real_ffx_dispatch[slot]));
             if (c && d) fd::hooked = true;
-            if (c) log("[nr] HUD FIX (frame generation): %ls's ffxConfigure followed", path);
-            if (d) log("[nr] frame generation: %ls's ffxDispatch followed", path);
+            if (c) log("[nr] HUD FIX (frame generation): %s's ffxConfigure followed", nr::u8::narrow(path).c_str());
+            if (d) log("[nr] frame generation: %s's ffxDispatch followed", nr::u8::narrow(path).c_str());
             if (own_c && own_d && hook_code(own_c, ffx_detour[slot + kFfxSlots], reinterpret_cast<void**>(&real_ffx_configure[slot + kFfxSlots])) &&
                 hook_code(own_d, ffx_dispatch_detour[slot + kFfxSlots], reinterpret_cast<void**>(&real_ffx_dispatch[slot + kFfxSlots]))) {
                 g_ffx_inner[slot] = true;
-                log("[nr] frame generation: %ls's ffxConfigure and ffxDispatch hooked by OptiScaler before: its own calls followed "
-                    "past its hook too", path);
+                log("[nr] frame generation: %s's ffxConfigure and ffxDispatch hooked by OptiScaler before: its own calls followed "
+                    "past its hook too", nr::u8::narrow(path).c_str());
             }
         }
     {   // every libxess_fg.dll loaded (by its own name: a game's copy and OptiScaler's are both)
@@ -2635,7 +2688,7 @@ void fg_hook_libraries() {
                                                    reinterpret_cast<void**>(&real_xefg_constants[slot]));
                 if (tags) xd::hooked_tags = true;
                 if (constants) xd::hooked_constants = true;
-                if (tags) log("[nr] HUD FIX (frame generation): %ls's resource tags followed%s", path,
+                if (tags) log("[nr] HUD FIX (frame generation): %s's resource tags followed%s", nr::u8::narrow(path).c_str(),
                               constants ? " (and its frame constants)" : "");
             }
     }
@@ -2671,6 +2724,7 @@ void fg_delay(int frames, bool capture) {
         else if (dd::any && ++dd::off_frames >= 4) dd::release();
         fgd::tick();
     }
+    sweep_retired(false);
     std::lock_guard<std::mutex> lock(fd::m);
     if (on) fd::off_frames = 0;
     else if (!fd::ctxs.empty() && ++fd::off_frames >= 4) {
@@ -2767,6 +2821,11 @@ void xefg_delay_forget(void* context) {
     std::lock_guard<std::mutex> lock(xd::m);
     xd::observed_proxies.erase(context);
     if (const auto it = xd::ctxs.find(context); it != xd::ctxs.end()) { xd::release(it->second); xd::ctxs.erase(it); }
+}
+void ffx_delay_forget(void* context) {
+    if (!context) return;
+    std::lock_guard<std::mutex> lock(fd::m);
+    if (const auto it = fd::ctxs.find(context); it != fd::ctxs.end()) { fd::release(it->second); fd::ctxs.erase(it); }
 }
 
 // The private object follows Release as well as Reset. Keeping a COM reference to the command list itself
@@ -3013,20 +3072,25 @@ Frame d3d12_present(ID3D12Device* device, IDXGISwapChain* sc, ID3D12CommandQueue
             }
             trace().add("fg-select",0,0,reinterpret_cast<uint64_t>(f.fg.game),f.fg.seen,f.fg.hudless,g.presents);
             gf.refused.clear();
-            bool other_device = false;
-            if (gf.copy) {
-                ID3D12Device* of = nullptr;
-                other_device = FAILED(gf.copy->GetDevice(IID_PPV_ARGS(&of))) || of != device;
-                if (of) of->Release();
-            }
+            const bool other_device = gf.copy && !same_resource_device(gf.copy, gf.copy_device, device, back);
             if (!gf.copy || other_device || gf.w != w || gf.h != h || gf.format != format) {
-                if (gf.copy) { std::lock_guard<std::mutex> lk2(g.m); g.retired.push_back({gf.copy, g.presents}); gf.copy = nullptr; }
+                if (gf.copy) {
+                    std::lock_guard<std::mutex> lk2(g.m);
+                    g.retired.push_back({gf.copy, 64u, GetTickCount64() + 2000});
+                    gf.copy = nullptr;
+                    gf.copy_device = nullptr;
+                }
                 D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
                 D3D12_RESOURCE_DESC rd{};
                 rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1;
                 rd.MipLevels = 1; rd.Format = format; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                 if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                                           nullptr, IID_PPV_ARGS(&gf.copy)))) gf.copy = nullptr;
+                                                           nullptr, IID_PPV_ARGS(&gf.copy)))) {
+                    gf.copy = nullptr;
+                    gf.copy_device = nullptr;
+                } else {
+                    gf.copy_device = device;
+                }
                 gf.w = w; gf.h = h; gf.format = format;
                 if (f.fg.seen) { f.fg.seen = false; f.fg.ui = nullptr; f.fg.ui_keep.reset(); f.fg.why = "its image is being made"; }
             }
@@ -3052,8 +3116,7 @@ Frame d3d12_present(ID3D12Device* device, IDXGISwapChain* sc, ID3D12CommandQueue
         log("[nr] HUD FIX root metadata (session): %llu created, %llu saved, %llu failed",
             (unsigned long long)root_seen.load(),(unsigned long long)root_saved.load(),(unsigned long long)root_failed.load());
     }
-    // earlier copies' images (g.retired) are kept: a list the game recorded with one may still run (it is not freed
-    // without a proof that none can; each resize retires one or two)
+    sweep_retired(true);
     const bool was = g.armed.load();
     if (!armed) {
         if (was) {
@@ -3088,7 +3151,7 @@ Frame d3d12_present(ID3D12Device* device, IDXGISwapChain* sc, ID3D12CommandQueue
     g.format = format;
     g.back_group.store(format_group(format));
     g.chain_stamp.store(g.presents);
-    const bool image = ensure_hudless(device, format, w, h);
+    const bool image = ensure_hudless(device, back, format, w, h);
     if (!was) g.arm_epoch.fetch_add(1);
     g.armed.store(true);
     std::vector<Rec> recs;

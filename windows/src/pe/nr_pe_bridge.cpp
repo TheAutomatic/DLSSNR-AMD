@@ -671,9 +671,16 @@ bool Device::create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height,
                      (d3d11_keyed_handover() ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED);
     ID3D11Texture2D* texture = nullptr;
     HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
+    if (FAILED(hr) && (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) {
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        hr = device->CreateTexture2D(&desc, nullptr, &texture);
+    }
     if (FAILED(hr)) {
-        char text[96];
-        std::snprintf(text, sizeof text, "could not create a shared D3D11 texture (0x%08lX)", (unsigned long)hr);
+        char text[224];
+        std::snprintf(text, sizeof text,
+                      "could not create a shared D3D11 texture (0x%08lX; fmt %u, %ux%u, bind 0x%x, misc 0x%x, fl 0x%x, flags 0x%x)",
+                      (unsigned long)hr, unsigned(format), width, height, unsigned(desc.BindFlags),
+                      unsigned(desc.MiscFlags), unsigned(device->GetFeatureLevel()), unsigned(device->GetCreationFlags()));
         *why = text;
         return false;
     }

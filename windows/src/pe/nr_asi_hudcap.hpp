@@ -152,6 +152,7 @@ struct DlssgHanded {
 void fg_delay_present(ID3D12GraphicsCommandList* list);
 void set_opti_caller(bool (*opti)(void* caller));
 void xefg_delay_forget(void* context);
+void ffx_delay_forget(void* context);
 void xefg_proxy_observed(void* context,bool observed);
 bool xefg_any_pending();
 bool xefg_pending(void* context);
