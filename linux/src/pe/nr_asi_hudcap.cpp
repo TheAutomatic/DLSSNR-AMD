@@ -1236,13 +1236,33 @@ void STDMETHODCALLTYPE hk_execute(ID3D12CommandQueue* q, UINT n, ID3D12CommandLi
     }
 }
 
+struct FailedHooks {
+    std::mutex m;
+    std::unordered_set<void*> fns;
+    bool has(void* fn) { std::lock_guard<std::mutex> lk(m); return !fn || fns.count(fn) != 0; }
+    bool add(void* fn) {
+        std::lock_guard<std::mutex> lk(m);
+        if (!fn || fns.size() >= 256) return false;
+        return fns.insert(fn).second;
+    }
+} g_failed_hooks;
+
 // `object`'s vtable slot hooked with `detour` (once: a function hooked already is left as it is).
 bool hook(void* object, int slot, void* detour, void** real, const char* name) {
+    if (!object) return false;
     void* fn = (*reinterpret_cast<void***>(object))[slot];
+    if (g_failed_hooks.has(fn)) return false;
     MH_STATUS st = MH_CreateHook(fn, detour, real);
-    if (st == MH_OK) st = MH_EnableHook(fn);
+    if (st == MH_OK) {
+        st = MH_EnableHook(fn);
+        if (st != MH_OK) {
+            MH_RemoveHook(fn);
+            *real = nullptr;
+        }
+    }
     if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
-        log("[nr] HUD FIX capture: %s could not be hooked (%s)", name, MH_StatusToString(st));
+        if (g_failed_hooks.add(fn))
+            log("[nr] HUD FIX capture: %s could not be hooked (%s)", name, MH_StatusToString(st));
         return false;
     }
     return true;
