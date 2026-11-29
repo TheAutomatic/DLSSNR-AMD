@@ -932,11 +932,11 @@ std::string native_refusal(ID3D12GraphicsCommandList* cmd, ID3D12Device* device,
         if (ed.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && native::srv_format(ed.Format) == DXGI_FORMAT_UNKNOWN)
             return "the exposure texture's format is the bridge's";
     }
-    // While the passthrough's pieces are made - the programs, the network - the frames pass through with no NR (the
-    // bridge is neither run nor built for them); both are made at once. The bridge only where the passthrough will not run.
-    std::string why;
-    bool programs_building = false;
-    *stage = native::programs(device, &why, &programs_building);
+    // Identify the GPU and pass the canary via wilsjo2_ready() before native::programs() builds outer PAL ELF
+    // pipelines; otherwise Stage12::make() calls shared_archive() while arch() is still unknown, which previously
+    // defaulted to the RDNA4 archive and ran RDNA4 machine code on RDNA3 GPUs. While the passthrough's pieces are
+    // made - the canary, the programs, the network - frames pass through with no NR (the bridge is neither run nor
+    // built for them). Once the canary passes, programs and network build in parallel.
     uint32_t mw = w, mh = h;
     w2::flow_model_extent(s, w, h, o.flow, true, &mw, &mh);
     std::string nwhy;
@@ -946,6 +946,13 @@ std::string native_refusal(ID3D12GraphicsCommandList* cmd, ID3D12Device* device,
     nr::pe::d3d12_passthrough::note_layer(nr::pe::renodx_route::call_layer());
     const bool net_ready = nr::pe::d3d12_passthrough::wilsjo2_ready(device, cmd, mw, mh, &nwhy, &building);
     if (!net_ready && !building) return nwhy;   // the passthrough will not run it: the bridge (passing states set `building`)
+    if (nr::pe::d3d12_passthrough::canary() != nr::pe::d3d12_passthrough::Canary::kHit) {
+        *waiting = true;
+        return nwhy;
+    }
+    std::string why;
+    bool programs_building = false;
+    *stage = native::programs(device, &why, &programs_building);
     if (!*stage) {
         if (programs_building) { *waiting = true; return why; }
         return why;   // the programs cannot be made: the bridge

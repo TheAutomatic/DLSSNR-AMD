@@ -283,7 +283,21 @@ inline std::shared_ptr<OuterArchive> shared_archive(bool rdna3, std::string* why
 }
 
 inline std::shared_ptr<OuterArchive> shared_archive(std::string* why) {
-    return shared_archive(d3d12_passthrough::rdna3(), why);
+    const nr::arch::GpuArch a = d3d12_passthrough::arch();
+    switch (a) {
+    case nr::arch::GpuArch::rdna4: return shared_archive(false, why);
+    case nr::arch::GpuArch::rdna3: return shared_archive(true, why);
+    case nr::arch::GpuArch::unknown:
+        if (why) *why = "outer ACO archive requested before GPU architecture is known";
+        return nullptr;
+    case nr::arch::GpuArch::rdna1:
+    case nr::arch::GpuArch::rdna2:
+        break;
+    }
+    if (why) {
+        *why = "outer ACO archive is not supported for this GPU architecture (" + std::string(nr::arch::name(a)) + ")";
+    }
+    return nullptr;
 }
 
 struct OuterSlot {
