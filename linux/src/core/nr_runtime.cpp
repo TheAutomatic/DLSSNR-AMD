@@ -12,6 +12,8 @@
 #include <filesystem>
 #include <string>
 #include <mutex>
+#include <map>
+#include <algorithm>
 #include "nr_ini_network.hpp"
 #include "nr_ini_int4.hpp"   // [CC_SILVER_AARDWOLD_OPTIMIZED] / [CC_SMALL_FP8_OPTIMIZED] Layers
 #ifdef _WIN32
@@ -546,6 +548,48 @@ struct Runtime::Impl {
     // (the native plan's padded one) and Model Resolution.
     std::vector<std::string> share_arguments;
     uint32_t work_w{}, work_h{};
+    // ---- [Reuse] Every N + Split (RuntimeConfig::reuse, Controls::reuse_every) -------------------------------------
+    //
+    // After a network run: `reuse_edit` = its answer - what it was shown (RGBA16F, model extent). On a frame that
+    // carries it: the motion since the edit's frame is accumulated in `reuse_acc` (RG32F at the motion field's extent,
+    // uv units; two images, the step reads the previous one at other pixels), the fade's measure taken
+    // (runtime_reuse_stat_max / stat) and the answer rebuilt from this frame's own `tex_in` plus the warped edit. One
+    // state per runtime: it belongs to the first feature that used it; others run the network as usual.
+    bool reuse{};
+    nrvk::Context::Image reuse_edit{}, reuse_acc[2]{};
+    nrvk::Kernel reuse_store, reuse_motion[2], reuse_stat_max[2], reuse_stat[2], reuse_warp[2];
+    nrvk::Buffer reuse_stat_buffer{};   // word 0: the accumulated motion's largest length, word 1: its mean (the fade's)
+    bool reuse_have{};              // an edit is stored
+    uint32_t reuse_since{};         // frames that carried it since it was made
+    uint32_t reuse_acc_cur{};       // which accumulator holds the latest accumulation
+    uint64_t reuse_feature{};       // the feature that owns the stored edit
+    bool reuse_owned{};
+    uint64_t reuse_ran{}, reuse_carried{};
+    // Split (Controls::reuse_split): a cycle runs the input of one frame - its capture: the network's input image,
+    // the motion field, depth when the network reads it, the parameters and the noise seed - through the network in
+    // `n` parts on `n` consecutive frames, one part per frame; the last part stores the edit, the motion of the frames
+    // since the capture (kept in `ring`) is replayed into the accumulator and that frame's own picture is rebuilt from
+    // it. The frames of a cycle show the previous edit. The images are made at the first split frame (outside the
+    // image heap).
+    static constexpr int kSplitRing = 9;
+    struct SplitSlot { int64_t frame = -1; uint32_t seed = 0; float params[12] = {}; bool aligned = false; };
+    struct SplitState {
+        bool made = false, laid = false;
+        nrvk::Context::Image col[2]{}, flow[2]{}, dep[2]{}, live_col{}, live_flow{}, ring[kSplitRing]{};
+        SplitSlot slot[2];
+        int64_t frame = -1;                 // frames of the owning feature with reuse
+        bool active = false; int cs = -1, j = 0, n = 0;
+        int pending = -1;                   // a capture whose cycle has not started
+        int64_t next_slot = 0;              // the first frame a cycle may start on
+        int ring_n = 0;                     // motion fields kept: frames capture + 1 ..
+        uint64_t last_serial = 0;
+        int64_t ideal = -1;                 // Split off with Phase: the next scheduled network frame
+        int64_t last_aligned = -100;        // the last frame Phase could align to
+        std::map<int, std::vector<uint32_t>> cuts;
+        uint64_t cycles{}, dropped{}, whole{}, waits{}, aligned{};
+        int last_parts = 0;
+        bool off = false;                   // another runtime used this network memory between two parts
+    } split;
     // The post block restores the frame's alpha (and the 8-bit rounding) in its
     // own store, so the alpha pass is skipped: native compose, one pass, no
     // Model Resolution - there the answer is the post block's output as it is.
@@ -1279,6 +1323,14 @@ struct Runtime::Impl {
         if (post_grade.device) post_grade.destroy();
         if (post_grade_accel.device) post_grade_accel.destroy();
         if (mask_resolve.device) mask_resolve.destroy();
+        for (nrvk::Kernel* k : {&reuse_store, &reuse_motion[0], &reuse_motion[1], &reuse_stat_max[0], &reuse_stat_max[1],
+                                &reuse_stat[0], &reuse_stat[1], &reuse_warp[0], &reuse_warp[1]})
+            if (k->device) k->destroy();
+        for (auto* im : {&reuse_edit, &reuse_acc[0], &reuse_acc[1], &split.col[0], &split.col[1], &split.flow[0],
+                         &split.flow[1], &split.dep[0], &split.dep[1], &split.live_col, &split.live_flow})
+            if (im->handle) s.ctx.destroy(*im);
+        for (auto& im : split.ring) if (im.handle) s.ctx.destroy(im);
+        if (reuse_stat_buffer.handle) s.ctx.destroy(reuse_stat_buffer);
         if (timing) { vkDestroyQueryPool(s.ctx.device, timing, nullptr); timing = VK_NULL_HANDLE; }
         if (check.buf.handle) s.ctx.destroy(check.buf);
         incheck.destroy(s.ctx);
@@ -1718,8 +1770,10 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         "--spv-dir", network_shaders.string(),
         "--host-boundary", arena_reuse() ? "--reuse" : "--no-reuse", "--source-width", std::to_string(mw),
         "--source-height", std::to_string(mh), "--accumulation", config.accumulation,
-        "--pipeline-cache", (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache").string(),
-        "--lazy-images"};
+        "--pipeline-cache", (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache").string()};
+    // The input copy and the answer image made when a frame first needs them - not with reuse, whose kernels bind
+    // tex_in / surf0 when the runtime is built
+    if (!config.reuse) arguments.push_back("--lazy-images");
     if (small_fp8_optimized || silver_aardwold_optimized) {   // CC_SMALL_FP8_OPTIMIZED, CC_SILVER_AARDWOLD_OPTIMIZED: their own shaders and pipeline caches
         const std::filesystem::path own = small_fp8_optimized ? impl_->small_fp8_performance ? sroot : xroot : oroot;
         for (size_t i = 0; i + 1 < arguments.size(); ++i) {
@@ -1786,7 +1840,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         VkFormatProperties2 f2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &f3};
         vkGetPhysicalDeviceFormatProperties2(host.physical, unorm, &f2);
         impl_->direct_out = NR_DIRECT_OUT && NR_POST_ALPHA && impl_->direct_in && store_matches_blit &&
-                            mask_config.width == 0 &&
+                            mask_config.width == 0 && !config.reuse &&
                             (f3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT) &&
                             (f3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT);
         nr::logf("[nr] input %s, write-back %s", impl_->direct_in ? "copied in the frame's format"
@@ -2162,6 +2216,42 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         NRVK_CHECK(vkAllocateMemory(host.device,&allocation,nullptr,&im.memory));
         NRVK_CHECK(vkBindImageMemory(host.device,im.handle,im.memory,0));
         s.ctx.transition(im,VK_IMAGE_LAYOUT_GENERAL);
+    }
+    if (config.reuse) {
+        auto& t = impl_->temporal;
+        const char* files[] = {"runtime_reuse_store.spv", "runtime_reuse_motion.spv", "runtime_reuse_stat_max.spv",
+                               "runtime_reuse_stat.spv", "runtime_reuse_warp.spv"};
+        const char* missing = nullptr;
+        for (const char* f : files) if (!missing && !std::filesystem::exists(adapters / f)) missing = f;
+        if (!t.enabled || mask_config.width)
+            nr::logf("[nr] [Reuse] needs the temporal path and no control mask: the network runs on every frame");
+        else if (missing)
+            nr::logf("[nr] [Reuse] %s is missing from %s: the network runs on every frame", missing, adapters.string().c_str());
+        else {
+            impl_->reuse = true;
+            impl_->reuse_edit = s.ctx.image(mw, mh, VK_FORMAT_R16G16B16A16_SFLOAT, false);
+            s.ctx.transition(impl_->reuse_edit, VK_IMAGE_LAYOUT_GENERAL);
+            for (auto& a : impl_->reuse_acc) {
+                a = s.ctx.image(t.lw[0], t.lh[0], VK_FORMAT_R32G32_SFLOAT, false);
+                s.ctx.transition(a, VK_IMAGE_LAYOUT_GENERAL);
+            }
+            impl_->reuse_stat_buffer = s.ctx.buffer(8, true);   // zeroed: no largest length yet
+            std::memset(impl_->reuse_stat_buffer.mapped, 0, 8);
+            impl_->reuse_store.create(s.ctx, (adapters / "runtime_reuse_store.spv").string(), {}, 8,
+                                      {&s.tex_in, &s.surf0, &impl_->reuse_edit});
+            for (unsigned k = 0; k < 2; ++k) {
+                // writes acc[k], composed onto acc[k ^ 1]
+                impl_->reuse_motion[k].create(s.ctx, (adapters / "runtime_reuse_motion.spv").string(), {}, 20,
+                                              {&t.flow[0], &impl_->reuse_acc[k ^ 1], &impl_->reuse_acc[k]});
+                impl_->reuse_stat_max[k].create(s.ctx, (adapters / "runtime_reuse_stat_max.spv").string(),
+                                                {impl_->reuse_stat_buffer.handle}, 32, {&impl_->reuse_acc[k]});
+                impl_->reuse_stat[k].create(s.ctx, (adapters / "runtime_reuse_stat.spv").string(),
+                                            {impl_->reuse_stat_buffer.handle}, 32, {&impl_->reuse_acc[k]});
+                impl_->reuse_warp[k].create(s.ctx, (adapters / "runtime_reuse_warp.spv").string(),
+                                            {impl_->reuse_stat_buffer.handle}, 24,
+                                            {&s.tex_in, &s.surf0, &impl_->reuse_edit, &impl_->reuse_acc[k]});
+            }
+        }
     }
     impl_->post_alpha = NR_POST_ALPHA && s.kern.count("fswinimagepost32");
     timer.mark("adapters");
@@ -2555,6 +2645,15 @@ void Runtime::set_history_strength(float v) {
 void Runtime::release_feature(uint64_t feature) {
     if (!feature) return;
     impl_->plain_seeds.erase(feature);
+    // The stored edit belongs to the feature that first used it; a host that rebuilds its feature (OptiScaler does
+    // when a setting changes) would otherwise find it owned by a feature that is gone, and the network would run on
+    // every frame from then on. A cycle in flight is dropped at the next frame (its feature is another one then).
+    if (impl_->reuse_owned && impl_->reuse_feature == feature) {
+        impl_->reuse_owned = false;
+        impl_->reuse_feature = 0;
+        impl_->reuse_have = false;
+        impl_->reuse_since = 0;
+    }
     auto it = impl_->features.find(feature);
     if (it == impl_->features.end()) return;
     if (it->second.history.handle)
@@ -2644,6 +2743,140 @@ TemporalResult Runtime::record_temporal(VkCommandBuffer cmd, const ColourFrame& 
 
 bool Runtime::takes_target(const Controls& c) const {
     return c.enabled && c.apply_model && impl_->temporal.enabled;
+}
+
+// ---- [Reuse]: the host's frame hint, the network memory's last user, Split's cut picker ---------------------------
+namespace {
+std::mutex g_hint_mutex;
+FrameHint g_hint;
+std::mutex g_arena_mutex;
+std::map<VkBuffer, const void*> g_arena_user;   // the runtime that recorded network work in an activation arena last
+// Per-step GPU ms of CC_SMALL_FP8 (71 steps) at 2258x1270 on an RX 7800 XT (RDNA3), measured (each step's timestamps;
+// a tile-counter chain's time shared out by an unchained run). Only the relative costs matter: the cuts balance them.
+constexpr double kSmallFp8StepMs[71] = {3.4706933333333336,0.7928266666666667,0.8541263196344426,1.6060931195677708,1.1213346271193467,1.0038081997298567,0.08042499923136977,0.037127877224709484,0.10857341834901683,0.03662534495951305,0.0794067101676823,0.036321180693736264,0.14040486998922191,0.03743333333333333,0.02477333333333333,0.1311907249731901,0.13649154952593318,0.09911105883420994,0.08346086547338188,0.036529946148322896,0.12923749281977637,0.1341818130064622,0.09800988255205663,0.08247601981875592,0.03616585705850639,0.12810092188021457,0.13292833876723228,0.09698886247529073,0.08295319632654281,0.036375001175198596,0.1288737157215933,0.13377247813062226,0.09745894197937632,0.08264676822940026,0.036282152036593344,0.12844715893414652,0.1338992943568192,0.09737795977637409,0.08242916852055472,0.036177992345786336,0.12779512551035194,0.1342663830004858,0.0968246639561545,0.0825130860332328,0.036272448921109465,0.12827613181925104,0.13309490584033698,0.09703676071940291,0.08417307218242047,0.036997365208980636,0.13122991714385981,0.13591558277482477,0.09893072935658095,0.08741618574137665,0.03931714759195666,0.022619999999999994,0.009266666666666668,0.07739196674845474,0.03581702785889546,0.12005693333869645,0.03538742870627354,0.07715472542536501,0.03527842593620531,0.12773842266468227,0.03530407364680959,1.0130781569419305,1.064912180073207,1.3630539919928133,0.8754000000000001,0.8012533333333335,3.411613333333334};
+constexpr double kRefPixels = 2258.0 * 1270.0;
+// What a split frame costs beyond its part's steps at 2258x1270 (ms, the same card): the first part's frame (the warp,
+// the capture copies), a middle part's (the warp, its motion field kept), the last part's (the store, the replay, the
+// inputs put back, the warp).
+constexpr double kSplitCostFirst = 0.77, kSplitCostMiddle = 0.62, kSplitCostLast = 1.13;
+// The N-part partition at step boundaries that minimizes the ratio of the largest to the smallest part (with the
+// frames' own costs above); a cut inside a tile-counter chain is never allowed (`allowed[i]`: a cut before step i).
+std::vector<uint32_t> pick_cuts(const std::vector<double>& est, const std::vector<bool>& allowed, int N, double of,
+                                double om, double ol) {
+    const int n = int(est.size());
+    if (N < 2 || N > n) return {};
+    std::vector<double> cum(size_t(n) + 1, 0.0);
+    for (int i = 0; i < n; ++i) cum[size_t(i) + 1] = cum[size_t(i)] + est[size_t(i)];
+    const int K = n + 1;
+    auto ok = [&](int b) { return b == 0 || b == n || allowed[size_t(b)]; };
+    auto D = [&](int a, int b) { return cum[size_t(b)] - cum[size_t(a)] + (a == 0 ? of : b == n ? ol : om); };
+    const double mean = (cum[size_t(n)] + of + (N - 2) * om + ol) / N;
+    std::vector<double> sums;
+    for (int a = 0; a < K; ++a)
+        for (int b = a + 1; b < K; ++b) {
+            if (!ok(a) || !ok(b)) continue;
+            const double d = D(a, b);
+            if (d > 0 && d <= mean + 1e-9) sums.push_back(d);
+        }
+    std::sort(sums.begin(), sums.end());
+    sums.erase(std::unique(sums.begin(), sums.end()), sums.end());
+    const double kInf = 1e18;
+    double best = kInf; std::vector<uint32_t> cuts;
+    std::vector<double> dp(static_cast<size_t>(K)), nd(static_cast<size_t>(K));
+    std::vector<std::vector<int>> arg(static_cast<size_t>(N), std::vector<int>(static_cast<size_t>(K), 0));
+    // for each candidate smallest part m (largest first): the partition whose parts are all >= m with the smallest
+    // largest part; the best ratio over all m
+    for (size_t q = sums.size(); q-- > 0;) {
+        const double m = sums[q];
+        if (best < kInf && best <= mean / m) break;
+        std::fill(dp.begin(), dp.end(), kInf); dp[0] = 0;
+        for (int j = 0; j < N; ++j) {
+            std::fill(nd.begin(), nd.end(), kInf);
+            for (int b = 0; b < K; ++b) {
+                if (!ok(b)) continue;
+                int am = 0;
+                for (int a = 0; a < b; ++a) {
+                    if (dp[size_t(a)] >= kInf || !ok(a)) continue;
+                    const double d = D(a, b);
+                    if (d < m - 1e-12) continue;
+                    const double v = std::max(dp[size_t(a)], d);
+                    if (v < nd[size_t(b)]) { nd[size_t(b)] = v; am = a; }
+                }
+                arg[size_t(j)][size_t(b)] = am;
+            }
+            dp.swap(nd);
+        }
+        if (dp[size_t(n)] >= kInf) continue;
+        const double r = dp[size_t(n)] / m;
+        if (r < best - 1e-12) {
+            best = r; cuts.clear();
+            int b = n;
+            for (int j = N - 1; j > 0; --j) { b = arg[size_t(j)][size_t(b)]; cuts.push_back(uint32_t(b)); }
+            std::sort(cuts.begin(), cuts.end());
+        }
+    }
+    return cuts;
+}
+FrameHint frame_hint() { std::lock_guard<std::mutex> l(g_hint_mutex); return g_hint; }
+}  // namespace
+void set_frame_hint(const FrameHint& h) { std::lock_guard<std::mutex> l(g_hint_mutex); g_hint = h; }
+
+std::vector<uint32_t> Runtime::split_cuts(int parts, std::string* source) {
+    auto& sp = impl_->split;
+    auto it = sp.cuts.find(parts);
+    const auto& st = impl_->session.steps;
+    const bool table = impl_->network == NetworkModel::SmallFp8 && !impl_->small_fp8_optimized && st.size() == 71;
+    const std::string src = table ? "measured per-step costs of CC_SMALL_FP8 (RDNA3, 2258x1270), scaled by pixels"
+                                  : "per-step costs modelled from each step's workgroups";
+    if (source) *source = src;
+    if (it != sp.cuts.end()) return it->second;
+    const double scale = double(impl_->mw) * double(impl_->mh) / kRefPixels;
+    std::vector<double> est(st.size());
+    if (table) {
+        for (size_t i = 0; i < st.size(); ++i) est[i] = kSmallFp8StepMs[i] * scale;
+    } else {
+        double sum = 0;
+        for (size_t i = 0; i < st.size(); ++i) { est[i] = double(st[i].gx) * st[i].gy * st[i].gz; sum += est[i]; }
+        for (auto& e : est) e = sum > 0 ? e / sum * 22.387 * scale : 0.0;   // (the table's total)
+    }
+    // a cut before step i is allowed unless step i - 1 ends inside a chain of tile counters (nr_graph.cpp NR_TCHAIN)
+    std::vector<bool> allowed(st.size() + 1, true);
+    for (size_t i = 1; i < st.size(); ++i)
+        if (i - 1 < impl_->session.runner.no_barrier_after.size() && impl_->session.runner.no_barrier_after[i - 1]) allowed[i] = false;
+    std::vector<uint32_t> cuts = pick_cuts(est, allowed, parts, kSplitCostFirst * scale, kSplitCostMiddle * scale,
+                                           kSplitCostLast * scale);
+    // NR_SPLIT_CUTS=c1,c2,.. (tests): fixed cuts, used when there are parts - 1 of them, ascending, inside the network
+    if (const char* e = std::getenv("NR_SPLIT_CUTS")) {
+        std::vector<uint32_t> v; std::string t(e); size_t a = 0;
+        while (a < t.size()) {
+            size_t b = t.find(',', a); if (b == std::string::npos) b = t.size();
+            v.push_back(uint32_t(std::atoi(t.substr(a, b - a).c_str()))); a = b + 1;
+        }
+        bool ok = int(v.size()) == parts - 1;
+        for (size_t k = 0; ok && k < v.size(); ++k) ok = v[k] >= 1 && v[k] < st.size() && (k == 0 || v[k] > v[k - 1]);
+        if (ok) cuts = v;
+    }
+    std::string list;
+    for (uint32_t c : cuts) list += (list.empty() ? "" : ",") + std::to_string(c);
+    nr::logf("[nr] [Reuse] Split over %d frames: cuts before steps %s of %zu (%s)", parts, list.empty() ? "none" : list.c_str(),
+             st.size(), src.c_str());
+    sp.cuts[parts] = cuts;
+    return cuts;
+}
+
+bool Runtime::reuse_allowed() const { return impl_->reuse; }
+
+Runtime::ReuseCounts Runtime::reuse_counts() {
+    auto& sp = impl_->split;
+    ReuseCounts n;
+    n.ran = impl_->reuse_ran; n.carried = impl_->reuse_carried;
+    n.cycles = sp.cycles; n.dropped = sp.dropped; n.whole = sp.whole; n.waits = sp.waits; n.aligned = sp.aligned;
+    impl_->reuse_ran = impl_->reuse_carried = 0;
+    sp.cycles = sp.dropped = sp.whole = sp.waits = sp.aligned = 0;
+    n.parts = sp.last_parts;
+    const auto it = sp.cuts.find(sp.last_parts);
+    if (it != sp.cuts.end()) for (uint32_t c : it->second) n.cuts += (n.cuts.empty() ? "" : ",") + std::to_string(c);
+    return n;
 }
 
 EngineResult Runtime::record_engine(VkCommandBuffer cmd, const EngineFrame& frame,
@@ -2848,12 +3081,150 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                 tgt->after == VK_IMAGE_LAYOUT_PREINITIALIZED))
         throw std::invalid_argument("invalid NR target frame");
     const VkImage wb = tgt ? tgt->image : frame.image;
+    // [Reuse] Every N + Split: does this frame take part, and does it run the whole network, a part of it or none?
+    // Decided once, here, from the controls and the stored state; everything below reads `reuse_frame`, `reuse_skip`
+    // and the Split kind. Not with a NetworkSplit (NRFrameReuse records its own network in two parts).
+    bool reuse_frame = impl_->reuse && temporal && c.reuse_every >= 2 && c.apply_model && passes == 1 && !mask && !split;
+    if (reuse_frame) {
+        if (!impl_->reuse_owned) { impl_->reuse_owned = true; impl_->reuse_feature = temporal->feature; }
+        else if (impl_->reuse_feature != temporal->feature) reuse_frame = false;
+    }
+    bool reuse_skip = false;
+    // Whole: the whole network (a cycle could not run); Wait: no part this frame; Part / Last: a part of a cycle
+    enum class SplitKind { Off, Whole, Wait, Part, Last };
+    SplitKind sk = SplitKind::Off;
+    size_t sk_lo = 0, sk_hi = 0;
+    bool sk_capture = false, sk_slot_in = false, sk_ring_add = false, sk_zero = false;
+    int sk_slot = -1, sk_cap = -1;
+    auto& cy = impl_->split;
+    const bool split_on = reuse_frame && engine && c.reuse_split && c.reuse_every <= 8 && !cy.off;
+    // A cycle dropped after some of its parts ran leaves the arena's tile counters and sync words behind (sk_zero: zeroed
+    // below, before this frame's network). Here: Split or reuse switched off, or Every 1, with a cycle in flight.
+    auto drop_cycle = [&] {
+        if (cy.active && cy.j > 0) sk_zero = true;
+        if (cy.active || cy.pending >= 0) ++cy.dropped;
+        cy.active = false; cy.pending = -1; cy.ring_n = 0;
+    };
+    if (!split_on && (cy.active || cy.pending >= 0)) { drop_cycle(); cy.n = 0; }
+    if (reuse_frame) {
+        float jx = 0.0f; bool jit = false; uint64_t serial = 0;
+        if (engine && engine->jitter_known) { jit = true; jx = engine->jitter_x; serial = engine->serial; }
+        else if (engine) {
+            const FrameHint h = frame_hint();
+            if (h.jitter_known) { jit = true; jx = h.jitter_x; }
+            serial = engine->serial ? engine->serial : h.serial;
+        }
+        int phase = jit ? std::clamp(c.reuse_phase, 0, 2) : 0;
+        const bool aligned = !temporal->reset && (phase == 1 ? jx < 0.0f : phase == 2 ? jx >= 0.0f : false);
+        const int64_t f = ++cy.frame;
+        const int N = c.reuse_every;
+        if (aligned) cy.last_aligned = f;
+        // Alternating jitter gives an aligned frame at f or f - 1. None in the last 2 frames (static jitter, a menu, another
+        // pattern): scheduled as Phase 0 until aligned frames come back, rather than waiting for a frame that does not come.
+        if (phase != 0 && f - cy.last_aligned > 2) phase = 0;
+        reuse_skip = impl_->reuse_have && !temporal->reset && impl_->reuse_since + 1 < uint32_t(N);
+        if (!split_on && phase != 0) {
+            // the network on aligned frames, every N frames on average (odd N: gaps N - 1 and N + 1)
+            const bool run_now = cy.ideal < 0 || (aligned && f >= cy.ideal - 1) || f >= cy.ideal + 1;
+            reuse_skip = impl_->reuse_have && !temporal->reset && !run_now;
+        }
+        if (split_on) {
+            // Every changed (NR Control, live): a cycle in flight is dropped, and this frame runs the whole network
+            bool n_changed = false;
+            if (cy.n != N) {
+                n_changed = cy.n != 0;
+                if (n_changed) drop_cycle();
+                cy.n = N; cy.active = false; cy.pending = -1; cy.ring_n = 0;
+            }
+            const std::vector<uint32_t> cuts = split_cuts(N);
+            cy.last_parts = N;
+            bool drop = !impl_->reuse_have || temporal->reset || cuts.size() != size_t(N - 1) || n_changed;
+            if (serial && cy.last_serial && serial != cy.last_serial + 1) drop = true;   // a frame this runtime did not see
+            if (serial) cy.last_serial = serial;
+            {
+                std::lock_guard<std::mutex> l(g_arena_mutex);
+                const auto a = g_arena_user.find(impl_->session.act.handle);
+                if (a != g_arena_user.end() && a->second != impl_.get() && cy.frame > 0) {
+                    // another runtime ran in this network memory (between two parts, it would have overwritten the cycle)
+                    drop = true;
+                    if (!cy.off) nr::logf("[nr] [Reuse] Split: another network used this network's memory; Split is off for this "
+                                          "runtime from now on (the whole network every %d frames)", N);
+                    cy.off = true; sk_zero = true;
+                }
+            }
+            if (!cy.made) {
+                auto& ss = impl_->session;
+                nrvk::ImageHeap* saved = ss.ctx.heap; ss.ctx.heap = nullptr;
+                const auto& t0 = impl_->temporal;
+                for (int k = 0; k < 2; ++k) {
+                    cy.col[k] = ss.ctx.image(ss.tex_in.w, ss.tex_in.h, ss.tex_in.format, true, false, false);
+                    cy.flow[k] = ss.ctx.image(t0.lw[0], t0.lh[0], VK_FORMAT_R32G32_SFLOAT, false, false);
+                    if (t0.depth.handle) cy.dep[k] = ss.ctx.image(t0.depth.w, t0.depth.h, t0.depth.format, false, false);
+                }
+                cy.live_col = ss.ctx.image(ss.tex_in.w, ss.tex_in.h, ss.tex_in.format, true, false, false);
+                cy.live_flow = ss.ctx.image(t0.lw[0], t0.lh[0], VK_FORMAT_R32G32_SFLOAT, false, false);
+                for (auto& r : cy.ring) r = ss.ctx.image(t0.lw[0], t0.lh[0], VK_FORMAT_R32G32_SFLOAT, false, false);
+                ss.ctx.heap = saved;
+                cy.made = true;
+            }
+            if (!drop) {
+                // a capture: the next cycle's input frame (with Phase on an aligned frame, else when the schedule says)
+                const int64_t ns = cy.active ? f + (N - cy.j) : std::max(cy.next_slot, f);
+                const bool want = cy.pending < 0 &&
+                    (phase == 0 ? (!cy.active && cy.next_slot <= f)
+                                : ((aligned && ns <= f + 1) || (!cy.active && cy.next_slot + 1 <= f)));
+                if (want) {
+                    const int k = cy.active ? (cy.cs ^ 1) : (cy.cs < 0 ? 0 : (cy.cs ^ 1));
+                    cy.pending = k; cy.slot[k].frame = f; cy.slot[k].aligned = aligned;
+                    sk_capture = true; sk_cap = k;
+                }
+                if (!cy.active && cy.pending >= 0 && cy.next_slot <= f) {
+                    cy.active = true; cy.cs = cy.pending; cy.pending = -1; cy.j = 0;
+                    if (cy.slot[cy.cs].aligned) ++cy.aligned;
+                }
+                if (cy.active) {
+                    const int j = cy.j;
+                    sk_lo = j == 0 ? 0 : cuts[size_t(j) - 1];
+                    sk_hi = j == N - 1 ? impl_->session.steps.size() : cuts[size_t(j)];
+                    sk = j == N - 1 ? SplitKind::Last : SplitKind::Part;
+                    sk_slot = cy.cs;
+                    sk_slot_in = sk == SplitKind::Last || (j == 0 && cy.slot[cy.cs].frame != f);
+                    sk_ring_add = sk != SplitKind::Last && cy.slot[cy.cs].frame < f;
+                } else {
+                    sk = SplitKind::Wait; ++cy.waits;
+                    sk_ring_add = cy.pending >= 0 && cy.slot[cy.pending].frame < f;
+                }
+                if (sk_ring_add && cy.ring_n >= Impl::kSplitRing) drop = true;
+            }
+            if (drop) {
+                drop_cycle();
+                sk = SplitKind::Whole; sk_capture = false; sk_ring_add = false; sk_slot_in = false;
+            }
+            reuse_skip = sk != SplitKind::Whole;
+        }
+        if (!impl_->reuse_have || temporal->reset) impl_->reuse_since = 0;
+        if (split_on && sk == SplitKind::Whole) { cy.next_slot = f + N; ++cy.whole; }
+        if (!split_on && !reuse_skip) {
+            const bool on_time = cy.ideal >= 0 && f >= cy.ideal - 1 && f <= cy.ideal + 1 && !temporal->reset;
+            cy.ideal = on_time ? cy.ideal + N : f + N;
+        }
+    } else if (impl_->reuse && (!temporal || !impl_->reuse_owned || impl_->reuse_feature == temporal->feature)) {
+        // Reuse is not in use by the feature that owns the stored edit: the edit goes stale as soon as a frame is
+        // answered another way.
+        impl_->reuse_have = false;
+        impl_->reuse_since = 0;
+    }
+    // The network frame after carried ones has no usable history: its predecessor in the history image is the last
+    // network frame, several frames of motion back.
+    const bool reuse_after_skip = reuse_frame && !reuse_skip && impl_->reuse_since > 0;
+    // (a frame that takes part reads its input, motion and depth through the runtime's own images, which the reuse passes
+    // and Split's captures read and replace: the in-place paths below are off for it)
     // The caller's colour (and depth) sampled in place, when this frame allows
     // it: see Impl::DirectSrc. Null means the copies below, as always.
     const Impl::DirectSrc* ds = nullptr;
     // post_alpha: no alpha pass - after the network only the write-back touches the frame.
     const bool colour_direct =
-        NR_DIRECT_SAMPLE && !impl_->direct_src_failed && impl_->post_alpha && engine &&
+        NR_DIRECT_SAMPLE && !reuse_frame && !impl_->direct_src_failed && impl_->post_alpha && engine &&
         temporal && !mask && passes == 1 &&
         impl_->temporal.pingpong && impl_->transfer != Transfer::Encoded &&
         (frame.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && frame.width == nw && frame.height == nh;
@@ -2871,7 +3242,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     // linearly filterable format, whatever the pass count (every pass reads the
     // frame's vectors), as NVIDIA's DLL reads them.
     const bool motion_direct =
-        NR_DIRECT_MOTION && !impl_->motion_src_failed && engine && temporal && !mask && engine->motion.image &&
+        NR_DIRECT_MOTION && !reuse_frame && !impl_->motion_src_failed && engine && temporal && !mask && engine->motion.image &&
         (engine->motion.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && impl_->filters_linearly(engine->motion.format);
     // (research NR_DIRECT_STORE=1): the post block stores into the frame itself.
     // With a separate target (storage-capable) the post block stores into it and the
@@ -2887,7 +3258,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     // the plain path (no temporal, no engine frame) samples the caller's colour in place
     // too - the input copy goes. Research switch NR_PLAIN_DIRECT=0 turns it off.
     static const bool plain_env = !(std::getenv("NR_PLAIN_DIRECT") && !std::atoi(std::getenv("NR_PLAIN_DIRECT")));
-    const bool plain_direct = plain_env && !temporal && !engine && !mask && passes == 1 && impl_->plain_pre &&
+    const bool plain_direct = plain_env && !reuse_frame && !temporal && !engine && !mask && passes == 1 && impl_->plain_pre &&
         impl_->plain_post && !impl_->direct_src_failed && impl_->post_alpha &&
         impl_->transfer != Transfer::Encoded && (frame.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
         frame.width == nw && frame.height == nh;
@@ -3008,6 +3379,8 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     }
     bool gate = false;
     uint32_t pre_seed = 0;
+    float frame_params[12] = {};
+    bool frame_depth = false, net_stamped = false, ran_steps = false;
     if (temporal) {
         // The original's gate, all three terms, resolved here and nowhere else:
         // the first-frame latch, DLSSNR.Reset, and a motion source existing at
@@ -3164,6 +3537,10 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         if (fs && !engine)
             for (unsigned k = 0; k < kTemporalLevels; ++k) copy_general(t.luma[p][k], fs->estimator_luma[k]);
         if (fs) fs->estimated_previous = !engine;
+        // [Reuse]: the history gate closed on the network frame after carried ones (its history is several frames of
+        // motion old) and on a Split part (its cycle's input frame's parameters, gate closed, are put in place: slot_in);
+        // the estimator's flow above still ran, the reuse passes read it.
+        if (reuse_after_skip || sk == SplitKind::Part || sk == SplitKind::Last) gate = false;
         // The estimator writes normalized backward motion, so the consumer's
         // MVecScale pair is 1.0.
         const bool have_depth = engine && engine->depth.image && !impl_->depth_unread && !impl_->motion_without_depth;
@@ -3204,7 +3581,74 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         for (int i = 0; i < 2; ++i) { b[i].srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;b[i].dstAccessMask=VK_ACCESS_SHADER_READ_BIT; }
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,2,b,0,nullptr);
         if (impl_->weight_hook) impl_->weight_hook(cmd, t.params.handle, 3u * 4u, params[3]);
+        std::memcpy(frame_params, params, sizeof params);
+        frame_depth = have_depth;
     }
+    // [Reuse] Split's copies. Our images rest in GENERAL, tex_in in SHADER_READ_ONLY_OPTIMAL.
+    auto xcopy = [&](const nrvk::Context::Image& src, VkImageLayout sl, const nrvk::Context::Image& dst, VkImageLayout dl) {
+        barrier(cmd, src.handle, sl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        barrier(cmd, dst.handle, dl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageCopy r{};
+        r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.extent = {src.w, src.h, 1};
+        vkCmdCopyImage(cmd, src.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        barrier(cmd, src.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sl, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        barrier(cmd, dst.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dl, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    };
+    const VkImageLayout kG = VK_IMAGE_LAYOUT_GENERAL, kIn = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    // a cycle's input frame put in place of this frame's: tex_in, the motion field, depth, the pre and post blocks'
+    // parameters (the capture's, its gate closed)
+    auto slot_in = [&](int k) {
+        auto& tt = impl_->temporal;
+        xcopy(cy.col[k], kG, s.tex_in, kIn);
+        xcopy(cy.flow[k], kG, tt.flow[0], kG);
+        if (frame_depth && cy.dep[k].handle) xcopy(cy.dep[k], kG, tt.depth, kG);
+        VkBufferMemoryBarrier b[2]{{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}};
+        for (int i = 0; i < 2; ++i) {
+            b[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT; b[i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b[i].srcQueueFamilyIndex = b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b[i].buffer = i ? tt.pre_params.handle : tt.params.handle; b[i].size = VK_WHOLE_SIZE;
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 2, b, 0, nullptr);
+        vkCmdUpdateBuffer(cmd, tt.params.handle, 0, sizeof cy.slot[k].params, cy.slot[k].params);
+        vkCmdUpdateBuffer(cmd, tt.pre_params.handle, 0, sizeof cy.slot[k].params, cy.slot[k].params);
+        for (int i = 0; i < 2; ++i) { b[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT; }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 2, b, 0, nullptr);
+    };
+    if (sk_zero) {
+        // The graph's tile counters and sync words count whole graph executions (nr_graph.cpp NR_TCHAIN): a cycle stopped
+        // after a part leaves them behind, and every later wait would time out. The arena as a build leaves it (zero), as
+        // NrSession::retarget makes it for a new plan: the next network starts like a first frame.
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkCmdFillBuffer(cmd, s.act.handle, 0, (VkDeviceSize(s.arena_total) + 3) / 4 * 4, 0);
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    if (sk != SplitKind::Off && !cy.laid) {
+        for (auto* im : {&cy.col[0], &cy.col[1], &cy.flow[0], &cy.flow[1], &cy.dep[0], &cy.dep[1], &cy.live_col, &cy.live_flow})
+            if (im->handle) barrier(cmd, im->handle, VK_IMAGE_LAYOUT_UNDEFINED, kG, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        for (auto& im : cy.ring)
+            barrier(cmd, im.handle, VK_IMAGE_LAYOUT_UNDEFINED, kG, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        cy.laid = true;
+    }
+    if (sk_capture) {
+        auto& tt = impl_->temporal;
+        xcopy(s.tex_in, kIn, cy.col[sk_cap], kG);
+        xcopy(tt.flow[0], kG, cy.flow[sk_cap], kG);
+        if (frame_depth && cy.dep[sk_cap].handle) xcopy(tt.depth, kG, cy.dep[sk_cap], kG);
+        std::memcpy(cy.slot[sk_cap].params, frame_params, sizeof frame_params);
+        cy.slot[sk_cap].params[0] = 0.0f;   // the history gate closed, as on the network frame after carried ones
+        cy.slot[sk_cap].seed = pre_seed;
+    }
+    if (sk_ring_add) xcopy(impl_->temporal.flow[0], kG, cy.ring[cy.ring_n++], kG);
     if (!temporal && !mask) {
         // No motion source: the seed is 0 unless Controls::noise_every_frame, then the DLL's counter.
         uint32_t& seed = c.feature ? impl_->plain_seeds[c.feature] : impl_->plain_seed;
@@ -3299,10 +3743,47 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     }
-    // The pass (one: a caller stacks passes as runs of its own).
-    for (uint32_t pass = 0; pass < passes; ++pass) {
+    if (reuse_frame) reuse_skip && sk != SplitKind::Last ? ++impl_->reuse_carried : ++impl_->reuse_ran;
+    // [Reuse] the motion step: the accumulated motion since the stored edit's frame extended by the field in t.flow[0]
+    auto accumulate = [&](uint32_t next, bool first, float sx, float sy) {
+        auto& tt = impl_->temporal;
+        struct { uint32_t w, h; float sx, sy; uint32_t first; } mp{tt.lw[0], tt.lh[0], sx, sy, first ? 1u : 0u};
+        dispatch(cmd, impl_->reuse_motion[next], (tt.lw[0] + 7) / 8, (tt.lh[0] + 7) / 8, 1, &mp, sizeof mp);
+    };
+    // [Reuse] a frame that carries the edit: its answer is its own input plus the stored edit carried by the motion
+    // since. Before the network (a Split part puts its cycle's input in place of this frame's), or after a cycle's last
+    // part (which stores the edit it carries).
+    auto carry = [&] {
+        const bool first = impl_->reuse_since == 0;
+        const uint32_t next = first ? 0u : impl_->reuse_acc_cur ^ 1u;
+        accumulate(next, first, engine ? engine->motion_scale_x : 1.0f, engine ? engine->motion_scale_y : 1.0f);
+        compute_barrier(cmd);
+        // the accumulated motion's mean length, for the fade: the largest length first, the sum only where the fade
+        // could act (runtime_reuse_stat.comp)
+        const float limit = std::max(c.reuse_fade, 0.0f) * float(nw) / 1920.0f;
+        struct { uint32_t w, h; float sx, sy, px, py, limit; uint32_t exact; } sp{t.lw[0], t.lh[0], 1.0f, 1.0f, float(nw),
+            float(nh), limit, uint64_t(t.lw[0]) * t.lh[0] <= (1ull << 24) ? 1u : 0u};
+        static_assert(sizeof sp == 32, "reuse stat push");
+        dispatch(cmd, impl_->reuse_stat_max[next], (sp.w * sp.h + 4095u) / 4096u, 1, 1, &sp, sizeof sp);
+        compute_barrier(cmd);
+        dispatch(cmd, impl_->reuse_stat[next], 1, 1, 1, &sp, sizeof sp);
+        compute_barrier(cmd);
+        struct { uint32_t w, h, mw, mh, round_u8; float limit; } wp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit};
+        dispatch(cmd, impl_->reuse_warp[next], (nw + 7) / 8, (nh + 7) / 8, 1, &wp, sizeof wp);
+        compute_barrier(cmd);
+        impl_->reuse_acc_cur = next;
+        ++impl_->reuse_since;
+        info.reused = true;
+    };
+    if (reuse_skip && sk != SplitKind::Last) carry();
+    if (sk == SplitKind::Part && cy.j == 0) pre_seed = cy.slot[sk_slot].seed;
+    // the steps this frame runs: all of them, or a Split part's
+    const size_t steps_lo = sk == SplitKind::Part || sk == SplitKind::Last ? sk_lo : 0;
+    const size_t steps_hi = sk == SplitKind::Part || sk == SplitKind::Last ? sk_hi : s.steps.size();
+    // The pass (one: a caller stacks passes as runs of its own). None on a frame that only carries the edit.
+    for (uint32_t pass = 0; pass < (reuse_skip && sk != SplitKind::Part && sk != SplitKind::Last ? 0u : passes); ++pass) {
         ColourFrame shot_in{}, shot_out{};
-        const bool snapshot = c.model_capture && pass + 1 == passes;
+        const bool snapshot = c.model_capture && pass + 1 == passes && (sk == SplitKind::Off || sk == SplitKind::Whole);
         if (snapshot) {
             shot_in.image = ds ? frame.image : s.tex_in.handle;
             shot_in.format = ds ? frame.format : s.tex_in.format;
@@ -3315,9 +3796,15 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         }
         const bool time_net = impl_->timing_ok && impl_->split_timing && !split;
         const uint32_t net_query = timing_slot * impl_->timing_stride + 2 + 2 * pass;
+        if (sk == SplitKind::Last) {   // this frame's own input kept, for the carry after the cycle's last part
+            xcopy(s.tex_in, kIn, cy.live_col, kG);
+            xcopy(impl_->temporal.flow[0], kG, cy.live_flow, kG);
+        }
+        if (sk_slot_in) slot_in(sk_slot);
         if (c.network_timestamp) c.network_timestamp(cmd, true);
         if (time_net) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing, net_query);
-        for (size_t i = 0; i < s.steps.size(); ++i) {
+        if (steps_lo < steps_hi) ran_steps = true;
+        for (size_t i = steps_lo; i < steps_hi; ++i) {
             if (split && i == split->actual_before_step) {   // (a network timestamp: the first part ends, the second begins)
                 compute_barrier(cmd);
                 if (c.network_timestamp) c.network_timestamp(cmd, false);
@@ -3386,7 +3873,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             // stays full, because the passes that follow it are not part of
             // either contract - they were not built with device-scoped loads
             // and the arena is not the only thing they read.
-            const bool last = i + 1 >= s.steps.size() || (split && i + 1 == split->actual_before_step);
+            const bool last = i + 1 >= steps_hi || (split && i + 1 == split->actual_before_step);   // (a Split part ends with the full barrier)
             // C=512 dispatches joined by tile counters (nr_graph.cpp NR_TCHAIN) have no barrier.
             if (!last && i < s.runner.no_barrier_after.size() && s.runner.no_barrier_after[i]) continue;
             compute_barrier(cmd, s.runner.exec_barrier && !last,
@@ -3399,17 +3886,56 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             compute_barrier(cmd);
             if (c.network_timestamp) c.network_timestamp(cmd, true);
         }
-        if (time_net) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing, net_query + 1);
+        if (time_net) { vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing, net_query + 1); net_stamped = true; }
         if (c.network_timestamp) c.network_timestamp(cmd, false);
         if (snapshot) c.model_capture(cmd, shot_in, shot_out, true);
+    }
+    if (sk == SplitKind::Last) {
+        // The cycle's last part ran on its input frame: its edit stored, the motion since that frame replayed into the
+        // accumulator, this frame's own input put back, and this frame's answer carried from the new edit.
+        auto& tt = impl_->temporal;
+        struct { uint32_t w, h; } stp{nw, nh};
+        dispatch(cmd, impl_->reuse_store, (nw + 7) / 8, (nh + 7) / 8, 1, &stp, sizeof stp);
+        compute_barrier(cmd);
+        impl_->reuse_have = true;
+        impl_->reuse_since = 0;
+        // the parts' post wrote hwrite (the pair is the same on every part: it moves only here)
+        if (tt.pingpong) {
+            tt.hcur = tt.hwrite;
+            if (fs && impl_->rotation()) { impl_->slot_pairs[temporal->feature] = {tt.hread, tt.hwrite}; fs->slot = int(tt.hwrite); }
+        }
+        for (int r = 0; r < cy.ring_n; ++r) {
+            xcopy(cy.ring[r], kG, tt.flow[0], kG);
+            const bool first = impl_->reuse_since == 0;
+            const uint32_t next = first ? 0u : impl_->reuse_acc_cur ^ 1u;
+            accumulate(next, first, engine->motion_scale_x, engine->motion_scale_y);
+            compute_barrier(cmd);
+            impl_->reuse_acc_cur = next;
+            ++impl_->reuse_since;
+        }
+        xcopy(cy.live_col, kG, s.tex_in, kIn);
+        xcopy(cy.live_flow, kG, tt.flow[0], kG);
+        cy.ring_n = 0; cy.active = false; cy.next_slot = cy.frame + 1; ++cy.cycles;
+        carry();
+    }
+    if (sk == SplitKind::Part) ++cy.j;
+    if (ran_steps) { std::lock_guard<std::mutex> l(g_arena_mutex); g_arena_user[s.act.handle] = impl_.get(); }
+    if (reuse_frame && !reuse_skip) {
+        // this network frame's edit, for the frames that carry it
+        struct { uint32_t w, h; } stp{nw, nh};
+        dispatch(cmd, impl_->reuse_store, (nw + 7) / 8, (nh + 7) / 8, 1, &stp, sizeof stp);
+        compute_barrier(cmd);
+        impl_->reuse_have = true;
+        impl_->reuse_since = 0;
     }
     if (temporal) {
         // The latch is set after every recorded frame and `reset` never clears
         // it: reset suppresses consumption, it does not un-write the buffer.
         if (fs) { fs->latch = true; fs->parity ^= 1u; }
         else { t.latch = true; t.parity ^= 1u; }
-        // The post variant wrote this frame's history into the other image (hwrite, now the feature's).
-        if (t.pingpong) {
+        // The post variant wrote this frame's history into the other image (hwrite, now the feature's) - not on a frame
+        // that carried the edit or ran a Split part (nothing was written; the cycle's last part moves it).
+        if (t.pingpong && !reuse_skip) {
             t.hcur = t.hwrite;
             if (fs && impl_->rotation()) { impl_->slot_pairs[temporal->feature] = {t.hread, t.hwrite}; fs->slot = int(t.hwrite); }
         }
@@ -3424,7 +3950,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         s.ctx.destroy(impl_->retiring[i].first);
         impl_->retiring.erase(impl_->retiring.begin() + long(i));
     }
-    info.network_dispatches = uint32_t(s.steps.size()) * passes;
+    info.network_dispatches = reuse_skip ? 0u : uint32_t(s.steps.size()) * passes;
     if (c.apply_model) {
         if (mask) {
             struct { uint32_t w,h;float intensity; } push{frame.width,frame.height,c.intensity};
@@ -3515,7 +4041,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     if (impl_->timing_ok && !split) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing,
                             timing_slot * impl_->timing_stride + 1);
-        impl_->slot_passes[timing_slot] = impl_->split_timing ? passes : 0;
+        impl_->slot_passes[timing_slot] = impl_->split_timing ? (sk == SplitKind::Off ? passes : (net_stamped ? 1u : 0u)) : 0;
         ++impl_->timings_recorded;
         impl_->timing_slot = (timing_slot + 1) % Impl::kTimingSlots;
         // Collect whatever has finished. Never waits; the caller is a render

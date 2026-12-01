@@ -159,6 +159,25 @@ struct Controls {
     // for the post block). The post block's blend is history_strength's: 0 closes its gate.
     bool pre_history = true;
     bool model_capture_allowed = true; // an outer multipass host arms only its final pass
+    // [Reuse] Every N + Split (dlssnr-amd.ini; RuntimeConfig::reuse). 0 or 1 (the default): the network runs on every
+    // frame, as before. N = 2..8: it runs for every Nth frame only, and the frames between carry its last edit forward -
+    // the edit (its answer minus what it was shown), looked up where the motion accumulated since says each pixel was -
+    // onto what the network would have been shown this frame. A frame with `reset` always runs the network. Needs the
+    // temporal path (the engine's motion vectors, or the estimator's), one pass and no control mask; a runtime serves it
+    // to the first feature that asks (others run the network as usual).
+    int reuse_every = 0;
+    // With reuse_every N: one network run spread over N frames, one part (a run of its steps, cut where the costs
+    // balance: Runtime::split_cuts) per frame, so every frame costs about the same; the edit shown is then N - 1 frames
+    // older than without Split. Off: the whole network on one frame of every N, the others almost free.
+    bool reuse_split = true;
+    // With reuse_every N: 0 (the default) no alignment. 1: the network (or a split cycle's input frame) on frames whose
+    // camera jitter x is negative, 2: positive (EngineFrame::jitter_x, or the host's FrameHint) - for an upscaler that
+    // does its own heavy work on alternate frames by the jitter's sign; odd N then alternates gaps of N - 1 and N + 1.
+    // Frames without a known jitter, or 2 frames in a row without such a frame, schedule as 0.
+    int reuse_phase = 0;
+    // How far the picture may have moved since the stored edit's frame, mean pixels of a 1080p-wide frame, for the
+    // whole edit to be carried: past it the edit fades out, gone at twice it. 0: no fade.
+    float reuse_fade = 400.0f;
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;
 };
@@ -246,6 +265,11 @@ struct RuntimeConfig {
     // beyond this build's need, for other networks to fit.
     std::shared_ptr<ActArenaRef> act_arena;
     double act_slack = 1.0;
+    // Able to run Controls::reuse_every: makes the stored edit, the motion accumulators and Split's images, and turns
+    // the direct-sampling and direct-store paths and the lazy input / answer images off (a frame that skips the network
+    // has no post block to store the answer, so the answer must exist as an image the reuse passes bind). Needs the
+    // temporal path (TemporalConfig::enable). Off, the runtime is exactly what it was.
+    bool reuse = false;
 };
 
 // SDR encoded RGB, source-sized and upright. Accepts RGBA32F and 8-bit RGBA/BGRA
@@ -325,6 +349,7 @@ struct TemporalFrame {
 struct RecordResult {
     uint32_t network_dispatches{};
     bool applied{};
+    bool reused{};   // Controls::reuse_every: the answer was the stored edit carried forward (no whole network ran)
     float effective_skin{}, effective_background{};
 
 };
@@ -398,7 +423,20 @@ struct EngineFrame {
     // Interleaved: what this pass would have written last frame, made from the slots' increments, so a pass that ran
     // several frames ago reads a history one frame old (read with this frame's own motion vectors).
     ColourFrame history;
+    // Controls::reuse_phase: the frame's camera jitter as the game handed it to the upscaler (pixels), and a serial
+    // of consecutive frames (0: not known; a gap drops a Split cycle). Not known: the host's FrameHint is used.
+    bool jitter_known = false;
+    float jitter_x = 0.0f, jitter_y = 0.0f;
+    uint64_t serial = 0;
 };
+// What a host knows of the frame being evaluated, for record_engine calls whose EngineFrame does not carry it (the
+// OptiScaler plugin reads it from the NGX parameters of the evaluate that runs NR): Controls::reuse_phase.
+struct FrameHint {
+    uint64_t serial = 0;
+    bool jitter_known = false;
+    float jitter_x = 0.0f, jitter_y = 0.0f;
+};
+void set_frame_hint(const FrameHint&);
 
 struct EngineResult {
     RecordResult frame;
@@ -465,6 +503,19 @@ public:
     // split and its begin in the second there too (two pairs: the first part's and the second part's).
     EngineResult record_engine_split(VkCommandBuffer, const EngineFrame&, const Controls&, NetworkSplit&);
     uint32_t network_steps() const;
+    // [Reuse] Every N + Split (RuntimeConfig::reuse): whether this runtime was built able to, and what it did since the
+    // last call - frames that ran the whole network, frames that carried the edit, Split cycles finished and dropped (a
+    // reset, a missed frame, Every changed or Split / reuse switched off with one in flight, the network memory used by
+    // another runtime), and the last cycle's parts and cuts.
+    struct ReuseCounts {
+        uint64_t ran{}, carried{}, cycles{}, dropped{}, whole{}, waits{}, aligned{};
+        int parts{}; std::string cuts;
+    };
+    bool reuse_allowed() const;
+    ReuseCounts reuse_counts();
+    // The cuts Split uses for `parts` parts of this runtime's network (step indices, ascending; empty: none fit) and
+    // where the per-step costs came from.
+    std::vector<uint32_t> split_cuts(int parts, std::string* source = nullptr);
     // What this runtime's recording uses lives (gpu::Uses) with the recording made now as well (a second part recorded
     // under another one's ticket).
     void touch_submission();
