@@ -10344,8 +10344,7 @@ bool d11_image(ID3D11Resource* r, D11Image& out) {
         nr::dlssnr::with_vk_session([&](nr::pe::Session& s) {
             const auto t = s.bridge11_twin(g_d11.device, r);
             h.image = t.image; h.format = t.format; h.width = t.width; h.height = t.height; h.layout = t.layout;
-            h.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            h.usage = t.usage;
         });
     } else {
         h = nr::pe::d3d11_image(r, g_d11.device);
@@ -10553,6 +10552,12 @@ void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device) {
     }
     D11Image target;
     if (!d11_image(g_d11_target, target)) return;
+    if ((target.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
+        static DXGI_FORMAT said_ro = DXGI_FORMAT_UNKNOWN;
+        if (said_ro != format) { said_ro = format; log("[nr] Present layers (D3D11): the back buffer's copy (DXGI format %d) has no storage use", int(format)); }
+        for (const VkPresentRun& r : runs) layer_note(*r.layer, 2, 3, "Present cannot serve this swap chain's colour format");
+        return;
+    }
     // the guide sets as DXVK has them now
     for (uint32_t k = 0; k < kPresentGuideSets; ++k) {
         VkGuideSet& g = P.sets[k];
@@ -10774,7 +10779,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
                                                   "before the upscaler does not run", int(copy_fmt)); }
                 }
             }
-            if (t.copy && d11_image(t.copy, copy)) {
+            if (t.copy && d11_image(t.copy, copy) && (copy.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
                 const D3D11_BOX box{rx, ry, 0, rx + rw, ry + rh, 1};
                 ctx->CopySubresourceRegion(t.copy, 0, 0, 0, 0, colour.res, 0, &box);
                 cmd = d11_begin();

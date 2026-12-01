@@ -560,7 +560,7 @@ bool Device::import_image(HANDLE handle, VkExternalMemoryHandleTypeFlagBits type
 }
 
 bool Device::create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                          std::string* why) {
+                          std::string* why, bool require_storage) {
     destroy(*out);
     const VkFormat vk = vulkan_colour_format_of(format);
     if (vk == VK_FORMAT_UNDEFINED) {
@@ -578,6 +578,10 @@ bool Device::create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height,
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     bool dedicated = false;
     if (storage && !external_ok(vk, base | VK_IMAGE_USAGE_STORAGE_BIT, type, &dedicated)) storage = false;
+    if (require_storage && !storage) {
+        *why = "the shared depth image cannot be written by a shader";
+        return false;
+    }
     if (!storage && !external_ok(vk, base, type, &dedicated)) {
         *why = "the driver cannot import a D3D12 texture of VkFormat " + std::to_string(unsigned(vk));
         return false;
@@ -615,7 +619,26 @@ bool Device::create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height,
     return true;
 }
 
-bool Device::d3d11_keyed_handover() const {
+namespace {
+// Keyed mutexes (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) require a DXGI 1.1+ adapter/factory;
+// D3D11 devices created from a DXGI 1.0 CreateDXGIFactory adapter reject them with E_INVALIDARG (e.g. FFXIV DX11).
+bool d3d11_supports_keyed_mutex(ID3D11Device* device) {
+    if (!device) return true;
+    IDXGIDevice* dxgi = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) || !dxgi) return false;
+    IDXGIAdapter* adapter = nullptr;
+    const HRESULT got = dxgi->GetAdapter(&adapter);
+    dxgi->Release();
+    if (FAILED(got) || !adapter) return false;
+    IDXGIFactory1* factory1 = nullptr;
+    const bool ok = SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory1))) && factory1 != nullptr;
+    if (factory1) factory1->Release();
+    adapter->Release();
+    return ok;
+}
+}  // namespace
+
+bool Device::d3d11_keyed_handover(ID3D11Device* device) const {
     // Default on when the driver exposes VK_KHR_win32_keyed_mutex: on AMD's Windows D3D11 driver a shared
     // ID3D11Fence alone occasionally lets Vulkan read the shared twin before D3D11's CopyResource is visible,
     // feeding the previous frame's NR output back in (periodic bright/dark flashes). NR_D11_VK_KEYED_MUTEX=0
@@ -635,12 +658,18 @@ bool Device::d3d11_keyed_handover() const {
         std::call_once(warned, [] {
             log("[nr] bridge: VK_KHR_win32_keyed_mutex unavailable; falling back to the shared fence for D3D11 hand-overs");
         });
+    } else if (device && !d3d11_supports_keyed_mutex(device)) {
+        static std::once_flag dxgi10_warned;
+        std::call_once(dxgi10_warned, [] {
+            log("[nr] bridge: D3D11 device uses a DXGI 1.0 adapter (no keyed mutexes); using the shared fence for D3D11 hand-overs");
+        });
+        return false;
     }
     return enabled && keyed_mutex_;
 }
 
 bool Device::create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                          std::string* why) {
+                          std::string* why, bool require_storage) {
     destroy(*out);
     const VkFormat vk = vulkan_colour_format_of(format);
     if (vk == VK_FORMAT_UNDEFINED) {
@@ -658,20 +687,26 @@ bool Device::create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height,
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     bool dedicated = false;
     if (storage && !external_ok(vk, base | VK_IMAGE_USAGE_STORAGE_BIT, type, &dedicated)) storage = false;
+    if (require_storage && !storage) {
+        *why = "the shared depth image cannot be written by a shader";
+        return false;
+    }
     if (!storage && !external_ok(vk, base, type, &dedicated)) {
         *why = "the driver cannot import a D3D11 texture of VkFormat " + std::to_string(unsigned(vk));
         return false;
     }
+    const bool keyed = d3d11_keyed_handover(device);
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width; desc.Height = height; desc.MipLevels = 1; desc.ArraySize = 1;
     desc.Format = format; desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (storage ? D3D11_BIND_UNORDERED_ACCESS : 0);
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
-                     (d3d11_keyed_handover() ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED);
+                     (keyed ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED);
     ID3D11Texture2D* texture = nullptr;
     HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
-    if (FAILED(hr) && (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && external_ok(vk, base, type, &dedicated)) {
+    if (FAILED(hr) && !require_storage && (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
+        external_ok(vk, base, type, &dedicated)) {
         storage = false;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         hr = device->CreateTexture2D(&desc, nullptr, &texture);
@@ -702,6 +737,7 @@ bool Device::create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height,
     if (!ok) { texture->Release(); return false; }
     out->d3d = texture;
     out->dxgi = format;
+    out->keyed = keyed;
     out->device = device;
     return true;
 }
@@ -753,6 +789,7 @@ bool Device::create_d3d10(ID3D10Device* device, uint32_t width, uint32_t height,
     if (!import_image(handle, type, width, height, vk, false, out, why)) { texture->Release(); return false; }
     out->d3d = texture;
     out->dxgi = format;
+    out->keyed = true;
     out->device = device;
     return true;
 }

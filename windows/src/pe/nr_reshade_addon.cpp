@@ -1670,11 +1670,16 @@ bool hudfix_record(VkCommandBuffer vk, const nr::HostDevice& host, const ImageOf
     const w2::Image back = image(H.back), out = image(H.out), stats = image(H.stats), hudless = image(H.hudless);
     for (const w2::Image* i : {&back, &out, &stats, &hudless})
         if (!i->image || !i->format) { hudfix_say("an image of its could not be seen in Vulkan; it does not run"); return false; }
-    for (const w2::Image* i : {&out, &stats})
+    for (const w2::Image* i : {&out, &stats}) {
         if (i->layout != VK_IMAGE_LAYOUT_GENERAL) {
             hudfix_say("an image of its is not in a storage layout (" + std::to_string(unsigned(i->layout)) + "); it does not run");
             return false;
         }
+        if (i->usage && !(i->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+            hudfix_say("an image of its has no storage use; it does not run");
+            return false;
+        }
+    }
     const auto run = [&](uint32_t mode, uint32_t source, const w2::Image& t0, const w2::Image* t1, const w2::Image* t2,
                          const w2::Image* t3, const w2::Image& u0, uint32_t width, uint32_t height) {
         w2::Dispatch d;
@@ -1718,6 +1723,7 @@ void hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p
                     const auto i = lookup(reinterpret_cast<IUnknown*>(r.handle));
                     nr::wilsjo2::Image o;
                     o.image = i.image; o.format = i.format; o.width = i.width; o.height = i.height; o.layout = i.layout;
+                    o.usage = i.usage;
                     return o;
                 };
                 return hudfix_record(vk, host, image, p);
@@ -1731,6 +1737,7 @@ void hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p
                     const auto i = lookup(reinterpret_cast<ID3D12Resource*>(r.handle), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
                     nr::wilsjo2::Image o;
                     o.image = i.image; o.format = i.format; o.width = i.width; o.height = i.height; o.layout = i.layout;
+                    o.usage = i.usage;
                     return o;
                 }, p);
             });
@@ -1779,6 +1786,7 @@ bool raw_pass(device* dev, command_list* cl, Rec&& rec) {
                     const auto i = lookup(reinterpret_cast<IUnknown*>(r.handle));
                     w2::Image o;
                     o.image = i.image; o.format = i.format; o.width = i.width; o.height = i.height; o.layout = i.layout;
+                    o.usage = i.usage;
                     return o;
                 });
             });
@@ -1790,6 +1798,7 @@ bool raw_pass(device* dev, command_list* cl, Rec&& rec) {
                     const auto i = lookup(reinterpret_cast<ID3D12Resource*>(r.handle), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
                     w2::Image o;
                     o.image = i.image; o.format = i.format; o.width = i.width; o.height = i.height; o.layout = i.layout;
+                    o.usage = i.usage;
                     return o;
                 });
             });
@@ -1906,6 +1915,7 @@ bool inspect_fit_show(device* dev, command_list* cl, resource colour, resource o
         for (const w2::Image* i : {&d.t0, &d.t1, &d.u0})
             if (!i->image || !i->format) { inspect_fit_say("an image of its could not be seen in Vulkan"); return false; }
         if (d.u0.layout != VK_IMAGE_LAYOUT_GENERAL) { inspect_fit_say("its output is not in a storage layout"); return false; }
+        if (d.u0.usage && !(d.u0.usage & VK_IMAGE_USAGE_STORAGE_BIT)) { inspect_fit_say("its output has no storage use"); return false; }
         d.constants.mode = w2::kInspect;
         d.constants.width = w;
         d.constants.height = h;
@@ -2023,6 +2033,10 @@ bool pq_pass(device* dev, command_list* cl, uint32_t mode) {
         d.u0 = image(mode == w2::kFinishedToLinear ? Q.lin : Q.out);
         if (!d.t0.image || !d.t0.format || !d.u0.image || !d.u0.format || (mode == w2::kFinishedToPq && !d.t2.format)) {
             pq_say("an image of its could not be seen in Vulkan");
+            return false;
+        }
+        if (d.u0.usage && !(d.u0.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+            pq_say("its output has no storage use");
             return false;
         }
         d.constants.mode = mode;

@@ -43,6 +43,7 @@ struct Image {
     VkImageUsageFlags usage{};
     uint32_t width{}, height{};
     bool storage{};   // created with unordered access / STORAGE (the format allows it)
+    bool keyed{};   // created with SHARED_KEYEDMUTEX (requires DXGI 1.1+)
     const void* device{};   // the D3D device that created the D3D side (its resources are not another's)
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
     bool matches(uint32_t w, uint32_t h, DXGI_FORMAT f, const void* d) const {
@@ -86,10 +87,10 @@ class Device {
     void unlock() { queue_mutex_.unlock(); }
 
     bool create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                      std::string* why);
+                      std::string* why, bool require_storage = false);
     bool create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                      std::string* why);
-    bool d3d11_keyed_handover() const;
+                      std::string* why, bool require_storage = false);
+    bool d3d11_keyed_handover(ID3D11Device* device = nullptr) const;
     // D3D10 has no fences: its shared textures carry a keyed mutex (legacy shared handle), and the
     // hand-over is the mutex - the D3D10 side releases key 1, our submit acquires 1 and releases 2,
     // the D3D10 side acquires 2. Needs VK_KHR_win32_keyed_mutex.

@@ -3680,13 +3680,13 @@ Session::Impl::Twin* Session::Impl::twin_for(const void* resource, uint32_t w, u
     Twin t;
     t.resource = resource; t.width = w; t.height = h; t.source_format = source_format; t.depth = depth;
     t.used = bridge_runs;
-    const bool ok = d12 ? bdev->create_d3d12(d12, w, h, format, &t.image, why)
-                  : d11 ? bdev->create_d3d11(d11, w, h, format, &t.image, why)
+    const bool ok = d12 ? bdev->create_d3d12(d12, w, h, format, &t.image, why, depth)
+                  : d11 ? bdev->create_d3d11(d11, w, h, format, &t.image, why, depth)
                         : bdev->create_d3d10(d10, w, h, format, &t.image, why);
     if (!ok) return nullptr;
     if (depth && !t.image.storage) {
         *why = "the shared depth image cannot be written by a shader";
-        retired_images.push_back({t.image, bridge_runs + 16});
+        bdev->destroy(t.image);
         return nullptr;
     }
     log("[nr] bridge: twin %ux%u, DXGI format %u -> %u, VkFormat %u%s", w, h, unsigned(source_format), unsigned(format),
@@ -4914,7 +4914,9 @@ bool Session::Impl::finish11(Recording11& rec) {
             }
         }
     };
-    if (rec.d11 && !bdev->d3d11_keyed_handover()) {
+    bool keyed = !rec.d11 || bdev->d3d11_keyed_handover(rec.d11);
+    for (const auto& u : rec.uses) keyed = keyed && u.twin->image.keyed;
+    if (rec.d11 && !keyed) {
         copy_into_twins();
         if (!bdev->run_between(rec.context, rec.job, gen)) return false;
         copy_from_twins();
@@ -6736,6 +6738,7 @@ Session::RawImage Session::bridge11_twin(IUnknown* device, IUnknown* texture) {
     void* d3d = nullptr;
     if (!s.twin11(d11, d10, texture, &h, &d3d)) return out;
     out.image = h.image; out.format = h.format; out.width = h.width; out.height = h.height; out.layout = h.layout;
+    out.usage = h.usage;
     return out;
 }
 
@@ -6746,6 +6749,7 @@ Session::RawImage Session::bridge11_image(IUnknown* texture, bool write) {
     const ResourceHandle h = s.lookup11(*s.ext11, texture, write);
     if (!h.image) return out;
     out.image = h.image; out.format = h.format; out.width = h.width; out.height = h.height; out.layout = h.layout;
+    out.usage = h.usage;
     return out;
 }
 
@@ -6835,6 +6839,7 @@ bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) 
             const ResourceHandle h = s.lookup11(rec, texture, writable(texture));
             if (!h.image) return out;
             out.image = h.image; out.format = h.format; out.width = h.width; out.height = h.height; out.layout = h.layout;
+            out.usage = h.usage;
             return out;
         };
         const VkCommandBuffer cmd = s.bdev->command_buffer(rec.job);

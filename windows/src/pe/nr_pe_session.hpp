@@ -270,7 +270,7 @@ class Session {
         VkFormat format{VK_FORMAT_UNDEFINED};
         uint32_t width{}, height{};
         VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
-        VkImageUsageFlags usage{};   // where known (bridge12_twin)
+        VkImageUsageFlags usage{};   // where known (bridge12_twin, bridge11_twin)
     };
     using RawLookup = std::function<RawImage(ID3D12Resource*, D3D12_RESOURCE_STATES, bool colour)>;
     using RawRecorder = std::function<bool(VkCommandBuffer, const HostDevice&, const RawLookup&)>;

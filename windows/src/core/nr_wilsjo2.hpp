@@ -471,6 +471,7 @@ struct Image {
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width{}, height{};
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageUsageFlags usage = 0;   // 0 when unknown; non-zero checked for storage writes
     // read slots: the caller's own view to read through (its mip level, array layer and channel order), else one of
     // ours; ours are made at `mip` / `layer`
     VkImageView view{};
