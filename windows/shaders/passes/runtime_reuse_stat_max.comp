@@ -1,0 +1,34 @@
+#version 460
+// Temporal reuse, before runtime_reuse_stat.comp: the largest length of the accumulated motion field, in pixels of the
+// model's extent (each texel's length as runtime_reuse_stat.comp computes it; NaN / inf count as 0), into word 0 of the
+// stat buffer as an atomic max of the float bits (every value is >= +0, so the bit order is the value order). Word 0 is
+// 0 before: the buffer starts zeroed and runtime_reuse_stat.comp clears it after reading it. 4096 texels a workgroup.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Stat { uint words[]; };
+layout(set = 0, binding = 1, rg32f) uniform readonly image2D motion;
+layout(push_constant) uniform Push {
+    uint width, height;       // the field
+    float scale_x, scale_y;   // field units -> uv
+    float pixels_x, pixels_y; // the model's extent
+    float limit;              // (runtime_reuse_stat.comp's)
+    uint exact;               // (runtime_reuse_stat.comp's)
+} pc;
+
+float texel_length(uint i) {
+    const vec2 u = imageLoad(motion, ivec2(i % pc.width, i / pc.width)).xy * vec2(pc.scale_x, pc.scale_y);
+    const float l = length(u * vec2(pc.pixels_x, pc.pixels_y));
+    return (isnan(l) || isinf(l)) ? 0.0 : l;
+}
+
+void main() {
+    const uint count = pc.width * pc.height;
+    const uint base = gl_WorkGroupID.x * 4096u + gl_LocalInvocationID.x;
+    float mx = 0.0;
+    for (uint k = 0u; k < 16u; ++k) {
+        const uint i = base + 256u * k;
+        if (i < count) mx = max(mx, texel_length(i));
+    }
+    mx = subgroupMax(mx);
+    if (subgroupElect()) atomicMax(words[0], floatBitsToUint(mx));
+}

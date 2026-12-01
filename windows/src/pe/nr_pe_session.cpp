@@ -248,6 +248,7 @@ struct Session::Impl {
         // layer's (the ReShade route's layers each have their own).
         std::map<int, std::chrono::steady_clock::time_point> layers;
         int net{};     // the network it runs (nr::NetworkChoice)
+        bool reuse{};  // built able to run [Reuse] Every N (RuntimeConfig::reuse)
         uint64_t used{};   // LRU stamp
         std::chrono::steady_clock::time_point last{};   // when it was last selected
         bool light{};      // built inside a recording (inframe): its images in its network memory's heap
@@ -301,7 +302,7 @@ struct Session::Impl {
     uint64_t inframe_built{}, plans_built{};
     double inframe_ms_max{};
     bool same_config_but_format(const Built& e) const { return same_config(e, e.format); }
-    bool same_config(const Built& e, VkFormat f) const { return e.format == f && e.net == net_want; }
+    bool same_config(const Built& e, VkFormat f) const { return e.format == f && e.net == net_want && e.reuse == reuse_want; }
     // The network a runtime runs (nr::NetworkChoice).
     static int net_of(const Runtime& r) {
 #if NR_INT4
@@ -568,7 +569,7 @@ struct Session::Impl {
     }
     W2Surface* w2_make(VkCommandBuffer cmd, VkFormat f, uint32_t w, uint32_t h);
     void wilsjo2_release(uint64_t feature);
-    bool wilsjo2_runtime(const Controls& controls, uint32_t w, uint32_t h, VkFormat f, Controls* c);
+    bool wilsjo2_runtime(const Controls& controls, uint32_t w, uint32_t h, VkFormat f, Controls* c, bool frame_reuse);
     bool wilsjo2_prepare(const Session::Wilsjo2Frame& wf, uint64_t feature, uint32_t w, uint32_t h, VkFormat f, bool guides,
                          const Controls& controls, Controls* net);
     bool record_wilsjo2(VkCommandBuffer cmd, const ColourFrame& colour, const EngineFrame& engine, const Controls& net,
@@ -1168,7 +1169,7 @@ struct Session::Impl {
     template <class S, class Equal>
     frame_reuse::Stage* reuse_stage_for(VkCommandBuffer cmd, ReuseFields<S>& e, const renodx::StageFrame& sf, const S& rs,
                                         bool neutral, const char* blocked, bool scrgb, Equal equal, bool kernel=false);
-    bool renodx_runtime(const Controls& controls, uint32_t w, uint32_t h, Controls* c);
+    bool renodx_runtime(const Controls& controls, uint32_t w, uint32_t h, Controls* c, bool frame_reuse);
     void renodx_extent(uint64_t feature, uint32_t w, uint32_t h, uint32_t guide_w, uint32_t guide_h,
                        const renodx::Settings& settings, uint32_t* nw, uint32_t* nh);
     renodx::Stage* renodx_stage(uint64_t feature, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh, VkFormat format,
@@ -1314,6 +1315,22 @@ struct Session::Impl {
     // [Network] Model: the network the switch asks for, the one being built, and the one running (Built::net).
     NetworkSwitch net_switch;
     int net_want{}, build_net{}, running_net{-1};
+    // [Reuse] Every 2 or more was asked for once: from then on every runtime is built able to carry the network's edit
+    // (RuntimeConfig::reuse). Never cleared, so the cache keeps one kind of runtime; with Every 0 again such a runtime
+    // runs the network on every frame.
+    bool reuse_want{}, build_reuse{};
+    std::chrono::steady_clock::time_point reuse_logged{};
+    // [Reuse] Every given way to a layer's NRFrameReuse / FrameReuse (said once)
+    bool reuse_yield_said{};
+    void reuse_precedence(bool frame_reuse, Controls* c) {
+        const bool yield = frame_reuse && c->reuse_every >= 2;
+        if (yield && !reuse_yield_said) {
+            reuse_yield_said = true;
+            log("[nr] [Reuse] Every %d is not applied to a layer with frame reuse (NRFrameReuse / FrameReuse) on: that "
+                "layer's frame reuse takes precedence there (said once)", c->reuse_every);
+        }
+        if (yield) c->reuse_every = 0;
+    }
     int call_net{-1};   // Session::set_call_network
     // The network this call wants: an NR-chain layer's own (set_call_network) when the run can serve it,
     // else [Network] Model (the switch, which also takes the hotkey: called on every call either way).
@@ -1951,6 +1968,7 @@ bool Session::Impl::select_runtime(uint32_t w, uint32_t h, VkFormat format) {
         if (e.runtime->stale()) continue;   // its images belong to a later runtime (dropped by trim_cache)
         if (e.width != w || e.height != h || e.format != format) continue;
         if (e.net != net_want) continue;   // [Network] Model: the network the switch asks for
+        if (e.reuse != reuse_want) continue;   // [Reuse]: a runtime able to carry the edit
         e.used = ++use_stamp;
         const auto now = std::chrono::steady_clock::now();
         if (runtime != e.runtime.get()) {
@@ -2344,6 +2362,23 @@ bool Session::Impl::ensure_runtime(const Controls& controls, uint32_t w, uint32_
         e = {w, h};
     }
     const bool ok = ensure_runtime_(controls, w, h, format);
+    if (ok && runtime && controls.reuse_every >= 2 && runtime->reuse_allowed()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - reuse_logged > std::chrono::seconds(10)) {
+            reuse_logged = now;
+            const auto n = runtime->reuse_counts();
+            const uint64_t frames = n.ran + n.carried;
+            char split[160] = "Split off";
+            if (controls.reuse_split)
+                std::snprintf(split, sizeof split, "Split %d parts (cuts %s): %llu cycles, %llu dropped, %llu whole-network frames",
+                              n.parts, n.cuts.empty() ? "none" : n.cuts.c_str(), (unsigned long long)n.cycles,
+                              (unsigned long long)n.dropped, (unsigned long long)n.whole);
+            log("[nr] [Reuse] Every %d: %llu frames, the edit carried on %llu (%.0f %%); %s; Phase %d (%llu runs aligned)",
+                controls.reuse_every, (unsigned long long)frames, (unsigned long long)n.carried,
+                frames ? 100.0 * double(n.carried) / double(frames) : 0.0, split, controls.reuse_phase,
+                (unsigned long long)n.aligned);
+        }
+    }
     ++(ok ? ran : passed);
     if (!ok) ++pass_why[status.empty() ? std::string("no reason recorded") : status];
     nr::pe::stats::evaluate(call_layer, ok, ok ? std::string() : status);   // the whole session's (NR Control, the report)
@@ -2408,6 +2443,11 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
     recheck_availability();
     if (!availability_checked) check_availability();
     net_want = wanted_network();
+    if (controls.reuse_every >= 2 && !reuse_want) {
+        reuse_want = true;
+        log("[nr] [Reuse] Every %d, Split %d, Phase %d asked for: the network is built again, able to carry its edit (once)",
+            controls.reuse_every, controls.reuse_split ? 1 : 0, controls.reuse_phase);
+    }
     // Adopt a finished background build first.
     {
         nr::pe::watchdog::Phase phase("adopting a finished network build (build lock)");
@@ -2446,6 +2486,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
                 // what was built, not what was asked: a network without what it needs is another one (the runtime
                 // says why); the one asked for is not asked again this run
                 entry.net = net_of(*built);
+                entry.reuse = build_reuse;
                 if (entry.net != build_net) {
                     net_switch.unavailable(build_net, built->network_note().empty() ? "could not be built (see dlssnr-amd.log)"
                                                                                     : built->network_note());
@@ -2655,6 +2696,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
     nr::g_build_stage = 1; nr::g_build_pipes_done = 0; nr::g_build_pipes_total = 0;
     build_layer = call_layer;
     build_net = net_want;
+    build_reuse = reuse_want;
     status = "building the network in the background; frames pass through until it is ready";
     events::note(events::kNetwork, "network asked for: %s", nr::network_label(net_want));
     {
@@ -2775,6 +2817,7 @@ RuntimeConfig Session::Impl::make_config(uint32_t w, uint32_t h, VkFormat f) con
     RuntimeConfig config;
     config.root = root; config.width = w; config.height = h; config.colour_format = f;
     config.motion_point = motion_point;
+    config.reuse = reuse_want;
     // RuntimeConfig::network: 1 CC_SMALL_FP8, 2 CC_SMALL_FP8_OPTIMIZED, 3 CC_SILVER_AARDWOLD_OPTIMIZED, 0
     // CC_SILVER_AARDWOLD; layers: the optimized networks' level (CC_SILVER_AARDWOLD_OPTIMIZED's above Quality: int4 builds only)
     config.network = net_want == nr::kSmallFp8 ? 1 : nr::network_small_fp8_optimized(net_want) ? 2
@@ -2896,6 +2939,7 @@ bool Session::Impl::inframe(uint32_t w, uint32_t h, VkFormat f, std::shared_ptr<
     Built entry;
     entry.width = w; entry.height = h; entry.format = f;
     entry.net = net_of(*made);
+    entry.reuse = reuse_want;
     entry.used = ++use_stamp;
     entry.last = std::chrono::steady_clock::now();
     entry.light = true;
@@ -4982,7 +5026,8 @@ bool Session::Impl::finish11(Recording11& rec) {
 // The RenoDX-style option, shared by every route: the network at the frame's extent on RenoDX's proxy
 // (RGBA16F, the DLL's own composition), ready or building in the background.
 std::atomic<int> g_motion_without_depth_now{-1};
-bool Session::Impl::renodx_runtime(const Controls& controls, uint32_t w, uint32_t h, Controls* c) {
+// `frame_reuse`: the layer's NRFrameReuse is on - it takes precedence over [Reuse] Every (reuse_precedence).
+bool Session::Impl::renodx_runtime(const Controls& controls, uint32_t w, uint32_t h, Controls* c, bool frame_reuse) {
     // The network sees RenoDX's proxy and answers into the stage's own image, one pass: what RenoDX's
     // feature 18 evaluate is. Preprocess runs inside RenoDX's processing (RenoDXFrame::preprocess), not here.
     *c = controls;
@@ -4992,6 +5037,7 @@ bool Session::Impl::renodx_runtime(const Controls& controls, uint32_t w, uint32_
     // Enabled / Apply model do not apply.
     c->enabled = true;
     c->apply_model = true;
+    reuse_precedence(frame_reuse, c);
     const bool ok = ensure_runtime(*c, w, h, VK_FORMAT_R16G16B16A16_SFLOAT);
     if (ok && runtime) g_motion_without_depth_now = runtime->motion_without_depth() ? 1 : 0;
     return ok && runtime->takes_target(*c);   // the model not applied: the frame stays as it is
@@ -6151,7 +6197,8 @@ void Session::Impl::wilsjo2_release(uint64_t feature) {
 }
 
 // The network at the model's extent, network-only (as RenoDX's): the flow shows it the proxy and composes the answer.
-bool Session::Impl::wilsjo2_runtime(const Controls& controls, uint32_t w, uint32_t h, VkFormat f, Controls* c) {
+// `frame_reuse`: the layer's FrameReuse is on - it takes precedence over [Reuse] Every (reuse_precedence).
+bool Session::Impl::wilsjo2_runtime(const Controls& controls, uint32_t w, uint32_t h, VkFormat f, Controls* c, bool frame_reuse) {
     *c = controls;
     c->preprocess = Preprocess{};   // the flow runs [Preprocess] itself, from the frame's light
     c->passes = 1;
@@ -6160,6 +6207,7 @@ bool Session::Impl::wilsjo2_runtime(const Controls& controls, uint32_t w, uint32
     c->apply_model = true;
     c->debug_view = 0;
     c->show_skin_mask = false;
+    reuse_precedence(frame_reuse, c);
     const bool ok = ensure_runtime(*c, w, h, f);
     return ok && runtime->takes_target(*c);
 }
@@ -6185,7 +6233,7 @@ bool Session::Impl::wilsjo2_prepare(const Session::Wilsjo2Frame& wf, uint64_t fe
                             const VkFormat x = w2_work_format(handles.physical, f, &blit);
                             return x ? x : w2_storage_twin(f);
                         }();
-    return wilsjo2_runtime(controls, mw, mh, vf, net);
+    return wilsjo2_runtime(controls, mw, mh, vf, net, wf.settings->frame_reuse);
 }
 
 bool Session::Impl::record_wilsjo2_flow(VkCommandBuffer& cmd, const ColourFrame& colour, const EngineFrame& engine,
@@ -6572,7 +6620,7 @@ bool Session::run_renodx(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     Controls c;
     // NR off (NeuralUplift): the stage copies the frame through and never asks for the network - none is made or
     // kept in use for it, so [Network] Residency sees NR off
-    if (rf.settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &c)) return false;
+    if (rf.settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &c, rf.settings.frame_reuse)) return false;
     renodx::Stage* stage = s.renodx_stage(resources.feature, w, h, nw, nh, target.format, rf);
     if (!stage) return false;
     ColourFrame colour{}, out{};
@@ -7061,7 +7109,7 @@ bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
         const auto mv = frame.motion ? s.lookup11(rec, frame.motion, false) : ResourceHandle{};
         uint32_t nw = target.width, nh = target.height;
         s.renodx_extent(frame.feature, target.width, target.height, mv.width, mv.height, frame.renodx->settings, &nw, &nh);
-        if (frame.renodx->settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &renodx_controls)) return false;
+        if (frame.renodx->settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &renodx_controls, frame.renodx->settings.frame_reuse)) return false;
         if (!(renodx_stage = s.renodx_stage(frame.feature, target.width, target.height, nw, nh, target.format, *frame.renodx)))
             return false;
     } else if (frame.wilsjo2) {
@@ -7320,7 +7368,7 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
                         frame.motion_subrect.width ? frame.motion_subrect.width : frame.motion_width,
                         frame.motion_subrect.height ? frame.motion_subrect.height : frame.motion_height,
                         frame.renodx->settings, &nw, &nh);
-        if (frame.renodx->settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &renodx_controls))
+        if (frame.renodx->settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &renodx_controls, frame.renodx->settings.frame_reuse))
             return VK_NULL_HANDLE;
         if (!(renodx_stage = s.renodx_stage(frame.feature, frame.width, frame.height, nw, nh, frame.colour_format,
                                             *frame.renodx)))

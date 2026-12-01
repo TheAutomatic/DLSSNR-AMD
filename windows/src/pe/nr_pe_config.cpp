@@ -373,6 +373,7 @@ bool parse(const std::string& path, Config& c, bool& legacy) {
         const std::string value = trim(text.substr(equals + 1));
         if (name == "preprocess") { parse_preprocess_key(c.preprocess, key, value); continue; }
         if (name == "renodx") { parse_renodx_key(c.renodx, key, value); continue; }
+        if (name == "reuse") { if (parse_reuse_key(c.reuse, key, value)) apply_reuse(c.controls, c.reuse); continue; }
         if (name == "log") {
             if (key == "enabled") { if (auto b = parse_bool(value)) c.log_enabled = *b; }
             else if (key == "clearonstart") { if (auto b = parse_bool(value)) c.log_clear = *b; }
@@ -454,8 +455,10 @@ bool parse_preprocess_file(const std::string& path, PreprocessConfig& p) {
             continue;
         }
         const auto equals = text.find('=');
-        if (equals == std::string::npos || name != "preprocess") continue;
-        parse_preprocess_key(p, lower(trim(text.substr(0, equals))), trim(text.substr(equals + 1)));
+        if (equals == std::string::npos || (name != "preprocess" && name != "reuse")) continue;
+        const std::string key = lower(trim(text.substr(0, equals))), value = trim(text.substr(equals + 1));
+        if (name == "preprocess") parse_preprocess_key(p, key, value);
+        else parse_reuse_key(p.reuse, key, value);
     }
     std::fclose(file);
     return true;
@@ -1971,6 +1974,37 @@ void configure_network(const std::string& folder) {
     });
 }
 
+bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& value) {
+    if (key == "every") r.every = std::clamp(std::atoi(value.c_str()), 0, 8);
+    else if (key == "split") { if (auto b = parse_bool(value)) r.split = *b; }
+    else if (key == "phase") r.phase = std::clamp(std::atoi(value.c_str()), 0, 2);
+    else return false;
+    return true;
+}
+
+void write_reuse(FILE* f, const ReuseConfig& r) {
+    std::fprintf(f,
+        "\n[Reuse]\n"
+        "; Every N + Split: the network runs for every Every-th frame only, and the frames between carry its last result\n"
+        "; forward along the game's motion vectors (no added latency). Applies where NR runs on the Vulkan runtime (Linux /\n"
+        "; Proton: every route; Windows: Vulkan games and the Vulkan routes), not on Windows' native D3D12 passthrough, and\n"
+        "; not to a layer with frame reuse on (NRFrameReuse / FrameReuse): that takes precedence there. Applied live; the\n"
+        "; first switch from off rebuilds the network once.\n"
+        "\n"
+        "Every = %d\n"
+        "; 0 = off: the network on every frame (default). 2 = every second frame (balanced); 4 = every fourth frame (the\n"
+        "; faster tier; fast motion and uncovered areas show the older result more); 3, 5 .. 8 also work\n"
+        "\n"
+        "Split = %d\n"
+        "; with Every 2 or more: 1 = one network run spread over the Every frames, so every frame costs about the same\n"
+        "; (default; the result shown is Every-1 frames older); 0 = the whole network on one frame (uneven frame times)\n"
+        "\n"
+        "Phase = %d\n"
+        "; with Every 2 or more: 0 = no alignment (default); 1 = network runs start on frames whose camera jitter x is\n"
+        "; negative, 2 = positive: for an upscaler that does its own heavy work on alternate frames by the jitter's sign\n",
+        r.every, r.split ? 1 : 0, r.phase);
+}
+
 bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {
     uint64_t stamp = stamp_of(path);
     if (!stamp && !tried_) {   // the installed copy first (restore_ini)
@@ -2001,6 +2035,7 @@ bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {
             write_nrcontrol(f);
             write_d3d12(f, nr::pe::d3d12_passthrough::kDefaultEnabled);
             write_gpu(f);
+            write_reuse(f, d.reuse);
             write_log(f, d.log_enabled, d.log_clear);
             std::fclose(f);
             log("[nr] dlssnr-amd.ini was missing (and dlssnr-amd\\dlssnr-amd.default.ini too): written with the defaults");
@@ -2393,6 +2428,7 @@ void Config::save(const std::string& path, bool whole) {
         hud.mode = 0;   // HUD FIX off on the ReShade route
         write_hudfix(f, hud);
     }
+    write_reuse(f, reuse);
     write_log(f, log_enabled, log_clear);
     std::fclose(f);
     stamp_ = stamp_of(path);
