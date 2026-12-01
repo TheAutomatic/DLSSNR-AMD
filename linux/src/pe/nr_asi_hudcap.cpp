@@ -352,7 +352,7 @@ void transition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_
 
 void touch_use(nr::gpu::Uses& uses, const nr::gpu::Ticket& ticket) {
     uses.tickets.erase(std::remove_if(uses.tickets.begin(), uses.tickets.end(),
-                                      [](const nr::gpu::Ticket& t) { return !t || t->ready(); }),
+                                      [](const nr::gpu::Ticket& t) { return !t || t->fence_safe_ready(); }),
                        uses.tickets.end());
     if (ticket && std::find(uses.tickets.begin(), uses.tickets.end(), ticket) == uses.tickets.end())
         uses.tickets.push_back(ticket);
@@ -1531,7 +1531,15 @@ bool same_resource_device(ID3D12Resource* res, ID3D12Device* created_with, ID3D1
     return !back_checked_unwrapped && created_with && created_with == device;
 }
 
-// Sweep g.retired once at least 64 Presents, 2 s, and tracked GPU uses have completed; release COM objects outside g.m.
+bool resource_device_removed(ID3D12Resource* res) {
+    if (!res) return true;
+    ID3D12Device* dev = nullptr;
+    const bool removed = SUCCEEDED(res->GetDevice(IID_PPV_ARGS(&dev))) && dev && dev->GetDeviceRemovedReason() != S_OK;
+    if (dev) dev->Release();
+    return removed;
+}
+
+// Sweep g.retired once at least 64 Presents, 2 s, and tracked GPU uses have completed (or the resource's device was removed); release COM objects outside g.m.
 void sweep_retired(bool from_present) {
     const ULONGLONG now = GetTickCount64();
     if (from_present) {
@@ -1548,7 +1556,8 @@ void sweep_retired(bool from_present) {
         if (g.retired.empty()) return;
         g.retired.erase(std::remove_if(g.retired.begin(), g.retired.end(), [&](State::Retired& e) {
             if (e.presents) --e.presents;
-            if (e.presents || now < e.ms || !e.uses.ready()) return false;
+            if (e.presents || now < e.ms) return false;
+            if (!e.uses.fence_safe_ready() && !resource_device_removed(e.r)) return false;
             if (e.r) drop.push_back(e.r);
             return true;
         }), g.retired.end());

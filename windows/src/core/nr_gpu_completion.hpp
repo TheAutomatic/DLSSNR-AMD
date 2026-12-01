@@ -45,6 +45,18 @@ struct Recording {
         // A secondary can be reset while an executable primary still retains its earlier recording.
         return due || std::all_of(kept.begin(), kept.end(), [](const auto& p) { return p->ready(); });
     }
+    // Like ready(), except a known unfinished GPU fence (here or on a live parent) is never bypassed by fallback_due().
+    bool fence_safe_ready() {
+        std::vector<std::shared_ptr<Recording>> kept;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
+            if (!waits.empty()) return false;
+            if ((!sealed || unknown_submit) && !fallback_due()) return false;
+            for (const auto& p : parents) if (auto owner = p.lock()) kept.push_back(std::move(owner));
+        }
+        return std::all_of(kept.begin(), kept.end(), [](const auto& p) { return p->fence_safe_ready(); });
+    }
     // HUD capture cannot treat elapsed time/submission count as a resource lifetime proof.
     bool capture_ready() {
         std::vector<std::shared_ptr<Recording>> owners;
@@ -165,6 +177,9 @@ struct Uses {
     }
     bool ready() const {
         return std::all_of(tickets.begin(), tickets.end(), [](const Ticket& t) { return t->ready(); });
+    }
+    bool fence_safe_ready() const {
+        return std::all_of(tickets.begin(), tickets.end(), [](const Ticket& t) { return !t || t->fence_safe_ready(); });
     }
 };
 } // namespace nr::gpu
