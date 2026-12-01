@@ -287,11 +287,28 @@ function Put-Files([string]$src, [string]$rel) {
 }
 
 
-# A file, or a folder with all in it - a link or junction in it removed as a link, never gone through (.NET's recursive
-# delete; Windows PowerShell 5.1's Remove-Item -Recurse may follow one).
+# A file, or a folder with all in it - a link or junction in it removed as a link, never gone through (plain .NET
+# entry enumeration rather than Directory.Delete($path, $true), which fails on ReadOnly files in Windows PowerShell 5.1,
+# and rather than Remove-Item -Recurse / Get-ChildItem -Recurse, which may follow a junction).
 function Remove-Path([string]$path) {
-    if (Test-Path -LiteralPath $path -PathType Container) { [System.IO.Directory]::Delete($path, $true) }
-    elseif (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    if ([string]::IsNullOrEmpty($path)) { return }
+    try { $attr = [System.IO.File]::GetAttributes($path) }
+    catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { return }
+    $isDir = ($attr -band [System.IO.FileAttributes]::Directory) -ne 0
+    if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if ($isDir) { [System.IO.Directory]::Delete($path, $false) }
+        else { [System.IO.File]::Delete($path) }
+        return
+    }
+    if (($attr -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+        [System.IO.File]::SetAttributes($path, ($attr -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+    }
+    if ($isDir) {
+        foreach ($entry in [System.IO.Directory]::GetFileSystemEntries($path)) { Remove-Path $entry }
+        [System.IO.Directory]::Delete($path, $false)
+    } else {
+        [System.IO.File]::Delete($path)
+    }
 }
 # Put a moved-aside file or folder back. A folder whose place has files again (another plugin put into OptiScaler\plugins
 # while ours was installed) is merged back file by file; a file already there again stays, its saved copy stays in the
@@ -333,13 +350,18 @@ function Remove-OldOptiScalerDir([string]$path) {
 }
 # The empty folders under (and of) $path removed, deepest first; a link or junction is an entry, never entered or removed.
 function Remove-EmptyDirs([string]$path) {
-    if (-not (Test-Path -LiteralPath $path -PathType Container)) { return }
-    $plain = { param($d) -not ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
-    foreach ($d in @(Get-ChildItem -LiteralPath $path -Recurse -Directory -Force | Where-Object { & $plain $_ } |
-                     Sort-Object { $_.FullName.Length } -Descending)) {
-        if (@(Get-ChildItem -LiteralPath $d.FullName -Force).Count -eq 0) { Remove-Item -LiteralPath $d.FullName -Force }
+    if ([string]::IsNullOrEmpty($path)) { return }
+    try { $attr = [System.IO.File]::GetAttributes($path) }
+    catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { return }
+    if (($attr -band [System.IO.FileAttributes]::Directory) -eq 0) { return }
+    if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+    foreach ($entry in [System.IO.Directory]::GetDirectories($path)) { Remove-EmptyDirs $entry }
+    if ([System.IO.Directory]::GetFileSystemEntries($path).Length -eq 0) {
+        if (($attr -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            [System.IO.File]::SetAttributes($path, ($attr -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+        }
+        [System.IO.Directory]::Delete($path, $false)
     }
-    if (@(Get-ChildItem -LiteralPath $path -Force).Count -eq 0) { Remove-Item -LiteralPath $path -Force }
 }
 
 function Remove-Installed {
