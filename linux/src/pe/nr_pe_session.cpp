@@ -2132,8 +2132,10 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
     net_want = wanted_network();
     if (controls.reuse_every >= 2 && !reuse_want) {
         reuse_want = true;
-        log("[nr] [Reuse] Every %d, Split %d, Phase %d asked for: the network is built again, able to carry its edit (once)",
-            controls.reuse_every, controls.reuse_split ? 1 : 0, controls.reuse_phase);
+        log("[nr] [Reuse] Every %d, Split %d, Phase %d, HistoryGate %d, Blend %.2f, Disocclusion %d, EdgeFill %d, Relit %d, CutDrop %d "
+            "asked for: the network is built again, able to carry its edit (once)", controls.reuse_every, controls.reuse_split ? 1 : 0,
+            controls.reuse_phase, controls.reuse_history_gate ? 1 : 0, double(controls.reuse_blend), controls.reuse_disocclusion ? 1 : 0,
+            controls.reuse_edge_fill ? 1 : 0, controls.reuse_relit ? 1 : 0, controls.reuse_cut_drop ? 1 : 0);
     }
     // Adopt a finished background build first.
     {

@@ -199,6 +199,17 @@ struct Controls {
     // change past reuse_cut_change and 4x the recent mean) drops every carried edit made before it until a fresh one lands.
     bool reuse_cut_drop = true;
     float reuse_cut_change = 0.03f;
+    // With Split: the network's own history on each run. On (the default): a cycle's input frame reads the history the
+    // previous run wrote, moved by the motion accumulated between the two input frames, as it would on every frame. Off:
+    // every run starts without history (its gate closed), as a first frame.
+    bool reuse_history_gate = true;
+    // With the history gate: each new edit is mixed with the previous one, moved to the new one's frame:
+    // stored = fresh + (1 - reuse_blend) x keep x (previous - fresh), 0 < reuse_blend < 1 (1 or 0: the fresh edit alone).
+    // keep fades the previous edit out where the depth there then and here differs (reuse_disocc_threshold .. twice it) and,
+    // with Disocclusion or Relit (which keep the edit frame's input), where the input's brightness, sqrt(L / (1 + L)),
+    // differs by reuse_blend_k0 .. reuse_blend_k1. Needs Disocclusion's depth; without it, the fresh edit alone.
+    float reuse_blend = 0.5f;
+    float reuse_blend_k0 = 0.01f, reuse_blend_k1 = 0.05f;
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;
 };

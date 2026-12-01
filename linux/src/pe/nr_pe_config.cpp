@@ -1848,6 +1848,8 @@ bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& 
     if (key == "every") r.every = std::clamp(std::atoi(value.c_str()), 0, 8);
     else if (key == "split") { if (auto b = parse_bool(value)) r.split = *b; }
     else if (key == "phase") r.phase = std::clamp(std::atoi(value.c_str()), 0, 2);
+    else if (key == "historygate") { if (auto b = parse_bool(value)) r.history_gate = *b; }
+    else if (key == "blend") r.blend = number(value, 0, 1, r.blend);
     else if (key == "cutdrop") { if (auto b = parse_bool(value)) r.cut_drop = *b; }
     else if (key == "relit") { if (auto b = parse_bool(value)) r.relit = *b; }
     else if (key == "edgefill") { if (auto b = parse_bool(value)) r.edge_fill = *b; }
@@ -1893,8 +1895,15 @@ void write_reuse(FILE* f, const ReuseConfig& r) {
         "; with Every 2 or more: 1 = where something that was hidden comes into view (beside a moving character, the\n"
         "; edge of a near object), the carried result is replaced by that of nearby points on the same surface (default:\n"
         "; no dark or light outline around moving things); 0 = off. Uses the game's depth\n"
-        "",
-        r.every, r.split ? 1 : 0, r.phase, r.cut_drop ? 1 : 0, r.relit ? 1 : 0, r.edge_fill ? 1 : 0, r.disocclusion ? 1 : 0);
+        "\n"
+        "HistoryGate = %d\n"
+        "; with Every 2 or more and Split: 1 = each network run uses the network's own previous result, moved to the new\n"
+        "; frame, as it does on every frame (default: steadier light and detail between runs); 0 = each run starts fresh\n"
+        "\n"
+        "Blend = %.2f\n"
+        "; with HistoryGate: how much of each new result replaces the one carried so far (default 0.5); lower = calmer\n"
+        "; changes between runs; 0 or 1 = the new result alone. Needs Disocclusion (its depth); without it, the new result alone\n",
+        r.every, r.split ? 1 : 0, r.phase, r.cut_drop ? 1 : 0, r.relit ? 1 : 0, r.edge_fill ? 1 : 0, r.disocclusion ? 1 : 0, r.history_gate ? 1 : 0, double(r.blend));
 }
 
 bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {

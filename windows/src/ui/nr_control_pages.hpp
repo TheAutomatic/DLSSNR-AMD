@@ -1336,6 +1336,14 @@ inline void draw_reuse_options(nr::ini_edit::Ini& ini, const nr::control::Shared
              "[Reuse] EdgeFill. On (default): The strip a camera pan brings in at the screen edge gets the carried result of the nearest point that was on screen. Off: the plain picture there.");
     ini_flag(ini, "Fill uncovered areas##reuse", "Reuse", "Disocclusion", "1",
              "[Reuse] Disocclusion. On (default): Where something that was hidden comes into view (beside a moving character, the edge of a near object), the carried result is replaced by that of nearby points on the same surface: no dark or light outline around moving things. Uses the game's depth.");
+    const bool split = ini.get("Reuse", "Split", "1") != "0";
+    if (every >= 2 && !split) ImGui::BeginDisabled();
+    ini_flag(ini, "Steadier light between runs##reuse", "Reuse", "HistoryGate", "1",
+             "[Reuse] HistoryGate. On (default): each network run uses the network's own previous result, moved to the new "
+             "frame, as it does when it runs every frame, and each new result is mixed into the one carried so far ([Reuse] "
+             "Blend in dlssnr-amd.ini, default 0.5; needs Fill uncovered areas): steadier light and detail. Off: each run "
+             "starts fresh. Needs Split.");
+    if (every >= 2 && !split) ImGui::EndDisabled();
     if (every <= 1) ImGui::EndDisabled();
     // A layer's own frame reuse (NRFrameReuse / FrameReuse) wins over Every for that layer (nr_pe_session.cpp reuse_precedence)
     if (every >= 2 && s) {

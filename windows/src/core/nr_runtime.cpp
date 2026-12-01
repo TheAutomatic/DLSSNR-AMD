@@ -691,6 +691,9 @@ struct Runtime::Impl {
     nrvk::Kernel reuse_warp_fix[2];
     nrvk::Context::Image reuse_dep{}, reuse_src{};
     bool reuse_dep_ok{}, reuse_fix_said{};
+    // Blend (Controls::reuse_blend): the previous edit's copy and the store that mixes it in
+    nrvk::Kernel reuse_store_blend;
+    nrvk::Context::Image reuse_carry{};
     // cut drop: the detector (runtime_reuse_cut_terms + _sum; words 2-4 of the stat buffer) on a half-size luma grid
     nrvk::Kernel reuse_cut_terms[2], reuse_cut_sum;
     nrvk::Buffer reuse_cut_tbuf{};
@@ -706,8 +709,9 @@ struct Runtime::Impl {
     // it. The frames of a cycle show the previous edit. The images are made at the first split frame (outside the
     // image heap).
     static constexpr int kSplitRing = 9;
-    // dep_ok: dep[] holds the capture's depth for Disocclusion
-    struct SplitSlot { int64_t frame = -1; uint32_t seed = 0; float params[12] = {}; bool aligned = false, dep_ok = false; };
+    // dep_ok: dep[] holds the capture's depth for Disocclusion; hg: its motion field is the motion back to the previous run's
+    // input frame and its gate is open (Controls::reuse_history_gate)
+    struct SplitSlot { int64_t frame = -1; uint32_t seed = 0; float params[12] = {}; bool aligned = false, dep_ok = false, hg = false; };
     struct SplitState {
         bool made = false, laid = false;
         nrvk::Context::Image col[2]{}, flow[2]{}, dep[2]{}, live_col{}, live_flow{}, ring[kSplitRing]{};
@@ -1473,6 +1477,8 @@ struct Runtime::Impl {
         for (auto* im : {&reuse_dep, &reuse_src, &reuse_cut_luma[0], &reuse_cut_luma[1]}) if (im->handle) s.ctx.destroy(*im);
         for (nrvk::Kernel* k : {&reuse_cut_terms[0], &reuse_cut_terms[1], &reuse_cut_sum}) if (k->device) k->destroy();
         if (reuse_cut_tbuf.handle) s.ctx.destroy(reuse_cut_tbuf);
+        if (reuse_store_blend.device) reuse_store_blend.destroy();
+        if (reuse_carry.handle) s.ctx.destroy(reuse_carry);
         if (timing) { vkDestroyQueryPool(s.ctx.device, timing, nullptr); timing = VK_NULL_HANDLE; }
         if (check.buf.handle) s.ctx.destroy(check.buf);
         incheck.destroy(s.ctx);
@@ -2432,6 +2438,14 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                                                     {&s.tex_in, &t.flow[0], &r.reuse_cut_luma[k ^ 1], &r.reuse_cut_luma[k]});
                     r.reuse_cut_sum.create(s.ctx, (adapters / "runtime_reuse_cut_sum.spv").string(),
                                            {r.reuse_stat_buffer.handle, r.reuse_cut_tbuf.handle}, 40);
+                }
+                // Blend (Disocclusion's depth and the edit frame's input are kept above); missing its pass: the fresh edit alone
+                if (std::filesystem::exists(adapters / "runtime_reuse_store_blend.spv")) {
+                    r.reuse_carry = s.ctx.image(mw, mh, VK_FORMAT_R16G16B16A16_SFLOAT, false);
+                    s.ctx.transition(r.reuse_carry, VK_IMAGE_LAYOUT_GENERAL);
+                    r.reuse_store_blend.create(s.ctx, (adapters / "runtime_reuse_store_blend.spv").string(), {}, 44,
+                                               {&s.tex_in, &s.surf0, &r.reuse_edit, &r.reuse_carry, &t.flow[0], &t.depth, &r.reuse_dep,
+                                                &r.reuse_src});
                 }
                 for (unsigned k = 0; k < 2; ++k)
                     r.reuse_warp_fix[k].create(s.ctx, (adapters / "runtime_reuse_warp_fix.spv").string(), {r.reuse_stat_buffer.handle}, 64,
@@ -3869,7 +3883,10 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         }
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 2, b, 0, nullptr);
         vkCmdUpdateBuffer(cmd, tt.params.handle, 0, sizeof cy.slot[k].params, cy.slot[k].params);
-        vkCmdUpdateBuffer(cmd, tt.pre_params.handle, 0, sizeof cy.slot[k].params, cy.slot[k].params);
+        float pre[12];
+        std::memcpy(pre, cy.slot[k].params, sizeof pre);
+        pre[0] = pre[0] > 0.0f && c.pre_history ? 1.0f : 0.0f;
+        vkCmdUpdateBuffer(cmd, tt.pre_params.handle, 0, sizeof pre, pre);
         for (int i = 0; i < 2; ++i) { b[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT; }
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 2, b, 0, nullptr);
     };
@@ -3901,8 +3918,14 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         cy.slot[sk_cap].dep_ok = disocc_now && cy.dep[sk_cap].handle;
         std::memcpy(cy.slot[sk_cap].params, frame_params, sizeof frame_params);
         cy.slot[sk_cap].params[0] = 0.0f;   // the history gate closed, as on the network frame after carried ones
+        cy.slot[sk_cap].hg = false;
         cy.slot[sk_cap].seed = pre_seed;
     }
+    // HistoryGate: a capture on a frame that carries the edit takes, after this frame's motion step (carry, below), the
+    // motion accumulated back to the stored edit's input frame - the previous run's, whose history the network reads -
+    // and an open gate. hg_now: part 0 of that cycle runs on this very frame.
+    const bool hg_capture = sk_capture && c.reuse_history_gate && !temporal->reset && impl_->reuse_have;
+    bool hg_now = false;
     if (sk_ring_add) xcopy(impl_->temporal.flow[0], kG, cy.ring[cy.ring_n++], kG);
     if (!temporal && !mask) {
         // No motion source: the seed is 0 unless Controls::noise_every_frame, then the DLL's counter.
@@ -4038,6 +4061,14 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         const uint32_t next = first ? 0u : impl_->reuse_acc_cur ^ 1u;
         accumulate(next, first, engine ? engine->motion_scale_x : 1.0f, engine ? engine->motion_scale_y : 1.0f);
         compute_barrier(cmd);
+        if (hg_capture && cy.slot[sk_cap].frame == cy.frame) {
+            // HistoryGate: the field (uv, scale 1, covering the frame) and the gate open (the post's only with a history strength)
+            xcopy(impl_->reuse_acc[next], kG, cy.flow[sk_cap], kG);
+            float* pp = cy.slot[sk_cap].params;
+            pp[0] = pp[3] > 0.0f ? 1.0f : 0.0f; pp[1] = 1.0f; pp[2] = 1.0f; pp[8] = 1.0f; pp[9] = 1.0f; pp[10] = 0.0f; pp[11] = 0.0f;
+            cy.slot[sk_cap].hg = true;
+            hg_now = sk == SplitKind::Part && cy.j == 0 && !sk_slot_in && sk_slot == sk_cap;
+        }
         // the accumulated motion's mean length, for the fade: the largest length first, the sum only where the fade
         // could act (runtime_reuse_stat.comp)
         const float limit = std::max(c.reuse_fade, 0.0f) * float(nw) / 1920.0f;
@@ -4093,7 +4124,8 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             xcopy(s.tex_in, kIn, cy.live_col, kG);
             xcopy(impl_->temporal.flow[0], kG, cy.live_flow, kG);
         }
-        if (sk_slot_in) slot_in(sk_slot);
+        if (hg_now) xcopy(impl_->temporal.flow[0], kG, cy.live_flow, kG);   // HistoryGate: this frame's own field kept
+        if (sk_slot_in || hg_now) slot_in(sk_slot);
         if (c.network_timestamp) c.network_timestamp(cmd, true);
         if (time_net) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing, net_query);
         if (steps_lo < steps_hi) ran_steps = true;
@@ -4183,6 +4215,23 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         if (c.network_timestamp) c.network_timestamp(cmd, false);
         if (snapshot) c.model_capture(cmd, shot_in, shot_out, true);
     }
+    if (hg_now) {   // HistoryGate: this frame's own field and parameters back
+        xcopy(cy.live_flow, kG, impl_->temporal.flow[0], kG);
+        float pre[12];
+        std::memcpy(pre, frame_params, sizeof pre);
+        pre[0] = 0.0f;   // (a Split part's gate is closed: frame_params[0] is 0 as well)
+        VkBufferMemoryBarrier b[2]{{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}};
+        for (int i = 0; i < 2; ++i) {
+            b[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT; b[i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b[i].srcQueueFamilyIndex = b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b[i].buffer = i ? t.pre_params.handle : t.params.handle; b[i].size = VK_WHOLE_SIZE;
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 2, b, 0, nullptr);
+        vkCmdUpdateBuffer(cmd, t.params.handle, 0, sizeof frame_params, frame_params);
+        vkCmdUpdateBuffer(cmd, t.pre_params.handle, 0, sizeof pre, pre);
+        for (int i = 0; i < 2; ++i) { b[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT; }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 2, b, 0, nullptr);
+    }
     // where an edit is stored: the frame its input belongs to, and for the fixes its input colour and depth
     auto keep_edit_frame = [&](int64_t from, const nrvk::Context::Image& dep, bool dep_ok) {
         impl_->reuse_edit_from = from;
@@ -4195,8 +4244,22 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         // The cycle's last part ran on its input frame: its edit stored, the motion since that frame replayed into the
         // accumulator, this frame's own input put back, and this frame's answer carried from the new edit.
         auto& tt = impl_->temporal;
-        struct { uint32_t w, h; } stp{nw, nh};
-        dispatch(cmd, impl_->reuse_store, (nw + 7) / 8, (nh + 7) / 8, 1, &stp, sizeof stp);
+        const bool blend_on = c.reuse_history_gate && c.reuse_blend > 0.0f && c.reuse_blend < 1.0f;
+        if (blend_on && cy.slot[sk_slot].hg && cy.slot[sk_slot].dep_ok && impl_->reuse_store_blend.device && impl_->reuse_have &&
+            impl_->reuse_dep_ok) {
+            // Blend: the previous stored edit (copied: the store overwrites it) mixed in at its source
+            xcopy(impl_->reuse_edit, kG, impl_->reuse_carry, kG);
+            compute_barrier(cmd);
+            struct { uint32_t w, h, mw, mh, dw, dh, inv; float alpha, depth, k0, k1; } bp{nw, nh, tt.lw[0], tt.lh[0], tt.depth.w,
+                tt.depth.h, uint32_t(engine && engine->depth_inverted ? 1u : 0u), c.reuse_blend,
+                c.reuse_disocc_threshold > 0.0f ? c.reuse_disocc_threshold : 0.1f, c.reuse_blend_k0,
+                c.reuse_disocclusion || c.reuse_relit ? c.reuse_blend_k1 : 0.0f};
+            static_assert(sizeof bp == 44, "store_blend push");
+            dispatch(cmd, impl_->reuse_store_blend, (nw + 7) / 8, (nh + 7) / 8, 1, &bp, sizeof bp);
+        } else {
+            struct { uint32_t w, h; } stp{nw, nh};
+            dispatch(cmd, impl_->reuse_store, (nw + 7) / 8, (nh + 7) / 8, 1, &stp, sizeof stp);
+        }
         compute_barrier(cmd);
         impl_->reuse_have = true;
         impl_->reuse_since = 0;
