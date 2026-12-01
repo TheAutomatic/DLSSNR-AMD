@@ -1848,6 +1848,7 @@ bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& 
     if (key == "every") r.every = std::clamp(std::atoi(value.c_str()), 0, 8);
     else if (key == "split") { if (auto b = parse_bool(value)) r.split = *b; }
     else if (key == "phase") r.phase = std::clamp(std::atoi(value.c_str()), 0, 2);
+    else if (key == "cutdrop") { if (auto b = parse_bool(value)) r.cut_drop = *b; }
     else if (key == "relit") { if (auto b = parse_bool(value)) r.relit = *b; }
     else if (key == "edgefill") { if (auto b = parse_bool(value)) r.edge_fill = *b; }
     else if (key == "disocclusion") { if (auto b = parse_bool(value)) r.disocclusion = *b; }
@@ -1876,6 +1877,10 @@ void write_reuse(FILE* f, const ReuseConfig& r) {
         "; with Every 2 or more: 0 = no alignment (default); 1 = network runs start on frames whose camera jitter x is\n"
         "; negative, 2 = positive: for an upscaler that does its own heavy work on alternate frames by the jitter's sign\n"
         "\n"
+        "CutDrop = %d\n"
+        "; with Every 2 or more: 1 = on a camera cut, the carried result of the old scene is dropped until the network\n"
+        "; has run on the new one (default); 0 = off\n"
+        "\n"
         "Relit = %d\n"
         "; with Every 2 or more: 1 = where a surface got darker since the network last ran (a light moved off it), the\n"
         "; darkening the network added there fades out (default); 0 = off\n"
@@ -1889,7 +1894,7 @@ void write_reuse(FILE* f, const ReuseConfig& r) {
         "; edge of a near object), the carried result is replaced by that of nearby points on the same surface (default:\n"
         "; no dark or light outline around moving things); 0 = off. Uses the game's depth\n"
         "",
-        r.every, r.split ? 1 : 0, r.phase, r.relit ? 1 : 0, r.edge_fill ? 1 : 0, r.disocclusion ? 1 : 0);
+        r.every, r.split ? 1 : 0, r.phase, r.cut_drop ? 1 : 0, r.relit ? 1 : 0, r.edge_fill ? 1 : 0, r.disocclusion ? 1 : 0);
 }
 
 bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {

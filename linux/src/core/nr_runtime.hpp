@@ -194,6 +194,10 @@ struct Controls {
     // the network's old shadow on it.
     bool reuse_relit = true;
     float reuse_relit_k0 = 0.01f, reuse_relit_k1 = 0.05f;
+    // Cut drop: a camera cut (a frame that does not follow from the previous one by its motion vectors: a mean brightness
+    // change past reuse_cut_change and 4x the recent mean) drops every carried edit made before it until a fresh one lands.
+    bool reuse_cut_drop = true;
+    float reuse_cut_change = 0.03f;
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;
 };

@@ -691,6 +691,13 @@ struct Runtime::Impl {
     nrvk::Kernel reuse_warp_fix[2];
     nrvk::Context::Image reuse_dep{}, reuse_src{};
     bool reuse_dep_ok{}, reuse_fix_said{};
+    // cut drop: the detector (runtime_reuse_cut_terms + _sum; words 2-4 of the stat buffer) on a half-size luma grid
+    nrvk::Kernel reuse_cut_terms[2], reuse_cut_sum;
+    nrvk::Buffer reuse_cut_tbuf{};
+    nrvk::Context::Image reuse_cut_luma[2]{};
+    bool reuse_cut_have{};
+    uint32_t reuse_cut_k{}, reuse_cut_seen{};
+    uint64_t reuse_cuts{};
     int64_t reuse_edit_from = -1;
     // Split (Controls::reuse_split): a cycle runs the input of one frame - its capture: the network's input image,
     // the motion field, depth when the network reads it, the parameters and the noise seed - through the network in
@@ -1463,7 +1470,9 @@ struct Runtime::Impl {
         for (auto& im : split.ring) if (im.handle) s.ctx.destroy(im);
         if (reuse_stat_buffer.handle) s.ctx.destroy(reuse_stat_buffer);
         for (auto& k : reuse_warp_fix) if (k.device) k.destroy();
-        for (auto* im : {&reuse_dep, &reuse_src}) if (im->handle) s.ctx.destroy(*im);
+        for (auto* im : {&reuse_dep, &reuse_src, &reuse_cut_luma[0], &reuse_cut_luma[1]}) if (im->handle) s.ctx.destroy(*im);
+        for (nrvk::Kernel* k : {&reuse_cut_terms[0], &reuse_cut_terms[1], &reuse_cut_sum}) if (k->device) k->destroy();
+        if (reuse_cut_tbuf.handle) s.ctx.destroy(reuse_cut_tbuf);
         if (timing) { vkDestroyQueryPool(s.ctx.device, timing, nullptr); timing = VK_NULL_HANDLE; }
         if (check.buf.handle) s.ctx.destroy(check.buf);
         incheck.destroy(s.ctx);
@@ -2412,6 +2421,18 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                 s.ctx.transition(r.reuse_dep, VK_IMAGE_LAYOUT_GENERAL);
                 r.reuse_src = s.ctx.image(s.tex_in.w, s.tex_in.h, s.tex_in.format, true, false, false);
                 s.ctx.transition(r.reuse_src, VK_IMAGE_LAYOUT_GENERAL);
+                if (std::filesystem::exists(adapters / "runtime_reuse_cut_terms.spv") &&
+                    std::filesystem::exists(adapters / "runtime_reuse_cut_sum.spv")) {
+                    const uint32_t gw = (t.lw[0] + 1) / 2, gh = (t.lh[0] + 1) / 2;
+                    for (auto& l : r.reuse_cut_luma) { l = s.ctx.image(gw, gh, VK_FORMAT_R32_SFLOAT, false); s.ctx.transition(l, VK_IMAGE_LAYOUT_GENERAL); }
+                    r.reuse_cut_tbuf = s.ctx.buffer(VkDeviceSize(gw) * gh * 8);
+                    for (unsigned k = 0; k < 2; ++k)   // reads luma[k ^ 1] (the previous frame's grid), writes luma[k]
+                        r.reuse_cut_terms[k].create(s.ctx, (adapters / "runtime_reuse_cut_terms.spv").string(),
+                                                    {r.reuse_stat_buffer.handle, r.reuse_cut_tbuf.handle}, 40,
+                                                    {&s.tex_in, &t.flow[0], &r.reuse_cut_luma[k ^ 1], &r.reuse_cut_luma[k]});
+                    r.reuse_cut_sum.create(s.ctx, (adapters / "runtime_reuse_cut_sum.spv").string(),
+                                           {r.reuse_stat_buffer.handle, r.reuse_cut_tbuf.handle}, 40);
+                }
                 for (unsigned k = 0; k < 2; ++k)
                     r.reuse_warp_fix[k].create(s.ctx, (adapters / "runtime_reuse_warp_fix.spv").string(), {r.reuse_stat_buffer.handle}, 64,
                                                {&s.tex_in, &s.surf0, &r.reuse_edit, &r.reuse_acc[k], &t.depth, &r.reuse_dep, &r.reuse_src});
@@ -3981,6 +4002,27 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     }
+    // [Reuse] cut drop: the detector on every reuse frame (its grid follows every frame), before any warp of this frame; a cut
+    // it saw (read a frame late) is said in the log
+    const bool fx_cut = fixes && c.reuse_cut_drop && impl_->reuse_cut_sum.device;
+    if (fx_cut) {
+        const uint32_t seen = static_cast<const volatile uint32_t*>(impl_->reuse_stat_buffer.mapped)[3];
+        if (seen != impl_->reuse_cut_seen) {
+            impl_->reuse_cut_seen = seen; ++impl_->reuse_cuts;
+            nr::logf("[nr] [Reuse] a camera cut at reuse frame %u: carried edits from before it are dropped until a fresh one lands "
+                     "(%llu cuts so far)", seen ? seen - 1u : 0u, (unsigned long long)impl_->reuse_cuts);
+        }
+        const uint32_t k = impl_->reuse_cut_k ^= 1u;
+        struct { uint32_t w, h, mw, mh; float sx, sy; uint32_t frame; float threshold; uint32_t have; float ratio; } cp{
+            impl_->reuse_cut_luma[0].w, impl_->reuse_cut_luma[0].h, t.lw[0], t.lh[0], engine ? engine->motion_scale_x : 1.0f,
+            engine ? engine->motion_scale_y : 1.0f, uint32_t(cy.frame), c.reuse_cut_change, impl_->reuse_cut_have ? 1u : 0u, 4.0f};
+        static_assert(sizeof cp == 40, "cut push");
+        dispatch(cmd, impl_->reuse_cut_terms[k], (cp.w * cp.h + 63u) / 64u, 1, 1, &cp, sizeof cp);
+        compute_barrier(cmd);
+        dispatch(cmd, impl_->reuse_cut_sum, 1, 1, 1, &cp, sizeof cp);
+        compute_barrier(cmd);
+        impl_->reuse_cut_have = true;
+    } else impl_->reuse_cut_have = false;
     if (reuse_frame) reuse_skip && sk != SplitKind::Last ? ++impl_->reuse_carried : ++impl_->reuse_ran;
     // [Reuse] the motion step: the accumulated motion since the stored edit's frame extended by the field in t.flow[0]
     auto accumulate = [&](uint32_t next, bool first, float sx, float sy) {
@@ -4008,7 +4050,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         compute_barrier(cmd);
         // the fixes this frame (runtime_reuse_warp_fix.comp's flags); none: the plain warp
         const uint32_t fix_flags = (disocc_now && impl_->reuse_dep_ok ? 2u : 0u) | (fixes && c.reuse_edge_fill ? 4u : 0u) |
-                                   (fixes && c.reuse_relit ? 16u : 0u);
+                                   (fixes && c.reuse_relit ? 16u : 0u) | (fx_cut ? 8u : 0u);
         if (fix_flags) {
             struct { uint32_t w, h, mw, mh, round_u8; float limit; uint32_t flags; float disocc; uint32_t inverted, dw, dh, from1;
                      float fill_r, fill_sigma, rl0, rl1; } fp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit, fix_flags,

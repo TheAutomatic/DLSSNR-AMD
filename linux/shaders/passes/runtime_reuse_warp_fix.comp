@@ -12,6 +12,8 @@
 //    a hole with no such point takes the points on the layers behind the object that stood there.
 //  Edge fill (flags bit 2): a source outside the edit's frame (a screen edge a camera pan reveals) reads the edit at the
 //    nearest point inside it, so the revealed strip keeps the network's look.
+//  Cut drop (flags bit 3): a cut detected after the stored edit's input frame (runtime_reuse_cut_sum.comp, word 3): no
+//    edit (it belongs to another scene).
 //  Relit (flags bit 4): where this pixel got darker since the edit's frame (its input now against the edit frame's
 //    input at the source, sqrt(L / (1 + L))), the edit's darkening fades out (from rl0 to rl1 of darkening): a light that
 //    moved off a surface does not leave the network's old shadow on it.
@@ -132,6 +134,7 @@ void main() {
     // Past the limit the edit fades out, linearly to nothing at twice the limit: a global measure of how far
     // the warp can be believed, from the motion accumulated up to this very frame (runtime_reuse_stat.comp).
     if (pc.limit > 0.0) e *= clamp(2.0 - mean_pixels[1] / pc.limit, 0.0, 1.0);
+    if ((pc.flags & 8u) != 0u && floatBitsToUint(mean_pixels[3]) > pc.edit_from1) e = vec3(0.0);
     if ((pc.flags & 16u) != 0u && all(greaterThanEqual(source, vec2(0.0))) && all(lessThanEqual(source, vec2(1.0)))) {
         const vec2 q = source * size - 0.5; const vec2 f0 = floor(q), f = q - f0; const ivec2 i = ivec2(f0), hi2 = ivec2(pc.width, pc.height) - 1;
         const vec3 cc = mix(mix(texelFetch(edit_src, clamp(i, ivec2(0), hi2), 0).rgb, texelFetch(edit_src, clamp(i + ivec2(1, 0), ivec2(0), hi2), 0).rgb, f.x),
