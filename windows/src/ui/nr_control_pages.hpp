@@ -1328,6 +1328,8 @@ inline void draw_reuse_options(nr::ini_edit::Ini& ini, const nr::control::Shared
              "[Reuse] Split. On (default): one network run is spread over the frames until the next, so every frame costs "
              "about the same (even frame pacing); the result shown is Every-1 frames older. Off: the whole network on one "
              "frame, the others almost free (uneven frame times).");
+    ini_flag(ini, "Follow light changes##reuse", "Reuse", "Relit", "1",
+             "[Reuse] Relit. On (default): Where a surface got darker since the network last ran (a light moved off it), the darkening the network added there fades out, so no old shadow is left behind.");
     ini_flag(ini, "Fill the screen edge in pans##reuse", "Reuse", "EdgeFill", "1",
              "[Reuse] EdgeFill. On (default): The strip a camera pan brings in at the screen edge gets the carried result of the nearest point that was on screen. Off: the plain picture there.");
     ini_flag(ini, "Fill uncovered areas##reuse", "Reuse", "Disocclusion", "1",

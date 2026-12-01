@@ -4007,12 +4007,14 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         dispatch(cmd, impl_->reuse_stat[next], 1, 1, 1, &sp, sizeof sp);
         compute_barrier(cmd);
         // the fixes this frame (runtime_reuse_warp_fix.comp's flags); none: the plain warp
-        const uint32_t fix_flags = (disocc_now && impl_->reuse_dep_ok ? 2u : 0u) | (fixes && c.reuse_edge_fill ? 4u : 0u);
+        const uint32_t fix_flags = (disocc_now && impl_->reuse_dep_ok ? 2u : 0u) | (fixes && c.reuse_edge_fill ? 4u : 0u) |
+                                   (fixes && c.reuse_relit ? 16u : 0u);
         if (fix_flags) {
             struct { uint32_t w, h, mw, mh, round_u8; float limit; uint32_t flags; float disocc; uint32_t inverted, dw, dh, from1;
                      float fill_r, fill_sigma, rl0, rl1; } fp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit, fix_flags,
                 std::max(c.reuse_disocc_threshold, 1.0e-4f), engine && engine->depth_inverted ? 1u : 0u, t.depth.w, t.depth.h,
-                uint32_t(impl_->reuse_edit_from + 1), std::max(c.reuse_fill_radius, 1.0f), std::max(c.reuse_fill_sigma, 1.0e-3f), 0.0f, 1.0f};
+                uint32_t(impl_->reuse_edit_from + 1), std::max(c.reuse_fill_radius, 1.0f), std::max(c.reuse_fill_sigma, 1.0e-3f), c.reuse_relit_k0,
+                std::max(c.reuse_relit_k1, c.reuse_relit_k0 + 1.0e-4f)};
             static_assert(sizeof fp == 64, "warp_fix push");
             dispatch(cmd, impl_->reuse_warp_fix[next], (nw + 7) / 8, (nh + 7) / 8, 1, &fp, sizeof fp);
         } else {
@@ -4143,7 +4145,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     auto keep_edit_frame = [&](int64_t from, const nrvk::Context::Image& dep, bool dep_ok) {
         impl_->reuse_edit_from = from;
         if (!fixes) return;
-        if (c.reuse_disocclusion) xcopy(s.tex_in, kIn, impl_->reuse_src, kG);
+        if (c.reuse_disocclusion || c.reuse_relit) xcopy(s.tex_in, kIn, impl_->reuse_src, kG);
         impl_->reuse_dep_ok = fx_disocc && dep_ok && dep.handle;
         if (impl_->reuse_dep_ok) xcopy(dep, kG, impl_->reuse_dep, kG);
     };

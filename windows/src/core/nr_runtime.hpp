@@ -190,6 +190,11 @@ struct Controls {
     // Edge fill: where the carried edit's source lies outside the edit's frame (the strip a camera pan reveals), the edit
     // of the nearest point inside it. Off: no edit there (the plain picture).
     bool reuse_edge_fill = true;
+    // Relit: where the pixel got darker since the edit's frame (its input now against the edit frame's input at the source,
+    // sqrt(L / (1 + L)), reuse_relit_k0 .. k1), the edit's darkening fades out: light that moved off a surface does not leave
+    // the network's old shadow on it.
+    bool reuse_relit = true;
+    float reuse_relit_k0 = 0.01f, reuse_relit_k1 = 0.05f;
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;
 };

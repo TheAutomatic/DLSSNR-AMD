@@ -28,6 +28,7 @@ struct ReuseConfig {
     int every = 0;       // 0 or 1: the network on every frame; 2..8
     bool split = true;   // one network run spread over the Every frames
     int phase = 0;       // 0 none; 1 / 2: network runs on frames whose camera jitter x is negative / positive
+    bool relit = true;   // Relit (Controls::reuse_relit)
     bool edge_fill = true;   // EdgeFill (Controls::reuse_edge_fill)
     bool disocclusion = true;   // Disocclusion (Controls::reuse_disocclusion)
 };
@@ -35,6 +36,7 @@ bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& 
 void write_reuse(FILE* f, const ReuseConfig& r);
 inline void apply_reuse(Controls& c, const ReuseConfig& r) {
     c.reuse_every = r.every; c.reuse_split = r.split; c.reuse_phase = r.phase;
+    c.reuse_relit = r.relit;
     c.reuse_edge_fill = r.edge_fill;
     c.reuse_disocclusion = r.disocclusion;
 }
