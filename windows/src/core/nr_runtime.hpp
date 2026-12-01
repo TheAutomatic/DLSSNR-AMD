@@ -179,6 +179,14 @@ struct Controls {
     // How far the picture may have moved since the stored edit's frame, mean pixels of a 1080p-wide frame, for the
     // whole edit to be carried: past it the edit fades out, gone at twice it. 0: no fade.
     float reuse_fade = 400.0f;
+    // Disocclusion: where this frame shows something the edit's frame did not see at the pixel's source (its depth there then
+    // and here now differ by more than reuse_disocc_threshold, relative view distance, grown with the pixel's own motion since
+    // the edit), the carried edit is replaced by the edit of nearby points on the same depth and of similar colour in the
+    // edit's frame (rings at 1..4 x reuse_fill_radius px; a hole with none takes the layers behind the object that stood
+    // there). Reads the game's depth on reuse frames (also with Motion Without Depth; the network's own depth input is
+    // unchanged). Off, or no depth: the edit is carried everywhere.
+    bool reuse_disocclusion = true;
+    float reuse_disocc_threshold = 0.1f, reuse_fill_radius = 8.0f, reuse_fill_sigma = 0.05f;
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;
 };

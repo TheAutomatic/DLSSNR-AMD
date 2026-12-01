@@ -1848,6 +1848,7 @@ bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& 
     if (key == "every") r.every = std::clamp(std::atoi(value.c_str()), 0, 8);
     else if (key == "split") { if (auto b = parse_bool(value)) r.split = *b; }
     else if (key == "phase") r.phase = std::clamp(std::atoi(value.c_str()), 0, 2);
+    else if (key == "disocclusion") { if (auto b = parse_bool(value)) r.disocclusion = *b; }
     else return false;
     return true;
 }
@@ -1871,8 +1872,14 @@ void write_reuse(FILE* f, const ReuseConfig& r) {
         "\n"
         "Phase = %d\n"
         "; with Every 2 or more: 0 = no alignment (default); 1 = network runs start on frames whose camera jitter x is\n"
-        "; negative, 2 = positive: for an upscaler that does its own heavy work on alternate frames by the jitter's sign\n",
-        r.every, r.split ? 1 : 0, r.phase);
+        "; negative, 2 = positive: for an upscaler that does its own heavy work on alternate frames by the jitter's sign\n"
+        "\n"
+        "Disocclusion = %d\n"
+        "; with Every 2 or more: 1 = where something that was hidden comes into view (beside a moving character, the\n"
+        "; edge of a near object), the carried result is replaced by that of nearby points on the same surface (default:\n"
+        "; no dark or light outline around moving things); 0 = off. Uses the game's depth\n"
+        "",
+        r.every, r.split ? 1 : 0, r.phase, r.disocclusion ? 1 : 0);
 }
 
 bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {

@@ -686,6 +686,12 @@ struct Runtime::Impl {
     uint64_t reuse_feature{};       // the feature that owns the stored edit
     bool reuse_owned{};
     uint64_t reuse_ran{}, reuse_carried{};
+    // The carried-frame fixes (runtime_reuse_warp_fix.comp; missing: none of them, said once): the stored edit's frame's
+    // depth and input colour, kept where the edit is stored, and the frame the edit's input belongs to.
+    nrvk::Kernel reuse_warp_fix[2];
+    nrvk::Context::Image reuse_dep{}, reuse_src{};
+    bool reuse_dep_ok{}, reuse_fix_said{};
+    int64_t reuse_edit_from = -1;
     // Split (Controls::reuse_split): a cycle runs the input of one frame - its capture: the network's input image,
     // the motion field, depth when the network reads it, the parameters and the noise seed - through the network in
     // `n` parts on `n` consecutive frames, one part per frame; the last part stores the edit, the motion of the frames
@@ -693,7 +699,8 @@ struct Runtime::Impl {
     // it. The frames of a cycle show the previous edit. The images are made at the first split frame (outside the
     // image heap).
     static constexpr int kSplitRing = 9;
-    struct SplitSlot { int64_t frame = -1; uint32_t seed = 0; float params[12] = {}; bool aligned = false; };
+    // dep_ok: dep[] holds the capture's depth for Disocclusion
+    struct SplitSlot { int64_t frame = -1; uint32_t seed = 0; float params[12] = {}; bool aligned = false, dep_ok = false; };
     struct SplitState {
         bool made = false, laid = false;
         nrvk::Context::Image col[2]{}, flow[2]{}, dep[2]{}, live_col{}, live_flow{}, ring[kSplitRing]{};
@@ -1455,6 +1462,8 @@ struct Runtime::Impl {
             if (im->handle) s.ctx.destroy(*im);
         for (auto& im : split.ring) if (im.handle) s.ctx.destroy(im);
         if (reuse_stat_buffer.handle) s.ctx.destroy(reuse_stat_buffer);
+        for (auto& k : reuse_warp_fix) if (k.device) k.destroy();
+        for (auto* im : {&reuse_dep, &reuse_src}) if (im->handle) s.ctx.destroy(*im);
         if (timing) { vkDestroyQueryPool(s.ctx.device, timing, nullptr); timing = VK_NULL_HANDLE; }
         if (check.buf.handle) s.ctx.destroy(check.buf);
         incheck.destroy(s.ctx);
@@ -2203,7 +2212,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         // the blit converts whatever the game hands over. With Motion Without Depth (the default, as NVIDIA's DLLs,
         // which never bind a depth) nothing copies into it or samples it (game_depth is false, the pre block's depth
         // branch is off): a 1x1 image fills the descriptor (4K: 33 MB).
-        t.depth = impl_->motion_without_depth ? s.ctx.image(1, 1, VK_FORMAT_R32_SFLOAT, true)
+        // ([Reuse] Disocclusion reads the game's depth here even with Motion Without Depth: full size with reuse.)
+        t.depth = impl_->motion_without_depth && !config.reuse ? s.ctx.image(1, 1, VK_FORMAT_R32_SFLOAT, true)
                                               : s.ctx.image(mw, mh, VK_FORMAT_R32_SFLOAT, true);
         vkDestroySampler(s.ctx.device, t.depth.sampler, nullptr);
         t.depth.sampler = linear_sampler();
@@ -2380,8 +2390,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                 a = s.ctx.image(t.lw[0], t.lh[0], VK_FORMAT_R32G32_SFLOAT, false);
                 s.ctx.transition(a, VK_IMAGE_LAYOUT_GENERAL);
             }
-            impl_->reuse_stat_buffer = s.ctx.buffer(8, true);   // zeroed: no largest length yet
-            std::memset(impl_->reuse_stat_buffer.mapped, 0, 8);
+            impl_->reuse_stat_buffer = s.ctx.buffer(32, true);   // zeroed: no largest length yet (words 2-4: the cut detector's)
+            std::memset(impl_->reuse_stat_buffer.mapped, 0, 32);
             impl_->reuse_store.create(s.ctx, (adapters / "runtime_reuse_store.spv").string(), {}, 8,
                                       {&s.tex_in, &s.surf0, &impl_->reuse_edit});
             for (unsigned k = 0; k < 2; ++k) {
@@ -2395,6 +2405,16 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                 impl_->reuse_warp[k].create(s.ctx, (adapters / "runtime_reuse_warp.spv").string(),
                                             {impl_->reuse_stat_buffer.handle}, 24,
                                             {&s.tex_in, &s.surf0, &impl_->reuse_edit, &impl_->reuse_acc[k]});
+            }
+            if (std::filesystem::exists(adapters / "runtime_reuse_warp_fix.spv")) {
+                auto& r = *impl_;
+                r.reuse_dep = s.ctx.image(t.depth.w, t.depth.h, VK_FORMAT_R32_SFLOAT, false);
+                s.ctx.transition(r.reuse_dep, VK_IMAGE_LAYOUT_GENERAL);
+                r.reuse_src = s.ctx.image(s.tex_in.w, s.tex_in.h, s.tex_in.format, true, false, false);
+                s.ctx.transition(r.reuse_src, VK_IMAGE_LAYOUT_GENERAL);
+                for (unsigned k = 0; k < 2; ++k)
+                    r.reuse_warp_fix[k].create(s.ctx, (adapters / "runtime_reuse_warp_fix.spv").string(), {r.reuse_stat_buffer.handle}, 64,
+                                               {&s.tex_in, &s.surf0, &r.reuse_edit, &r.reuse_acc[k], &t.depth, &r.reuse_dep, &r.reuse_src});
             }
         }
     }
@@ -3426,7 +3446,17 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     // t.depth as before, and the colour is sampled in place (and the answer stored) anyway.
     // The game's depth, when the network reads it: with Motion Without Depth (the default, as NVIDIA's DLL) it is
     // neither bound nor copied.
-    const bool game_depth = engine && engine->depth.image && !impl_->motion_without_depth;
+    const bool game_depth_net = engine && engine->depth.image && !impl_->motion_without_depth;
+    // [Reuse] the carried-frame fixes this frame (their pass missing: none, said once)
+    const bool fixes = reuse_frame && impl_->reuse_warp_fix[0].device;
+    if (reuse_frame && !fixes && !impl_->reuse_fix_said) {
+        impl_->reuse_fix_said = true;
+        nr::logf("[nr] [Reuse] runtime_reuse_warp_fix.spv is missing: the carried edit has none of its fixes");
+    }
+    // Disocclusion reads the game's depth into t.depth on every reuse frame, also with Motion Without Depth (the network's
+    // parameters keep their depth flag: it is shown what it was)
+    const bool fx_disocc = fixes && c.reuse_disocclusion && engine && engine->depth.image;
+    const bool game_depth = game_depth_net || fx_disocc;
     const bool depth_in_place = colour_direct && game_depth &&
         engine->depth.format == VK_FORMAT_R32_SFLOAT && (engine->depth.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
         engine->depth_x == 0 && engine->depth_y == 0 &&
@@ -3574,6 +3604,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     uint32_t pre_seed = 0;
     float frame_params[12] = {};
     bool frame_depth = false, net_stamped = false, ran_steps = false;
+    bool disocc_now = false;   // [Reuse] Disocclusion: this frame's depth is in t.depth
     if (temporal) {
         // The original's gate, all three terms, resolved here and nowhere else:
         // the first-frame latch, DLSSNR.Reset, and a motion source existing at
@@ -3784,6 +3815,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         if (impl_->weight_hook) impl_->weight_hook(cmd, t.params.handle, 3u * 4u, params[3]);
         std::memcpy(frame_params, params, sizeof params);
         frame_depth = have_depth;
+        disocc_now = fx_disocc && !impl_->depth_unread;
     }
     // [Reuse] Split's copies. Our images rest in GENERAL, tex_in in SHADER_READ_ONLY_OPTIMAL.
     auto xcopy = [&](const nrvk::Context::Image& src, VkImageLayout sl, const nrvk::Context::Image& dst, VkImageLayout dl) {
@@ -3844,7 +3876,8 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         auto& tt = impl_->temporal;
         xcopy(s.tex_in, kIn, cy.col[sk_cap], kG);
         xcopy(tt.flow[0], kG, cy.flow[sk_cap], kG);
-        if (frame_depth && cy.dep[sk_cap].handle) xcopy(tt.depth, kG, cy.dep[sk_cap], kG);
+        if ((frame_depth || disocc_now) && cy.dep[sk_cap].handle) xcopy(tt.depth, kG, cy.dep[sk_cap], kG);
+        cy.slot[sk_cap].dep_ok = disocc_now && cy.dep[sk_cap].handle;
         std::memcpy(cy.slot[sk_cap].params, frame_params, sizeof frame_params);
         cy.slot[sk_cap].params[0] = 0.0f;   // the history gate closed, as on the network frame after carried ones
         cy.slot[sk_cap].seed = pre_seed;
@@ -3973,8 +4006,19 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         compute_barrier(cmd);
         dispatch(cmd, impl_->reuse_stat[next], 1, 1, 1, &sp, sizeof sp);
         compute_barrier(cmd);
-        struct { uint32_t w, h, mw, mh, round_u8; float limit; } wp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit};
-        dispatch(cmd, impl_->reuse_warp[next], (nw + 7) / 8, (nh + 7) / 8, 1, &wp, sizeof wp);
+        // the fixes this frame (runtime_reuse_warp_fix.comp's flags); none: the plain warp
+        const uint32_t fix_flags = (disocc_now && impl_->reuse_dep_ok ? 2u : 0u);
+        if (fix_flags) {
+            struct { uint32_t w, h, mw, mh, round_u8; float limit; uint32_t flags; float disocc; uint32_t inverted, dw, dh, from1;
+                     float fill_r, fill_sigma, rl0, rl1; } fp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit, fix_flags,
+                std::max(c.reuse_disocc_threshold, 1.0e-4f), engine && engine->depth_inverted ? 1u : 0u, t.depth.w, t.depth.h,
+                uint32_t(impl_->reuse_edit_from + 1), std::max(c.reuse_fill_radius, 1.0f), std::max(c.reuse_fill_sigma, 1.0e-3f), 0.0f, 1.0f};
+            static_assert(sizeof fp == 64, "warp_fix push");
+            dispatch(cmd, impl_->reuse_warp_fix[next], (nw + 7) / 8, (nh + 7) / 8, 1, &fp, sizeof fp);
+        } else {
+            struct { uint32_t w, h, mw, mh, round_u8; float limit; } wp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit};
+            dispatch(cmd, impl_->reuse_warp[next], (nw + 7) / 8, (nh + 7) / 8, 1, &wp, sizeof wp);
+        }
         compute_barrier(cmd);
         impl_->reuse_acc_cur = next;
         ++impl_->reuse_since;
@@ -4095,6 +4139,14 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         if (c.network_timestamp) c.network_timestamp(cmd, false);
         if (snapshot) c.model_capture(cmd, shot_in, shot_out, true);
     }
+    // where an edit is stored: the frame its input belongs to, and for the fixes its input colour and depth
+    auto keep_edit_frame = [&](int64_t from, const nrvk::Context::Image& dep, bool dep_ok) {
+        impl_->reuse_edit_from = from;
+        if (!fixes) return;
+        if (c.reuse_disocclusion) xcopy(s.tex_in, kIn, impl_->reuse_src, kG);
+        impl_->reuse_dep_ok = fx_disocc && dep_ok && dep.handle;
+        if (impl_->reuse_dep_ok) xcopy(dep, kG, impl_->reuse_dep, kG);
+    };
     if (sk == SplitKind::Last) {
         // The cycle's last part ran on its input frame: its edit stored, the motion since that frame replayed into the
         // accumulator, this frame's own input put back, and this frame's answer carried from the new edit.
@@ -4104,6 +4156,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         compute_barrier(cmd);
         impl_->reuse_have = true;
         impl_->reuse_since = 0;
+        keep_edit_frame(cy.slot[sk_slot].frame, cy.dep[sk_slot], cy.slot[sk_slot].dep_ok);
         // the parts' post wrote hwrite (the pair is the same on every part: it moves only here)
         if (tt.pingpong) {
             tt.hcur = tt.hwrite;
@@ -4132,6 +4185,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         compute_barrier(cmd);
         impl_->reuse_have = true;
         impl_->reuse_since = 0;
+        keep_edit_frame(cy.frame, t.depth, disocc_now);
     }
     if (temporal) {
         // The latch is set after every recorded frame and `reset` never clears
@@ -4241,7 +4295,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                 engine->motion.after_stage, engine->motion.after_access);
     if (engine && temporal)
         impl_->incheck.end(s.ctx, cmd, tgt && (tgt->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? *tgt : frame, *engine, impl_->temporal.flow[0], impl_->temporal.depth,
-                           depth_direct, game_depth && !impl_->depth_unread,
+                           depth_direct, game_depth_net && !impl_->depth_unread,
                            history_consumed && *history_consumed, impl_->mw, impl_->mh, mv_direct);
     if (impl_->timing_ok && !split) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing,

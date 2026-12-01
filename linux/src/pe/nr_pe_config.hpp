@@ -28,11 +28,13 @@ struct ReuseConfig {
     int every = 0;       // 0 or 1: the network on every frame; 2..8
     bool split = true;   // one network run spread over the Every frames
     int phase = 0;       // 0 none; 1 / 2: network runs on frames whose camera jitter x is negative / positive
+    bool disocclusion = true;   // Disocclusion (Controls::reuse_disocclusion)
 };
 bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& value);
 void write_reuse(FILE* f, const ReuseConfig& r);
 inline void apply_reuse(Controls& c, const ReuseConfig& r) {
     c.reuse_every = r.every; c.reuse_split = r.split; c.reuse_phase = r.phase;
+    c.reuse_disocclusion = r.disocclusion;
 }
 // [Preprocess] in dlssnr-amd.ini, read by every route: nr::Preprocess and the
 // hotkey that flips Enabled for this run. See linux/shaders/renodx-prep/prep_math.glsl.
