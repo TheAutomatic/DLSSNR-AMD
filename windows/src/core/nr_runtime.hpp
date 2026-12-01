@@ -210,6 +210,12 @@ struct Controls {
     // differs by reuse_blend_k0 .. reuse_blend_k1. Needs Disocclusion's depth; without it, the fresh edit alone.
     float reuse_blend = 0.5f;
     float reuse_blend_k0 = 0.01f, reuse_blend_k1 = 0.05f;
+    // Snap: the carried edit re-fitted to this frame's edges (a guided filter on this frame's luma over 4x4 cells, radius
+    // reuse_snap_radius cells, eps reuse_snap_eps; reuse_snap_mix 1 = the re-fitted edit alone): outlines and detail stay on a
+    // moving object instead of where it was when the edit was made.
+    bool reuse_snap = true;
+    uint32_t reuse_snap_radius = 2;
+    float reuse_snap_eps = 1.0e-4f, reuse_snap_mix = 1.0f;
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;
 };

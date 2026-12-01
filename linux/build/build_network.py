@@ -42,9 +42,11 @@ from pathlib import Path
 R = Path(__file__).resolve().parents[2]
 # the runtime's own passes around the network (it runs the network only: the composition is RenoDX's stage's and the
 # wilsjo2 flow's): the alpha restore, the depth guide's copy and the blit for compute-only command buffers; [Reuse]
-# Every N + Split's store, motion accumulation, fade measure and warp
+# Every N + Split's passes (store, motion, fade measure, warp, its fixes, the cut detector, Blend, Snap)
 RUNTIME = ['runtime_alpha', 'runtime_depth', 'runtime_blit', 'runtime_reuse_store', 'runtime_reuse_motion',
-           'runtime_reuse_stat_max', 'runtime_reuse_stat', 'runtime_reuse_warp', 'runtime_reuse_warp_fix', 'runtime_reuse_cut_terms', 'runtime_reuse_cut_sum', 'runtime_reuse_store_blend']
+           'runtime_reuse_stat_max', 'runtime_reuse_stat', 'runtime_reuse_warp', 'runtime_reuse_warp_fix',
+           'runtime_reuse_cut_terms', 'runtime_reuse_cut_sum', 'runtime_reuse_store_blend', 'runtime_reuse_snap_prep',
+           'runtime_reuse_snap_box', 'runtime_reuse_snap_apply']
 MOTION = ['motion_luma', 'motion_estimate']
 # --network: CC_SILVER_AARDWOLD_OPTIMIZED's levels, then CC_SMALL_FP8_OPTIMIZED's (pipelines-<name>.json each)
 NETWORKS = ['CC_SILVER_AARDWOLD_OPTIMIZED', 'CC_SILVER_AARDWOLD_OPTIMIZED-balanced', 'CC_SILVER_AARDWOLD_OPTIMIZED-performance',

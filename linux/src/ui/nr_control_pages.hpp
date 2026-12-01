@@ -1239,6 +1239,8 @@ inline void draw_reuse_options(nr::ini_edit::Ini& ini, const nr::control::Shared
              "[Reuse] Split. On (default): one network run is spread over the frames until the next, so every frame costs "
              "about the same (even frame pacing); the result shown is Every-1 frames older. Off: the whole network on one "
              "frame, the others almost free (uneven frame times).");
+    ini_flag(ini, "Keep edges on moving things##reuse", "Reuse", "Snap", "1",
+             "[Reuse] Snap. On (default): The carried result is re-fitted to this frame's edges, so outlines and detail stay on a moving object instead of where it was. Off: about 0.2 ms a frame faster.");
     ini_flag(ini, "Drop the old result on camera cuts##reuse", "Reuse", "CutDrop", "1",
              "[Reuse] CutDrop. On (default): On a camera cut, the carried result of the old scene is dropped until the network has run on the new one.");
     ini_flag(ini, "Follow light changes##reuse", "Reuse", "Relit", "1",

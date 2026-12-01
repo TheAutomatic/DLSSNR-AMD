@@ -1978,6 +1978,7 @@ bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& 
     if (key == "every") r.every = std::clamp(std::atoi(value.c_str()), 0, 8);
     else if (key == "split") { if (auto b = parse_bool(value)) r.split = *b; }
     else if (key == "phase") r.phase = std::clamp(std::atoi(value.c_str()), 0, 2);
+    else if (key == "snap") { if (auto b = parse_bool(value)) r.snap = *b; }
     else if (key == "historygate") { if (auto b = parse_bool(value)) r.history_gate = *b; }
     else if (key == "blend") r.blend = number(value, 0, 1, r.blend);
     else if (key == "cutdrop") { if (auto b = parse_bool(value)) r.cut_drop = *b; }
@@ -2009,6 +2010,10 @@ void write_reuse(FILE* f, const ReuseConfig& r) {
         "; with Every 2 or more: 0 = no alignment (default); 1 = network runs start on frames whose camera jitter x is\n"
         "; negative, 2 = positive: for an upscaler that does its own heavy work on alternate frames by the jitter's sign\n"
         "\n"
+        "Snap = %d\n"
+        "; with Every 2 or more: 1 = the carried result is re-fitted to this frame's edges, so outlines and detail stay on\n"
+        "; a moving object instead of where it was (default); 0 = off (about 0.2 ms a frame faster at 2258x1270)\n"
+        "\n"
         "CutDrop = %d\n"
         "; with Every 2 or more: 1 = on a camera cut, the carried result of the old scene is dropped until the network\n"
         "; has run on the new one (default); 0 = off\n"
@@ -2033,7 +2038,7 @@ void write_reuse(FILE* f, const ReuseConfig& r) {
         "Blend = %.2f\n"
         "; with HistoryGate: how much of each new result replaces the one carried so far (default 0.5); lower = calmer\n"
         "; changes between runs; 0 or 1 = the new result alone. Needs Disocclusion (its depth); without it, the new result alone\n",
-        r.every, r.split ? 1 : 0, r.phase, r.cut_drop ? 1 : 0, r.relit ? 1 : 0, r.edge_fill ? 1 : 0, r.disocclusion ? 1 : 0, r.history_gate ? 1 : 0, double(r.blend));
+        r.every, r.split ? 1 : 0, r.phase, r.snap ? 1 : 0, r.cut_drop ? 1 : 0, r.relit ? 1 : 0, r.edge_fill ? 1 : 0, r.disocclusion ? 1 : 0, r.history_gate ? 1 : 0, double(r.blend));
 }
 
 bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {

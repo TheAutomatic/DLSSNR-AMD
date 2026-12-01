@@ -573,6 +573,10 @@ struct Runtime::Impl {
     // Blend (Controls::reuse_blend): the previous edit's copy and the store that mixes it in
     nrvk::Kernel reuse_store_blend;
     nrvk::Context::Image reuse_carry{};
+    // Snap: the guided filter's passes and its cell images (4x4 cells of the network's extent)
+    nrvk::Kernel reuse_snap_prep, reuse_snap_coef, reuse_snap_mean, reuse_snap_apply;
+    nrvk::Context::Image reuse_snap_img[6]{};
+    uint32_t reuse_snap_cw{}, reuse_snap_ch{};
     // cut drop: the detector (runtime_reuse_cut_terms + _sum; words 2-4 of the stat buffer) on a half-size luma grid
     nrvk::Kernel reuse_cut_terms[2], reuse_cut_sum;
     nrvk::Buffer reuse_cut_tbuf{};
@@ -1354,6 +1358,8 @@ struct Runtime::Impl {
         for (nrvk::Kernel* k : {&reuse_cut_terms[0], &reuse_cut_terms[1], &reuse_cut_sum}) if (k->device) k->destroy();
         if (reuse_cut_tbuf.handle) s.ctx.destroy(reuse_cut_tbuf);
         if (reuse_store_blend.device) reuse_store_blend.destroy();
+        for (nrvk::Kernel* k : {&reuse_snap_prep, &reuse_snap_coef, &reuse_snap_mean, &reuse_snap_apply}) if (k->device) k->destroy();
+        for (auto& im : reuse_snap_img) if (im.handle) s.ctx.destroy(im);
         if (reuse_carry.handle) s.ctx.destroy(reuse_carry);
         if (timing) { vkDestroyQueryPool(s.ctx.device, timing, nullptr); timing = VK_NULL_HANDLE; }
         if (check.buf.handle) s.ctx.destroy(check.buf);
@@ -2295,16 +2301,34 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                                            {r.reuse_stat_buffer.handle, r.reuse_cut_tbuf.handle}, 40);
                 }
                 // Blend (Disocclusion's depth and the edit frame's input are kept above); missing its pass: the fresh edit alone
+                // the carried edit's other image: Blend's copy of the previous edit, Snap's carried edit
+                r.reuse_carry = s.ctx.image(mw, mh, VK_FORMAT_R16G16B16A16_SFLOAT, false);
+                s.ctx.transition(r.reuse_carry, VK_IMAGE_LAYOUT_GENERAL);
+                if (std::filesystem::exists(adapters / "runtime_reuse_snap_prep.spv") && std::filesystem::exists(adapters / "runtime_reuse_snap_box.spv") &&
+                    std::filesystem::exists(adapters / "runtime_reuse_snap_apply.spv")) {
+                    r.reuse_snap_cw = (mw + 3) / 4; r.reuse_snap_ch = (mh + 3) / 4;
+                    for (auto& im : r.reuse_snap_img) {
+                        im = s.ctx.image(r.reuse_snap_cw, r.reuse_snap_ch, VK_FORMAT_R32G32B32A32_SFLOAT, false);
+                        s.ctx.transition(im, VK_IMAGE_LAYOUT_GENERAL);
+                    }
+                    r.reuse_snap_prep.create(s.ctx, (adapters / "runtime_reuse_snap_prep.spv").string(), {}, 16,
+                                             {&s.tex_in, &r.reuse_carry, &r.reuse_snap_img[0], &r.reuse_snap_img[1]});
+                    r.reuse_snap_coef.create(s.ctx, (adapters / "runtime_reuse_snap_box.spv").string(), {}, 20,
+                                             {&r.reuse_snap_img[0], &r.reuse_snap_img[1], &r.reuse_snap_img[2], &r.reuse_snap_img[3]});
+                    r.reuse_snap_mean.create(s.ctx, (adapters / "runtime_reuse_snap_box.spv").string(), {}, 20,
+                                             {&r.reuse_snap_img[2], &r.reuse_snap_img[3], &r.reuse_snap_img[4], &r.reuse_snap_img[5]});
+                    r.reuse_snap_apply.create(s.ctx, (adapters / "runtime_reuse_snap_apply.spv").string(), {}, 24,
+                                              {&s.tex_in, &r.reuse_carry, &r.reuse_snap_img[4], &r.reuse_snap_img[5], &s.surf0});
+                }
                 if (std::filesystem::exists(adapters / "runtime_reuse_store_blend.spv")) {
-                    r.reuse_carry = s.ctx.image(mw, mh, VK_FORMAT_R16G16B16A16_SFLOAT, false);
-                    s.ctx.transition(r.reuse_carry, VK_IMAGE_LAYOUT_GENERAL);
                     r.reuse_store_blend.create(s.ctx, (adapters / "runtime_reuse_store_blend.spv").string(), {}, 44,
                                                {&s.tex_in, &s.surf0, &r.reuse_edit, &r.reuse_carry, &t.flow[0], &t.depth, &r.reuse_dep,
                                                 &r.reuse_src});
                 }
                 for (unsigned k = 0; k < 2; ++k)
                     r.reuse_warp_fix[k].create(s.ctx, (adapters / "runtime_reuse_warp_fix.spv").string(), {r.reuse_stat_buffer.handle}, 64,
-                                               {&s.tex_in, &s.surf0, &r.reuse_edit, &r.reuse_acc[k], &t.depth, &r.reuse_dep, &r.reuse_src});
+                                               {&s.tex_in, &s.surf0, &r.reuse_edit, &r.reuse_acc[k], &t.depth, &r.reuse_dep, &r.reuse_src,
+                                                &r.reuse_carry});
             }
         }
     }
@@ -3876,7 +3900,8 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         compute_barrier(cmd);
         // the fixes this frame (runtime_reuse_warp_fix.comp's flags); none: the plain warp
         const uint32_t fix_flags = (disocc_now && impl_->reuse_dep_ok ? 2u : 0u) | (fixes && c.reuse_edge_fill ? 4u : 0u) |
-                                   (fixes && c.reuse_relit ? 16u : 0u) | (fx_cut ? 8u : 0u);
+                                   (fixes && c.reuse_relit ? 16u : 0u) | (fx_cut ? 8u : 0u) |
+                                   (fixes && c.reuse_snap && impl_->reuse_snap_apply.device ? 32u : 0u);
         if (fix_flags) {
             struct { uint32_t w, h, mw, mh, round_u8; float limit; uint32_t flags; float disocc; uint32_t inverted, dw, dh, from1;
                      float fill_r, fill_sigma, rl0, rl1; } fp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit, fix_flags,
@@ -3885,6 +3910,24 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                 std::max(c.reuse_relit_k1, c.reuse_relit_k0 + 1.0e-4f)};
             static_assert(sizeof fp == 64, "warp_fix push");
             dispatch(cmd, impl_->reuse_warp_fix[next], (nw + 7) / 8, (nh + 7) / 8, 1, &fp, sizeof fp);
+            if (fix_flags & 32u) {
+                // Snap: the carried edit (in `carry`) re-fitted to this frame's luma by the guided filter, then the answer
+                auto& r = *impl_;
+                const uint32_t cw = r.reuse_snap_cw, ch = r.reuse_snap_ch;
+                compute_barrier(cmd);
+                struct { uint32_t w, h, cw, ch; } pp{nw, nh, cw, ch};
+                dispatch(cmd, r.reuse_snap_prep, (cw + 7) / 8, (ch + 7) / 8, 1, &pp, sizeof pp);
+                compute_barrier(cmd);
+                struct { uint32_t cw, ch, radius, coef; float eps; } bp{cw, ch, std::min(c.reuse_snap_radius, 8u), 1u, std::max(c.reuse_snap_eps, 1.0e-7f)};
+                dispatch(cmd, r.reuse_snap_coef, (cw + 7) / 8, (ch + 7) / 8, 1, &bp, sizeof bp);
+                compute_barrier(cmd);
+                bp.coef = 0u;
+                dispatch(cmd, r.reuse_snap_mean, (cw + 7) / 8, (ch + 7) / 8, 1, &bp, sizeof bp);
+                compute_barrier(cmd);
+                struct { uint32_t w, h, cw, ch, round_u8; float amount; } ap{nw, nh, cw, ch, uint32_t(impl_->round_u8),
+                                                                           std::clamp(c.reuse_snap_mix, 0.0f, 1.0f)};
+                dispatch(cmd, r.reuse_snap_apply, (nw + 7) / 8, (nh + 7) / 8, 1, &ap, sizeof ap);
+            }
         } else {
             struct { uint32_t w, h, mw, mh, round_u8; float limit; } wp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit};
             dispatch(cmd, impl_->reuse_warp[next], (nw + 7) / 8, (nh + 7) / 8, 1, &wp, sizeof wp);
