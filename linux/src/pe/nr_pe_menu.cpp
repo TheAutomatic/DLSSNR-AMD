@@ -1709,7 +1709,7 @@ template <class T> void let_go_idle(std::map<void*, Kept<T>>& m, std::chrono::st
 // queue. Not let go by time: a swap chain that stops presenting (a minimised game) and presents again from a thread
 // that executed nothing would have no other way to its queue. Let go when a swap chain is made again at the same
 // address, when its queue's device is removed, and the oldest beyond kCreatedKept (a game making chain after chain).
-struct CreatedQueue { IDXGISwapChain* sc; ID3D12CommandQueue* queue; };
+struct CreatedQueue { IDXGISwapChain* sc; HWND hwnd; ID3D12CommandQueue* queue; };
 std::mutex g_created_mutex;
 std::vector<CreatedQueue> g_created;   // oldest first
 constexpr size_t kCreatedKept = 8;
@@ -1721,13 +1721,60 @@ bool queue_removed(ID3D12CommandQueue* q) {
 }
 ID3D12CommandQueue* created_queue(IDXGISwapChain* sc) {   // AddRef'd; null: not seen made
     std::lock_guard<std::mutex> g(g_created_mutex);
-    for (auto it = g_created.begin(); it != g_created.end(); ++it) {
-        if (it->sc != sc) continue;
-        if (queue_removed(it->queue)) { it->queue->Release(); g_created.erase(it); return nullptr; }
-        it->queue->AddRef();
-        return it->queue;
+    for (auto it = g_created.begin(); it != g_created.end();) {
+        if (queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); continue; }
+        if (sc && it->sc == sc) { it->queue->AddRef(); return it->queue; }
+        ++it;
     }
     return nullptr;
+}
+std::vector<ID3D12CommandQueue*> created_queues_for_window(HWND hwnd) {   // AddRef'd distinct queues on hwnd
+    std::vector<ID3D12CommandQueue*> out;
+    if (!hwnd) return out;
+    std::lock_guard<std::mutex> g(g_created_mutex);
+    for (auto it = g_created.begin(); it != g_created.end();) {
+        if (queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); continue; }
+        if (it->hwnd == hwnd && std::find(out.begin(), out.end(), it->queue) == out.end()) {
+            it->queue->AddRef();
+            out.push_back(it->queue);
+        }
+        ++it;
+    }
+    return out;
+}
+// Under interposers like Streamline (sl.interposer.dll), a proxy queue's GetDevice() returns the proxy
+// ID3D12Device* while DXGI's underlying swap chain returns the native one; a child heap exposes the native device.
+bool queue_on_device(ID3D12CommandQueue* q, ID3D12Device* target, bool lock_held) {
+    if (!q || !target) return false;
+    ID3D12Device* owner = nullptr;
+    if (FAILED(q->GetDevice(IID_PPV_ARGS(&owner))) || !owner) return false;
+    if (owner == target) { owner->Release(); return true; }
+    bool ok = false;
+    if (lock_held) {   // steady state: overlay->rtvs already lives on the native device (0 allocations)
+        const auto it = g_d3d12.find(q);
+        if (it != g_d3d12.end() && it->second.overlay && it->second.overlay->rtvs) {
+            ID3D12Device* nat = nullptr;
+            ok = SUCCEEDED(it->second.overlay->rtvs->GetDevice(IID_PPV_ARGS(&nat))) && nat == target;
+            release(nat);
+        }
+    }
+    if (!ok && owner->GetDeviceRemovedReason() == S_OK && target->GetDeviceRemovedReason() == S_OK) {
+        const LUID la = owner->GetAdapterLuid(), lb = target->GetAdapterLuid();
+        if (la.LowPart == lb.LowPart && la.HighPart == lb.HighPart) {
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 1;
+            ID3D12DescriptorHeap* heap = nullptr;
+            if (SUCCEEDED(owner->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
+                ID3D12Device* nat = nullptr;
+                ok = SUCCEEDED(heap->GetDevice(IID_PPV_ARGS(&nat))) && nat == target;
+                release(nat);
+                heap->Release();
+            }
+        }
+    }
+    owner->Release();
+    return ok;
 }
 
 // The menu over this swap chain's back buffer, before its Present. Never throws.
@@ -1793,16 +1840,26 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
                 d12dev) {
                 release(q12);
                 // the queue it was made with (frame generation's presenting thread may execute nothing), else the
-                // direct queue this thread executed on last
-                if ((q12 = created_queue(sc))) {
-                    ID3D12Device* owner = nullptr;
-                    if (FAILED(q12->GetDevice(IID_PPV_ARGS(&owner))) || owner != d12dev) release(q12);
-                    release(owner);
-                }
-                if (ID3D12CommandQueue* last = q12 ? nullptr : last_direct_queue()) {
-                    ID3D12Device* owner = nullptr;
-                    if (SUCCEEDED(last->GetDevice(IID_PPV_ARGS(&owner))) && owner == d12dev) { q12 = last; q12->AddRef(); }
-                    release(owner);
+                // direct queue this thread executed on last, else a queue recorded for this window (under an interposer
+                // whose swap chain hides the outer queue or wraps ID3D12Device)
+                if ((q12 = created_queue(sc)) && !queue_on_device(q12, d12dev, menu_here)) release(q12);
+                if (ID3D12CommandQueue* last = q12 ? nullptr : last_direct_queue())
+                    if (queue_on_device(last, d12dev, menu_here)) { q12 = last; q12->AddRef(); }
+                if (!q12) {
+                    DXGI_SWAP_CHAIN_DESC wd{};
+                    if (SUCCEEDED(sc->GetDesc(&wd)) && wd.OutputWindow) {
+                        const auto cands = created_queues_for_window(wd.OutputWindow);
+                        ID3D12CommandQueue* unique = nullptr;
+                        bool ambiguous = false;
+                        for (ID3D12CommandQueue* c : cands) {
+                            if (queue_on_device(c, d12dev, menu_here)) {
+                                if (!unique) unique = c;
+                                else ambiguous = true;
+                            }
+                        }
+                        if (unique && !ambiguous) { q12 = unique; q12->AddRef(); }
+                        for (ID3D12CommandQueue* c : cands) c->Release();
+                    }
                 }
                 release(d12dev);
                 if (!q12) {   // no frame executed on this thread yet: next Present
@@ -2149,13 +2206,16 @@ void note_swapchain_queue(IDXGISwapChain* swap_chain, ID3D12CommandQueue* queue)
         release(own);
         if (handed) return;
     }
+    HWND hwnd = nullptr;
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (SUCCEEDED(swap_chain->GetDesc(&sd))) hwnd = sd.OutputWindow;
     std::lock_guard<std::mutex> g(g_created_mutex);
     for (auto it = g_created.begin(); it != g_created.end();)
         if (it->sc == swap_chain || queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); }
         else ++it;
     while (g_created.size() >= kCreatedKept) { g_created.front().queue->Release(); g_created.erase(g_created.begin()); }
     queue->AddRef();
-    g_created.push_back({swap_chain, queue});
+    g_created.push_back({swap_chain, hwnd, queue});
 }
 void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame) {
     if (!swap_chain || !device) return;
