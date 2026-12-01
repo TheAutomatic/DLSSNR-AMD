@@ -238,7 +238,10 @@ uint8_t infer_hdr_mode_dxgi(DXGI_FORMAT f) {
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
         case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_TYPELESS:
         case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
             return 1;
         case DXGI_FORMAT_R10G10B10A2_UNORM:
         case DXGI_FORMAT_R10G10B10A2_TYPELESS:
@@ -1764,6 +1767,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
     const bool in_srgb = src_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || src_fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     const bool linear_float_src = (src_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
                                    src_fmt == DXGI_FORMAT_R11G11B10_FLOAT ||
+                                   src_fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
                                    src_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) &&
                                   src_desc.Width >= W && src_desc.Height >= H;
     {

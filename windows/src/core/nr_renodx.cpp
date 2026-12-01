@@ -50,7 +50,10 @@ uint8_t infer_hdr_mode(VkFormat f) {
     switch (f) {
         case VK_FORMAT_R16G16B16A16_SFLOAT:
         case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R32G32B32_SFLOAT:
+        case VK_FORMAT_R16G16B16_SFLOAT:
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
             return 1;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
         case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
@@ -1656,13 +1659,15 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr, const Net
     // reader of work0 Loads its own texels (no filtering) before the frame is written - so the frame is work0, no
     // linearize. NR_RDX_W0_FRAME=0: as before.
     static const bool w0_frame_off = [] { const char* e = std::getenv("NR_RDX_W0_FRAME"); return e && e[0] == '0'; }();
-    // B10G11R11 too: every 11/10-bit pattern reads the same 32-bit floats directly and through work0's RGBA16F
+    // B10G11R11 and E5B9G9R9 too: their patterns read as 32-bit floats directly and through work0's RGBA16F
     // (half/r11_copy) - but not when pass 0 has no strength (its copy of the running image, vkCmdCopyImage, needs
     // work0's format).
     float t0 = 0.f, c0 = 0.f;
     m.strengths(0, &t0, &c0);
     const bool w0_format = fr.colour.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-                           (fr.colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (t0 > 0.f || c0 > 0.f));
+                           ((fr.colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                             fr.colour.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) &&
+                            (t0 > 0.f || c0 > 0.f));
     // (Preprocess's forward binds work0 as an rgba16f storage image - with Preprocess on, only an RGBA16F
     // frame with storage usage stands in for it)
     const bool w0_prep_ok = !m.prep_on || (fr.colour.format == VK_FORMAT_R16G16B16A16_SFLOAT &&

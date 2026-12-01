@@ -1080,7 +1080,7 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
     std::unique_ptr<PendingShot> capture;
     const bool final_frame = f.renodx_present != 0 || f.renodx_finished != 0;
     if (!shot_pending() && s.nr_enabled && !nr::frame_pair::Observation::current && nr::pe::screenshot::wants_final() && final_frame && f.renodx_clean) {
-        if (nr::pe::vulkan_format_of(sf) != nr::pe::vulkan_format_of(df)) {
+        if (nr::pe::vulkan_colour_format_of(sf) != nr::pe::vulkan_colour_format_of(df)) {
             nr::pe::screenshot::fail("unsupported_present", "the frame's input and output formats differ");
         } else if (!g.booking) {
             nr::pe::screenshot::fail("unsupported_present", "the frame's command list cannot be followed to its end");
@@ -1312,13 +1312,13 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
             // codes. OptiScaler's finished picture is the back buffer: a float format is scRGB, 10 bits PQ when judged HDR.
             const bool pq = sf == DXGI_FORMAT_R10G10B10A2_UNORM;
             const bool linear = sf == DXGI_FORMAT_R16G16B16A16_FLOAT || sf == DXGI_FORMAT_R32G32B32A32_FLOAT ||
-                                sf == DXGI_FORMAT_R11G11B10_FLOAT;
+                                sf == DXGI_FORMAT_R11G11B10_FLOAT || sf == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
             capture->hdr = f.renodx_present ? uint8_t(f.renodx_present == 2 ? 2 : f.renodx_present == 3 ? 1 : 0)
                                             : uint8_t(linear ? 1 : pq && f.renodx_hdr_flag ? 2 : 0);
             capture->meta = std::string("path=") + (f.renodx_present ? "present" : "optiscaler-finished-picture") +
                             "\ncomparison=final-picture-before-after-nr\nroute=d3d12-passthrough\nstack=" +
                             std::to_string(passes) + "\nwidth=" + std::to_string(w) + "\nheight=" + std::to_string(h) +
-                            "\nsource_format=" + std::to_string(int(nr::pe::vulkan_format_of(sf))) +
+                            "\nsource_format=" + std::to_string(int(nr::pe::vulkan_colour_format_of(sf))) +
                             "\nhdr_mode=" + std::to_string(capture->hdr) + "\n";
             capture->deliver = true;
             nr::pe::screenshot::recorded();

@@ -1005,6 +1005,7 @@ bool inspect_span(const nr::pe::InspectConfig& ic, const std::vector<const Layer
 bool inspect_format(DXGI_FORMAT f) {
     switch (f) {
         case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
         case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS:
         case DXGI_FORMAT_R11G11B10_FLOAT:
         case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
@@ -2106,7 +2107,7 @@ struct PresentShot {
         }
         const std::string meta = "path=present\ncomparison=final-picture-before-after-nr\nlayers=" + std::to_string(layers) +
                                  "\nwidth=" + std::to_string(pair.w) + "\nheight=" + std::to_string(pair.h) +
-                                 "\nsource_format=" + std::to_string(int(nr::pe::vulkan_format_of(pair.format))) +
+                                 "\nsource_format=" + std::to_string(int(nr::pe::vulkan_colour_format_of(pair.format))) +
                                  "\nhdr_mode=" + std::to_string(hdr) + "\n";
         done = pair.deliver(hdr, meta);
     }
@@ -3709,8 +3710,8 @@ void on_shown(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
 // original, written before the hook goes live - so a call that arrives the moment it does finds it. The system's DXGI
 // functions are patched in place by MinHook (hook_slot); any other module's only through the vtable slot.
 std::mutex g_sc_lock;
-std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_game_swapchains;   // the game's, with its queue (AddRef)
-std::unordered_map<IDXGISwapChain*, ID3D11Device*> g_game_swapchains11;       // a D3D11 game's, with its device (AddRef)
+std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_game_swapchains;   // the game's; nullptr when GetDevice() returns the queue (no COM ref held), else AddRef'd queue
+std::unordered_set<IDXGISwapChain*> g_game_swapchains11;                      // D3D11 swap chains seen (pointer-only; no COM ref held)
 bool game_swapchain(IDXGISwapChain* sc) {
     std::lock_guard<std::mutex> guard(g_sc_lock);
     return g_game_swapchains.count(sc) != 0;
@@ -3770,13 +3771,18 @@ void game_present_before(IDXGISwapChain* sc) {
     fg_pacing_restart();
     ID3D12CommandQueue* queue = nullptr;
     ID3D11Device* d11 = nullptr;
+    bool d3d12_self = false, d3d11_seen = false;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
         const auto it = g_game_swapchains.find(sc);
-        if (it != g_game_swapchains.end() && it->second) { queue = it->second; queue->AddRef(); }   // (fg_forget may let it go)
-        const auto it11 = g_game_swapchains11.find(sc);
-        if (it11 != g_game_swapchains11.end()) { d11 = it11->second; d11->AddRef(); }
+        if (it != g_game_swapchains.end()) {
+            if (it->second) { queue = it->second; queue->AddRef(); }   // (fg_forget may let it go)
+            else d3d12_self = true;
+        }
+        d3d11_seen = g_game_swapchains11.count(sc) != 0;
     }
+    if (!queue && d3d12_self && FAILED(sc->GetDevice(IID_PPV_ARGS(&queue)))) queue = nullptr;
+    if (!queue && d3d11_seen && FAILED(sc->GetDevice(IID_PPV_ARGS(&d11)))) d11 = nullptr;
     struct Pin { ID3D12CommandQueue* q; ~Pin() { if (q) q->Release(); } } pin{queue};
     // NR_PRESENT_UNDER=1 (measurement only): leave the layers to NR Control's Present hook, under OptiScaler (and after
     // its frame generation), for comparing the two places
@@ -4241,13 +4247,18 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) {   // a D3D11 (D3D10) game's: its menu now
         ID3D11Device* d11 = nullptr;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d11))) || !d11) { nr::pe::menu::install(); return; }
+        d11->Release();   // probe/query only; never pin transient D3D11 devices via a stored COM ref
         menu_once11();
+        ID3D12CommandQueue* drop_q = nullptr;
         {
             std::lock_guard<std::mutex> guard(g_sc_lock);
-            ID3D11Device*& slot = g_game_swapchains11[sc];
-            if (slot) slot->Release();
-            slot = d11;
+            if (const auto it = g_game_swapchains.find(sc); it != g_game_swapchains.end()) {
+                drop_q = it->second;
+                g_game_swapchains.erase(it);
+            }
+            g_game_swapchains11.insert(sc);
         }
+        if (drop_q) drop_q->Release();
         bool hooked = false;
         if (!g_standalone) {
             hooked = hook_slot(sc, 8, kDetourPresent);
@@ -4273,12 +4284,20 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
             d->Release();
         }
     }
+    void* const queue_ptr = static_cast<void*>(queue);
+    ID3D12CommandQueue* own = nullptr;
+    const bool self_queue = SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&own))) && own;
+    if (own) own->Release();
+    ID3D12CommandQueue* drop_q = nullptr;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
+        g_game_swapchains11.erase(sc);
         ID3D12CommandQueue*& slot = g_game_swapchains[sc];
-        if (slot) slot->Release();
-        slot = queue;
+        drop_q = slot;
+        slot = self_queue ? nullptr : queue;
     }
+    if (drop_q) drop_q->Release();
+    if (self_queue) queue->Release();
     {   // whose Present this is: a frame generator's (fg_library_name) or not; the game's newest chain decides
         void* fn = slot_function(sc, 8);   // (the class's own: the slot may lead to our detour)
         HMODULE owner = nullptr;
@@ -4306,10 +4325,10 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     }
     if (g_standalone)
         log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found via standalone DXGI; they run at "
-            "DXGI Present", static_cast<void*>(sc), static_cast<void*>(queue));
+            "DXGI Present", static_cast<void*>(sc), queue_ptr);
     else if (hooked)
         log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found; they run at its Present, "
-            "before OptiScaler's", static_cast<void*>(sc), static_cast<void*>(queue));
+            "before OptiScaler's", static_cast<void*>(sc), queue_ptr);
     else
         log("[nr] Present layers: the game's swap chain %p found, but its Present is not hooked (above)",
             static_cast<void*>(sc));
@@ -4443,6 +4462,7 @@ bool adopt_fg_proxy(void* context, IUnknown* proxy, ID3D12CommandQueue* queue, c
         was = sc;
         g_fg_proxy_kind[context] = std::strcmp(who, "XeSS frame generation") == 0 ? 1 : std::strcmp(who, "FSR 3 frame generation") == 0 ? 4 : 2;
         fg_kinds_update();
+        g_game_swapchains11.erase(sc);
         ID3D12CommandQueue*& slot = g_game_swapchains[sc];
         fresh = slot != queue;
         queue->AddRef();
@@ -5621,6 +5641,10 @@ after_layers:
     match_layers(t2, *chain);
     const D3D12_RESOURCE_DESC od = f.output->GetDesc();
     const bool whole = !f.out_x && !f.out_y && od.Width == f.out_w && od.Height == f.out_h;
+    const DXGI_FORMAT out_fmt = writable(od.Format);
+    const bool in_place = out_fmt == od.Format &&
+                          (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+                          !(od.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
     transition(cmd, f.output, st.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // [Inspect]: the layers compared here, the output taken before the first of them and shown after the last
     size_t ia = 0, ib = 0;
@@ -5647,11 +5671,9 @@ after_layers:
             // the processing reads and writes the output where it is; an output it cannot (no unordered access, or
             // denied as a shader resource) goes through a copy of our own and back, as 0.0.7's fork did with its own
             // intermediate
-            const bool in_place = (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
-                                  !(od.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
             if (in_place) {
                 nr::asi::wilsjo2_run(cmd, device, *ls.w2[0], wr, l->w2, f.output, uint32_t(od.Width), od.Height, false);
-            } else if (ensure_texture(device, t2.out_copy, t2.out_copy_state, od.Format, uint32_t(od.Width), od.Height)) {
+            } else if (ensure_texture(device, t2.out_copy, t2.out_copy_state, out_fmt, uint32_t(od.Width), od.Height)) {
                 static bool said = false;
                 if (!said) { said = true; log("[nr] wilsjo2 after the upscaler: the output cannot be read and written in place (flags 0x%X); through a copy", unsigned(od.Flags)); }
                 transition(cmd, f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -5665,10 +5687,10 @@ after_layers:
                 transition(cmd, f.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 transition(cmd, t2.out_copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
-        } else if (whole) {
+        } else if (whole && in_place) {
             run_renodx(cmd, ls, *l, 0, f, f.output, f.out_w, f.out_h, st);
-        } else if (ensure_texture(device, t2.out_copy, t2.out_copy_state, od.Format, f.out_w, f.out_h)) {
-            // An output subrect: its region out, NR, and back
+        } else if (ensure_texture(device, t2.out_copy, t2.out_copy_state, out_fmt, f.out_w, f.out_h)) {
+            // An output subrect (or non-in-place output): its region out, NR, and back
             transition(cmd, f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             transition(cmd, t2.out_copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             copy_region(cmd, t2.out_copy, 0, 0, f.output, f.out_x, f.out_y, f.out_w, f.out_h);
@@ -5679,6 +5701,8 @@ after_layers:
             copy_region(cmd, f.output, f.out_x, f.out_y, t2.out_copy, 0, 0, f.out_w, f.out_h);
             transition(cmd, f.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             transition(cmd, t2.out_copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        } else if (whole) {
+            run_renodx(cmd, ls, *l, 0, f, f.output, f.out_w, f.out_h, st);
         }
         }();
         if (inspect && k == ib)
@@ -9076,7 +9100,7 @@ VkFormat present_blit_format(VkFormat f) {
         case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_B5G6R5_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
         case VK_FORMAT_B5G5R5A1_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
-        case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16: case VK_FORMAT_A4R4G4B4_UNORM_PACK16: case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
             return VK_FORMAT_R16G16B16A16_UNORM;
         default:
             return VK_FORMAT_UNDEFINED;
