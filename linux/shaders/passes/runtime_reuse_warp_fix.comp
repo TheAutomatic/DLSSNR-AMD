@@ -10,6 +10,8 @@
 //    of points around the source in the edit's frame (rings at 1..4 x `fill_r`, 4 directions each) whose depth then matches
 //    this pixel's depth now, each weighted by how well the edit frame's input colour there matches this pixel's colour now;
 //    a hole with no such point takes the points on the layers behind the object that stood there.
+//  Edge fill (flags bit 2): a source outside the edit's frame (a screen edge a camera pan reveals) reads the edit at the
+//    nearest point inside it, so the revealed strip keeps the network's look.
 // The answer is rounded to 8 bits like the post block's when the frame is, and carries the frame's alpha.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) buffer Stat { float mean_pixels[]; };     // word 1: the accumulated motion's mean length; word 3: 1 + the last cut's frame
@@ -64,6 +66,11 @@ void main() {
 
     vec2 source = uv + m;
     bool filled = false;   // edge fill: the source was outside and is now its nearest inside point (no depth test there: other content)
+    if ((pc.flags & 4u) != 0u && all(lessThan(abs(m), vec2(8.0)))) {
+        const vec2 c = clamp(source, vec2(0.0), vec2(1.0));
+        filled = any(notEqual(c, source));
+        source = c;
+    }
     vec3 e = vec3(0.0);
     if (all(greaterThanEqual(source, vec2(0.0))) && all(lessThanEqual(source, vec2(1.0)))) {
         const vec2 q = source * size - 0.5;

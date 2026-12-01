@@ -4007,7 +4007,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         dispatch(cmd, impl_->reuse_stat[next], 1, 1, 1, &sp, sizeof sp);
         compute_barrier(cmd);
         // the fixes this frame (runtime_reuse_warp_fix.comp's flags); none: the plain warp
-        const uint32_t fix_flags = (disocc_now && impl_->reuse_dep_ok ? 2u : 0u);
+        const uint32_t fix_flags = (disocc_now && impl_->reuse_dep_ok ? 2u : 0u) | (fixes && c.reuse_edge_fill ? 4u : 0u);
         if (fix_flags) {
             struct { uint32_t w, h, mw, mh, round_u8; float limit; uint32_t flags; float disocc; uint32_t inverted, dw, dh, from1;
                      float fill_r, fill_sigma, rl0, rl1; } fp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8), limit, fix_flags,

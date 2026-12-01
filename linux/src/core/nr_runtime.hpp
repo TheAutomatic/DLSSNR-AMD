@@ -186,6 +186,9 @@ struct Controls {
     // unchanged). Off, or no depth: the edit is carried everywhere.
     bool reuse_disocclusion = true;
     float reuse_disocc_threshold = 0.1f, reuse_fill_radius = 8.0f, reuse_fill_sigma = 0.05f;
+    // Edge fill: where the carried edit's source lies outside the edit's frame (the strip a camera pan reveals), the edit
+    // of the nearest point inside it. Off: no edit there (the plain picture).
+    bool reuse_edge_fill = true;
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;
 };
