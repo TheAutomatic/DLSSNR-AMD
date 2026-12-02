@@ -3764,6 +3764,37 @@ void fg_pacing_restart() {
     Sleep(120);
 }
 
+// Query `sc->GetDevice` for `T` and verify via `IUnknown::QueryInterface` that the returned COM object
+// actually implements `T`. Some swap-chain wrappers (e.g. libxess_fg.dll) ignore `riid` in GetDevice()
+// and hand back `ID3D12Device*` even when asked for `ID3D12CommandQueue*` or `ID3D11Device*`.
+template <class T>
+T* swapchain_get_device_checked(IDXGISwapChain* sc) {
+    if (!sc) return nullptr;
+    T* raw = nullptr;
+    if (FAILED(sc->GetDevice(IID_PPV_ARGS(&raw))) || !raw) return nullptr;
+    IUnknown* const unk = static_cast<IUnknown*>(raw);
+    T* verified = nullptr;
+    if (FAILED(unk->QueryInterface(IID_PPV_ARGS(&verified))) || !verified) {
+        if (verified) verified->Release();
+        verified = nullptr;
+    }
+    unk->Release();
+    return verified;
+}
+
+bool same_com_object(IUnknown* a, IUnknown* b) {
+    if (a == b) return a != nullptr;
+    if (!a || !b) return false;
+    IUnknown* ua = nullptr;
+    IUnknown* ub = nullptr;
+    const bool ok = SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ua))) &&
+                    SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ub))) &&
+                    ua && ua == ub;
+    if (ua) ua->Release();
+    if (ub) ub->Release();
+    return ok;
+}
+
 void game_present_before(IDXGISwapChain* sc) {
     if (g_vk_swap_active.load(std::memory_order_acquire)) return;
     nr::pe::watchdog::game_beat();
@@ -3781,8 +3812,8 @@ void game_present_before(IDXGISwapChain* sc) {
         }
         d3d11_seen = g_game_swapchains11.count(sc) != 0;
     }
-    if (!queue && d3d12_self && FAILED(sc->GetDevice(IID_PPV_ARGS(&queue)))) queue = nullptr;
-    if (!queue && d3d11_seen && FAILED(sc->GetDevice(IID_PPV_ARGS(&d11)))) d11 = nullptr;
+    if (!queue && d3d12_self) queue = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
+    if (!queue && d3d11_seen) d11 = swapchain_get_device_checked<ID3D11Device>(sc);
     struct Pin { ID3D12CommandQueue* q; ~Pin() { if (q) q->Release(); } } pin{queue};
     // NR_PRESENT_UNDER=1 (measurement only): leave the layers to NR Control's Present hook, under OptiScaler (and after
     // its frame generation), for comparing the two places
@@ -4285,8 +4316,8 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
         }
     }
     void* const queue_ptr = static_cast<void*>(queue);
-    ID3D12CommandQueue* own = nullptr;
-    const bool self_queue = SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&own))) && own;
+    ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
+    const bool self_queue = own && same_com_object(own, queue);
     if (own) own->Release();
     ID3D12CommandQueue* drop_q = nullptr;
     {

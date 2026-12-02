@@ -1799,6 +1799,37 @@ std::atomic<bool> g_dxgi_suppressed{false};
 // `known`: the game's own swap chain's queue (D3D12) or device (D3D11), given by draw_game while the system's Present
 // has not drawn the menu for a second (it is not hooked, or sees no presents) - the menu drawn there, no hooks run;
 // null: the system's Present - the hooks run, and the menu is drawn.
+// Query `sc->GetDevice` for `T` and verify via `IUnknown::QueryInterface` that the returned COM object
+// actually implements `T`. Some swap-chain wrappers (e.g. libxess_fg.dll) ignore `riid` in GetDevice()
+// and hand back `ID3D12Device*` even when asked for `ID3D12CommandQueue*` or `ID3D11Device*`.
+template <class T>
+T* swapchain_get_device_checked(IDXGISwapChain* sc) {
+    if (!sc) return nullptr;
+    T* raw = nullptr;
+    if (FAILED(sc->GetDevice(IID_PPV_ARGS(&raw))) || !raw) return nullptr;
+    IUnknown* const unk = static_cast<IUnknown*>(raw);
+    T* verified = nullptr;
+    if (FAILED(unk->QueryInterface(IID_PPV_ARGS(&verified))) || !verified) {
+        if (verified) verified->Release();
+        verified = nullptr;
+    }
+    unk->Release();
+    return verified;
+}
+
+bool same_com_object(IUnknown* a, IUnknown* b) {
+    if (a == b) return a != nullptr;
+    if (!a || !b) return false;
+    IUnknown* ua = nullptr;
+    IUnknown* ub = nullptr;
+    const bool ok = SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ua))) &&
+                    SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ub))) &&
+                    ua && ua == ub;
+    if (ua) ua->Release();
+    if (ub) ub->Release();
+    return ok;
+}
+
 void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
     if (t_inside || (flags & DXGI_PRESENT_TEST)) return;
     if (!known && g_dxgi_suppressed.load(std::memory_order_acquire)) return;
@@ -1851,11 +1882,9 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
                 if (FAILED(known->QueryInterface(IID_PPV_ARGS(&q12)))) q12 = nullptr;
             }
             if (!d11 && !q12) { t_inside = false; return; }
-        } else if (FAILED(sc->GetDevice(IID_PPV_ARGS(&d11))) || !d11) {
-            release(d11);
-            if ((FAILED(sc->GetDevice(IID_PPV_ARGS(&q12))) || !q12) && SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d12dev))) &&
-                d12dev) {
-                release(q12);
+        } else if (!(d11 = swapchain_get_device_checked<ID3D11Device>(sc))) {
+            if (!(q12 = swapchain_get_device_checked<ID3D12CommandQueue>(sc)) &&
+                (d12dev = swapchain_get_device_checked<ID3D12Device>(sc))) {
                 // the queue it was made with (frame generation's presenting thread may execute nothing), else the
                 // direct queue this thread executed on last, else a queue recorded for this window (under an interposer
                 // whose swap chain hides the outer queue or wraps ID3D12Device)
@@ -2257,9 +2286,9 @@ void on_d3d12_present(D3D12PresentHook hook) { g_d3d12_hook.store(hook); }
 void on_d3d12_shown(D3D12ShownHook hook) { g_d3d12_shown.store(hook); }
 void note_swapchain_queue(IDXGISwapChain* swap_chain, ID3D12CommandQueue* queue) {
     if (!swap_chain || !queue) return;
-    {   // where DXGI hands out the swap chain's queue (Windows' own DXGI) no record is needed
-        ID3D12CommandQueue* own = nullptr;
-        const bool handed = SUCCEEDED(swap_chain->GetDevice(IID_PPV_ARGS(&own))) && own;
+    {   // where DXGI hands out the swap chain's own queue (Windows' own DXGI) no record is needed
+        ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(swap_chain);
+        const bool handed = own && same_com_object(own, queue);
         release(own);
         if (handed) return;
     }
