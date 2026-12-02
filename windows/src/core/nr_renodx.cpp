@@ -2166,19 +2166,24 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr, const Net
             static const bool il_edge = il_switch("NR_IL_EDGE");
             // The fill takes from what lies at the hole's depth (a depth pyramid, joint bilateral; NR_IL_DFILL=0: from all around)
             static const bool il_dfill = il_switch("NR_IL_DFILL");
-            // The fill's level (gflags, the push block's tail, 4 B after 0.1.0's block: 100 B). FILL_L the one level
+            // The fill's shape (gflags, the push block's tail, 4 B after 0.1.0's block: 100 B). FILL_L the one level
             // (0 the pyramid's own end, 6); FILL_INPUT=0 keeps the network's input on the slots' own moved increments
             // (gflags 16) - the default feeds the fill, which the tests showed keeps the old slots' ghost out.
+            // PULL_BIL=1 (gflags 65536) adds DFILL's depth weights to the level's four texels; 0, the default, uses
+            // the plain bilinear mean, which is the fill shape the tests found best.
             static const uint32_t il_fill_l = [] { const char* e = std::getenv("NR_IL_FILL_L"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
             static const bool il_fill_input = [] { const char* e = std::getenv("NR_IL_FILL_INPUT"); return e && e[0] ? e[0] != '0' : true; }();
+            static const bool il_pull_bil = [] { const char* e = std::getenv("NR_IL_PULL_BIL"); return e && e[0] && e[0] != '0'; }();
             if (il_fill_l >= 1u) ip.gflags |= (std::min<uint32_t>(il_fill_l, 6u) << 1u);
             if (!il_fill_input) ip.gflags |= 16u;
+            if (il_pull_bil) ip.gflags |= 65536u;
             {
                 static bool il_fill_said = false;
                 if (!il_fill_said) {
                     il_fill_said = true;
-                    nr::logf("[nr] RenoDX stage: Interleaved's fill: FILL=%d DFILL=%d, level %u at most, input %s",
+                    nr::logf("[nr] RenoDX stage: Interleaved's fill: FILL=%d DFILL=%d, level %u at most, top %s, one level only, input %s, smooth off",
                              il_fill ? 1 : 0, il_dfill ? 1 : 0, il_fill_l ? std::min<uint32_t>(il_fill_l, 6u) : 6u,
+                             il_pull_bil ? "depth-weighted (four texels)" : "plain bilinear (four texels)",
                              il_fill_input ? "filled" : "own");
                 }
             }

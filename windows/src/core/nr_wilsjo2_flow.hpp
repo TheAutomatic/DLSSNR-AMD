@@ -347,13 +347,15 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
     ip.mscale[0] = f.mv_x * float(mw) / float(ip.mgrid[0]);
     ip.mscale[1] = f.mv_y * float(mh) / float(ip.mgrid[1]);
     ip.n = n;
-    // the fill's shape (gflags, the push block's tail): level 6 by default, the network's input on the fill. The keys
-    // are the same as nr_renodx.cpp's.
+    // the fill's shape (gflags, the push block's tail): level 6 by default, the network's input on the fill, the
+    // level's plain bilinear mean. The keys are the same as nr_renodx.cpp's.
     {
         static const uint32_t il_fill_l = [] { const char* e = std::getenv("NR_IL_FILL_L"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
         static const bool il_fill_input = [] { const char* e = std::getenv("NR_IL_FILL_INPUT"); return e && e[0] ? e[0] != '0' : true; }();
+        static const bool il_pull_bil = [] { const char* e = std::getenv("NR_IL_PULL_BIL"); return e && e[0] && e[0] != '0'; }();
         if (il_fill_l >= 1u) ip.gflags |= (std::min<uint32_t>(il_fill_l, 6u) << 1u);
         if (!il_fill_input) ip.gflags |= 16u;
+        if (il_pull_bil) ip.gflags |= 65536u;
     }
     ip.k0 = 0.02f; ip.k1 = 0.06f;   // the box test's range (the RenoDX-style stage's default)
     ip.dbase[0] = f.depth_rect.x; ip.dbase[1] = f.depth_rect.y;

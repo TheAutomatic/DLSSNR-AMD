@@ -194,9 +194,9 @@ vec4 lvb(uint l, uint i, vec2 p, bool bil, vec4 wb) {
     return sw > 1e-4 ? (a * wb.x + b * wb.y + cc * wb.z + d * wb.w) / sw * min(sw * 4.0, 1.0) : vec4(0.0);
 }
 // slot i's usable increment around p, one level (gflags bits 1..3: NR_IL_FILL_L, 0 = the pyramid's end, 6).
-// The level's bilinear value, weighted by DFILL's depth bilateral weights when they are there; where its coverage
-// is short it fades to the slot's own moved increment (no black blotch). One level is one ramp of that level's
-// size: no level-to-level steps, so no square on leaves and grass.
+// The level's plain bilinear value; `bil` (NR_IL_PULL_BIL=1 with DFILL) weights its four texels by their mean
+// nearness instead. Where its coverage is short it fades to the slot's own moved increment (no black blotch).
+// One level is one ramp of that level's size: no level-to-level steps, so no square on leaves and grass.
 vec3 pull(uint i, vec2 p, bool bil, const vec4 wl[6], uint maxl, vec3 own) {
     const vec4 t0 = lvb(maxl, i, p, false, vec4(0.0));
     const vec4 td = bil ? lvb(maxl, i, p, true, wl[maxl - 1u]) : t0;
@@ -291,7 +291,9 @@ void body(uvec2 px) {
         // neighbours' (the room around a hole, not what was in front of it); then the slot's input as in mode 0
         const float trust = imageLoad(Trust, ip).r;
         if (trust >= 1.0) return;   // (all used: mode 0's input and increments stand)
-        const bool bil = (pc.flags & 67108864u) != 0u;
+        // (gflags 65536: NR_IL_PULL_BIL=0, the default, uses the level's plain bilinear mean; 1 also DFILL's
+        //  depth bilateral weights)
+        const bool bil = (pc.flags & 67108864u) != 0u && (pc.gflags & 65536u) != 0u;
         vec4 wl[6];
         if (bil) {
             const float near = imageLoad(DepthCur, ip).r;

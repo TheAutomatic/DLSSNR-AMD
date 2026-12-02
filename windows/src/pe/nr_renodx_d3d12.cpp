@@ -1125,17 +1125,22 @@ struct Stage::Impl {
             nr::pe::log("[nr] RenoDX stage (D3D12): Interleaved depth disocclusion check %s", il_docc_said ? "on" : "off");
         }
         // The fill's shape travels in gflags, the push block's tail (nr_renodx.cpp's il block: the same keys and
-        // defaults - level 6, the network's input on the fill). FILL_L bits 1..3, FILL_INPUT=0 bit 16.
+        // defaults - level 6, the network's input on the fill, the plain bilinear mean). FILL_L bits 1..3,
+        // FILL_INPUT=0 bit 16, PULL_BIL=1 bit 65536.
         static const uint32_t il_fill_l = [] { const char* e = std::getenv("NR_IL_FILL_L"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
         static const bool il_fill_input = [] { const char* e = std::getenv("NR_IL_FILL_INPUT"); return e && e[0] ? e[0] != '0' : true; }();
+        static const bool il_pull_bil = [] { const char* e = std::getenv("NR_IL_PULL_BIL"); return e && e[0] && e[0] != '0'; }();
         uint32_t gflags = 0u;
         if (il_fill_l >= 1u) gflags |= (std::min<uint32_t>(il_fill_l, 6u) << 1u);
         if (!il_fill_input) gflags |= 16u;
+        if (il_pull_bil) gflags |= 65536u;
         static bool il_fill_said = false;
         if (!il_fill_said) {
             il_fill_said = true;
-            nr::pe::log("[nr] RenoDX stage (D3D12): Interleaved's fill: FILL=1 DFILL=%d, level %u at most, input %s",
-                        depth ? 1 : 0, il_fill_l ? std::min<uint32_t>(il_fill_l, 6u) : 6u, il_fill_input ? "filled" : "own");
+            nr::pe::log("[nr] RenoDX stage (D3D12): Interleaved's fill: FILL=1 DFILL=%d, level %u at most, top %s, one level only, input %s, smooth off",
+                        depth ? 1 : 0, il_fill_l ? std::min<uint32_t>(il_fill_l, 6u) : 6u,
+                        il_pull_bil ? "depth-weighted (four texels)" : "plain bilinear (four texels)",
+                        il_fill_input ? "filled" : "own");
         }
         struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, slot, n, flags; float k0, k1;
                  uint32_t dbase[2], dgrid[2]; uint32_t styles; float pad0; float inten[4]; uint32_t gflags; } ip{
