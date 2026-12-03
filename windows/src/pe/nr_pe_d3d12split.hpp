@@ -106,4 +106,17 @@ void* orig_list_method(void** vt, unsigned slot);
 void* orig_device_create_cl(void** dvt);
 void* orig_queue_execute(void** qvt);
 
+// Unwrap Streamline sl.interposer.dll D3D12 proxy objects down to the native D3D12 COM object.
+// Callers must only use the returned pointer within the lifetime of `obj` (or AddRef it themselves).
+IUnknown* unwrap_interposer_unknown(IUnknown* obj);
+template <class T>
+inline T* unwrap_d3d12_object(T* obj) {
+    if (!obj) return nullptr;
+    return static_cast<T*>(unwrap_interposer_unknown(reinterpret_cast<IUnknown*>(obj)));
+}
+
+// Unwrap both nr::pe::split and peer vtable wrappers (e.g. d4r cubin_d3d12) down to d3d12core.dll.
+void* unwrap_peer_list_method(void** vt, unsigned slot);
+void* unwrap_peer_queue_execute(void** qvt);
+
 }  // namespace nr::pe::split

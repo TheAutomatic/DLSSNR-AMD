@@ -5544,13 +5544,29 @@ using PFN_VkInitProject = NVSDK_NGX_Result(NR_NGX_MSABI*)(const char*, int, cons
 // the chaos / fallback gate NR_TEST_DEVICE_UNSEEN found NR not running.)
 PFN_VkInit real_vk_init[3] = {};
 PFN_VkInitProject real_vk_init_project[2] = {};
+bool is_ngx_vk_middleware(HMODULE m) {
+    if (!m || is_peer_or_wrapper_module(m) || is_vulkan_loader_module(m)) return true;
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(m, path, DWORD(std::size(path)));
+    if (len == 0 || len >= std::size(path)) return false;
+    std::wstring name(path, len);
+    if (const size_t slash = name.find_last_of(L"\\/"); slash != std::wstring::npos) name = name.substr(slash + 1);
+    for (wchar_t& c : name) c = wchar_t(std::towlower(c));
+    // Known middleware/interposers/translators (preserving d3d9.dll for older RTX Remix without remixapi_* exports).
+    for (const wchar_t* prefix : {L"sl.", L"nvngx", L"_nvngx", L"libxess", L"ffx_", L"amd_fidelityfx", L"dxvk", L"vkd3d"})
+        if (name.rfind(prefix, 0) == 0) return true;
+    if (name.find(L"fidelityfx") != std::wstring::npos) return true;
+    for (const wchar_t* exact : {L"dxgi.dll", L"d3d10.dll", L"d3d10_1.dll", L"d3d10core.dll", L"d3d11.dll", L"d3d12.dll", L"d3d12core.dll"})
+        if (name == exact) return true;
+    return false;
+}
 void note_ngx_vk(VkInstance instance, VkPhysicalDevice physical, VkDevice device, void* caller = nullptr) {
     if (!instance || !physical || !device) return;
     if (caller) {
         HMODULE cm = nullptr;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCWSTR>(caller), &cm) &&
-            cm && cm != g_opti && cm != g_self)
+            cm && !is_ngx_vk_middleware(cm))
             g_ngx_vk_client.store(cm, std::memory_order_release);
     }
     std::lock_guard<std::mutex> guard(g_devices_lock);

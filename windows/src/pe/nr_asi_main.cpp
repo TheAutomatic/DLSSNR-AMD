@@ -4819,12 +4819,22 @@ void hook_fg_library(HMODULE m) {
 }
 struct LdrUnicode { USHORT length, maximum; PWSTR buffer; };
 struct LdrLoaded { ULONG flags; const LdrUnicode* full_name; const LdrUnicode* base_name; PVOID base; ULONG size; };
+void hook_device_creation(HMODULE mod = nullptr);
+void hook_present_beat(HMODULE mod = nullptr);
 VOID NTAPI fg_library_loaded(ULONG reason, const LdrLoaded* data, PVOID) {
     ++g_module_changes;   // renodx_mod_white's module walk
     if (!data || !data->base_name || !data->base_name->buffer) return;
     const std::wstring loaded_name(data->base_name->buffer,data->base_name->length/sizeof(wchar_t));
     if (reason==1 && _wcsicmp(loaded_name.c_str(),L"d3d12.dll")==0)
         nr::asi::hudcap::d3d12_module(static_cast<HMODULE>(data->base));
+    if (reason == 1 && _wcsicmp(loaded_name.c_str(), L"vulkan-1.dll") == 0) {
+        if (!nr::pe::bridge::creating_device()) {
+            log("[nr] vulkan-1.dll loaded after startup: hooking Vulkan device creation and present");
+            hook_device_creation(static_cast<HMODULE>(data->base));
+            hook_present_beat(static_cast<HMODULE>(data->base));
+        }
+        return;
+    }
     if (!fg_library_name(std::wstring(data->base_name->buffer, data->base_name->length / sizeof(wchar_t)))) return;
     const auto lo = reinterpret_cast<uintptr_t>(data->base);
     if (reason == 2) { fg_range_set(lo, 0); return; }   // LDR_DLL_NOTIFICATION_REASON_UNLOADED
@@ -4842,6 +4852,10 @@ void hook_fg_libraries() {
         log("[nr] Present layers: no loader notification; frame-generation libraries loaded later are not followed");
     else
         g_module_notified = true;
+    if (HMODULE vk = GetModuleHandleW(L"vulkan-1.dll")) {
+        hook_device_creation(vk);
+        hook_present_beat(vk);
+    }
     {   // the frame-generation libraries already loaded: their ranges
         HMODULE mods[1024];
         DWORD bytes = 0;
@@ -5866,13 +5880,29 @@ using PFN_VkInitProject = NVSDK_NGX_Result(NR_NGX_MSABI*)(const char*, int, cons
 // the chaos / fallback gate NR_TEST_DEVICE_UNSEEN found NR not running.)
 PFN_VkInit real_vk_init[3] = {};
 PFN_VkInitProject real_vk_init_project[2] = {};
+bool is_ngx_vk_middleware(HMODULE m) {
+    if (!m || is_peer_or_wrapper_module(m) || is_vulkan_loader_module(m)) return true;
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(m, path, DWORD(std::size(path)));
+    if (len == 0 || len >= std::size(path)) return false;
+    std::wstring name(path, len);
+    if (const size_t slash = name.find_last_of(L"\\/"); slash != std::wstring::npos) name = name.substr(slash + 1);
+    for (wchar_t& c : name) c = wchar_t(std::towlower(c));
+    // Known middleware/interposers/translators (preserving d3d9.dll for older RTX Remix without remixapi_* exports).
+    for (const wchar_t* prefix : {L"sl.", L"nvngx", L"_nvngx", L"libxess", L"ffx_", L"amd_fidelityfx", L"dxvk", L"vkd3d"})
+        if (name.rfind(prefix, 0) == 0) return true;
+    if (name.find(L"fidelityfx") != std::wstring::npos) return true;
+    for (const wchar_t* exact : {L"dxgi.dll", L"d3d10.dll", L"d3d10_1.dll", L"d3d10core.dll", L"d3d11.dll", L"d3d12.dll", L"d3d12core.dll"})
+        if (name == exact) return true;
+    return false;
+}
 void note_ngx_vk(VkInstance instance, VkPhysicalDevice physical, VkDevice device, void* caller = nullptr) {
     if (!instance || !physical || !device) return;
     if (caller) {
         HMODULE cm = nullptr;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCWSTR>(caller), &cm) &&
-            cm && cm != g_opti && cm != g_self)
+            cm && !is_ngx_vk_middleware(cm))
             g_ngx_vk_client.store(cm, std::memory_order_release);
     }
     std::lock_guard<std::mutex> guard(g_devices_lock);
@@ -6129,7 +6159,7 @@ bool is_own_create_device(PFN_vkVoidFunction f) {
 void vk_route_teardown(VkDevice device);
 void end_receipts(VkDevice device);
 PFN_vkDestroyDevice real_destroy_device = nullptr;
-bool g_destroy_hooked = false;
+std::atomic<bool> g_destroy_hooked{false};
 void forget_queues(VkDevice device);   // the game's queue records (below, with their hooks)
 VKAPI_ATTR void VKAPI_CALL hk_destroy_device(VkDevice device, const VkAllocationCallbacks* a) {
     if (device && g_internal_any.load(std::memory_order_acquire)) {   // OpenRR's own device: nothing of NR's was on it
@@ -6527,69 +6557,71 @@ VKAPI_ATTR void VKAPI_CALL hk_get_queue2(VkDevice device, const VkDeviceQueueInf
     if (out && info && !is_internal_vk_device(device)) record_queue(device, *out, info->queueFamilyIndex);
 }
 
-void hook_device_creation() {
+void hook_device_creation(HMODULE mod) {
     // A Vulkan game has the Khronos loader in the process by now (it imports vulkan-1.dll); a D3D game does not, and it
     // is not loaded here (this runs under the loader lock, inside OptiScaler's DllMain).
-    HMODULE m = GetModuleHandleW(L"vulkan-1.dll");
+    HMODULE m = mod ? mod : GetModuleHandleW(L"vulkan-1.dll");
     if (!m) {
-        log("[nr] no vulkan-1.dll in the process yet: a D3D game (NR runs on a Vulkan device of its own)");
+        static std::atomic<bool> said_missing{false};
+        if (!said_missing.exchange(true, std::memory_order_relaxed))
+            log("[nr] no vulkan-1.dll in the process yet: a D3D game (NR runs on a Vulkan device of its own)");
         return;
     }
-    static std::once_flag once;
-    std::call_once(once, [m] {
-        g_enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
-            reinterpret_cast<void*>(GetProcAddress(m, "vkEnumerateDeviceExtensionProperties")));
-        g_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
-            reinterpret_cast<void*>(GetProcAddress(m, "vkGetPhysicalDeviceFeatures2")));
-        void* gipa = reinterpret_cast<void*>(GetProcAddress(m, "vkGetInstanceProcAddr"));
-        if (!gipa || MH_CreateHook(gipa, reinterpret_cast<void*>(&hk_gipa), reinterpret_cast<void**>(&real_gipa)) != MH_OK ||
-            MH_EnableHook(gipa) != MH_OK)
-            log("[nr] vulkan-1.dll's vkGetInstanceProcAddr could not be hooked: the network's device features are "
-                "not added");
-        void* create_inst = reinterpret_cast<void*>(GetProcAddress(m, "vkCreateInstance"));
-        void* destroy_inst = reinterpret_cast<void*>(GetProcAddress(m, "vkDestroyInstance"));
-        if (!create_inst ||
-            MH_CreateHook(create_inst, reinterpret_cast<void*>(&hk_export_create_instance),
-                          reinterpret_cast<void**>(&real_export_create_instance)) != MH_OK ||
-            MH_EnableHook(create_inst) != MH_OK)
-            log("[nr] vulkan-1.dll's vkCreateInstance could not be hooked: instance API version falls back to "
-                "physical device inference");
-        if (!destroy_inst ||
-            MH_CreateHook(destroy_inst, reinterpret_cast<void*>(&hk_export_destroy_instance),
-                          reinterpret_cast<void**>(&real_export_destroy_instance)) != MH_OK ||
-            MH_EnableHook(destroy_inst) != MH_OK)
-            log("[nr] vulkan-1.dll's vkDestroyInstance could not be hooked: destroyed instance records may linger");
-        void* create = reinterpret_cast<void*>(GetProcAddress(m, "vkCreateDevice"));
-        void* enumerate = reinterpret_cast<void*>(GetProcAddress(m, "vkEnumeratePhysicalDevices"));
-        void* destroy = reinterpret_cast<void*>(GetProcAddress(m, "vkDestroyDevice"));
-        g_destroy_hooked = destroy && MH_CreateHook(destroy, reinterpret_cast<void*>(&hk_destroy_device),
-                                                    reinterpret_cast<void**>(&real_destroy_device)) == MH_OK &&
-                           MH_EnableHook(destroy) == MH_OK;
-        if (!g_destroy_hooked)
-            log("[nr] vulkan-1.dll's vkDestroyDevice could not be hooked: NR does not run on Vulkan games (its objects "
-                "would outlive the game's device)");
-        if (!create || !enumerate ||
-            MH_CreateHook(enumerate, reinterpret_cast<void*>(&hk_enumerate_physical),
-                          reinterpret_cast<void**>(&real_enumerate_physical)) != MH_OK ||
-            MH_EnableHook(enumerate) != MH_OK ||
-            MH_CreateHook(create, reinterpret_cast<void*>(&hk_export_create_device), reinterpret_cast<void**>(&real_export_create)) != MH_OK ||
-            MH_EnableHook(create) != MH_OK)
-            log("[nr] vulkan-1.dll's exported vkCreateDevice could not be hooked: a Vulkan game calling it directly gets no "
-                "int4 extensions and no NR");
-        // the game's queues (optional: without them a present queue the device's creation did not show is looked up
-        // as before)
-        for (auto [name, detour, real] : {std::tuple{"vkGetDeviceQueue", reinterpret_cast<void*>(&hk_get_queue), reinterpret_cast<void**>(&real_get_queue)},
-                                          std::tuple{"vkGetDeviceQueue2", reinterpret_cast<void*>(&hk_get_queue2), reinterpret_cast<void**>(&real_get_queue2)}}) {
-            void* fn = reinterpret_cast<void*>(GetProcAddress(m, name));
-            if (!fn || MH_CreateHook(fn, detour, real) != MH_OK || MH_EnableHook(fn) != MH_OK)
-                log("[nr] vulkan-1.dll's %s could not be hooked: the game's queues are known from its vkCreateDevice only", name);
-        }
-        for (auto [name, detour, real] : {std::tuple{"vkCreateWin32SurfaceKHR", reinterpret_cast<void*>(&hk_export_create_win32_surface), reinterpret_cast<void**>(&real_export_create_win32_surface)},
-                                          std::tuple{"vkDestroySurfaceKHR", reinterpret_cast<void*>(&hk_export_destroy_surface), reinterpret_cast<void**>(&real_export_destroy_surface)}}) {
-            void* fn = reinterpret_cast<void*>(GetProcAddress(m, name));
-            if (fn && MH_CreateHook(fn, detour, real) == MH_OK) MH_EnableHook(fn);
-        }
-    });
+    static std::atomic<bool> started{false};
+    if (started.exchange(true, std::memory_order_acq_rel)) return;
+    g_enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        reinterpret_cast<void*>(GetProcAddress(m, "vkEnumerateDeviceExtensionProperties")));
+    g_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        reinterpret_cast<void*>(GetProcAddress(m, "vkGetPhysicalDeviceFeatures2")));
+    void* gipa = reinterpret_cast<void*>(GetProcAddress(m, "vkGetInstanceProcAddr"));
+    if (!gipa || MH_CreateHook(gipa, reinterpret_cast<void*>(&hk_gipa), reinterpret_cast<void**>(&real_gipa)) != MH_OK ||
+        MH_EnableHook(gipa) != MH_OK)
+        log("[nr] vulkan-1.dll's vkGetInstanceProcAddr could not be hooked: the network's device features are "
+            "not added");
+    void* create_inst = reinterpret_cast<void*>(GetProcAddress(m, "vkCreateInstance"));
+    void* destroy_inst = reinterpret_cast<void*>(GetProcAddress(m, "vkDestroyInstance"));
+    if (!create_inst ||
+        MH_CreateHook(create_inst, reinterpret_cast<void*>(&hk_export_create_instance),
+                      reinterpret_cast<void**>(&real_export_create_instance)) != MH_OK ||
+        MH_EnableHook(create_inst) != MH_OK)
+        log("[nr] vulkan-1.dll's vkCreateInstance could not be hooked: instance API version falls back to "
+            "physical device inference");
+    if (!destroy_inst ||
+        MH_CreateHook(destroy_inst, reinterpret_cast<void*>(&hk_export_destroy_instance),
+                      reinterpret_cast<void**>(&real_export_destroy_instance)) != MH_OK ||
+        MH_EnableHook(destroy_inst) != MH_OK)
+        log("[nr] vulkan-1.dll's vkDestroyInstance could not be hooked: destroyed instance records may linger");
+    void* create = reinterpret_cast<void*>(GetProcAddress(m, "vkCreateDevice"));
+    void* enumerate = reinterpret_cast<void*>(GetProcAddress(m, "vkEnumeratePhysicalDevices"));
+    void* destroy = reinterpret_cast<void*>(GetProcAddress(m, "vkDestroyDevice"));
+    const bool destroy_ok = destroy && MH_CreateHook(destroy, reinterpret_cast<void*>(&hk_destroy_device),
+                                                     reinterpret_cast<void**>(&real_destroy_device)) == MH_OK &&
+                            MH_EnableHook(destroy) == MH_OK;
+    g_destroy_hooked.store(destroy_ok, std::memory_order_release);
+    if (!destroy_ok)
+        log("[nr] vulkan-1.dll's vkDestroyDevice could not be hooked: NR does not run on Vulkan games (its objects "
+            "would outlive the game's device)");
+    if (!create || !enumerate ||
+        MH_CreateHook(enumerate, reinterpret_cast<void*>(&hk_enumerate_physical),
+                      reinterpret_cast<void**>(&real_enumerate_physical)) != MH_OK ||
+        MH_EnableHook(enumerate) != MH_OK ||
+        MH_CreateHook(create, reinterpret_cast<void*>(&hk_export_create_device), reinterpret_cast<void**>(&real_export_create)) != MH_OK ||
+        MH_EnableHook(create) != MH_OK)
+        log("[nr] vulkan-1.dll's exported vkCreateDevice could not be hooked: a Vulkan game calling it directly gets no "
+            "int4 extensions and no NR");
+    // the game's queues (optional: without them a present queue the device's creation did not show is looked up
+    // as before)
+    for (auto [name, detour, real] : {std::tuple{"vkGetDeviceQueue", reinterpret_cast<void*>(&hk_get_queue), reinterpret_cast<void**>(&real_get_queue)},
+                                      std::tuple{"vkGetDeviceQueue2", reinterpret_cast<void*>(&hk_get_queue2), reinterpret_cast<void**>(&real_get_queue2)}}) {
+        void* fn = reinterpret_cast<void*>(GetProcAddress(m, name));
+        if (!fn || MH_CreateHook(fn, detour, real) != MH_OK || MH_EnableHook(fn) != MH_OK)
+            log("[nr] vulkan-1.dll's %s could not be hooked: the game's queues are known from its vkCreateDevice only", name);
+    }
+    for (auto [name, detour, real] : {std::tuple{"vkCreateWin32SurfaceKHR", reinterpret_cast<void*>(&hk_export_create_win32_surface), reinterpret_cast<void**>(&real_export_create_win32_surface)},
+                                      std::tuple{"vkDestroySurfaceKHR", reinterpret_cast<void*>(&hk_export_destroy_surface), reinterpret_cast<void**>(&real_export_destroy_surface)}}) {
+        void* fn = reinterpret_cast<void*>(GetProcAddress(m, name));
+        if (fn && MH_CreateHook(fn, detour, real) == MH_OK) MH_EnableHook(fn);
+    }
 }
 
 // ---- Vulkan games --------------------------------------------------------------------------------------------------
@@ -7071,10 +7103,19 @@ int hook_queue_calls(VkDevice device) {
 // At start: winevulkan's vkQueuePresentKHR, so a Vulkan game's frames tell the watchdog the game runs (it has no DXGI
 // Present); it takes the queue's lock only once the locks are on (hook_queue_calls counts it as hooked then).
 void hook_swapchains(HMODULE winevulkan);
-void hook_present_beat() {
-    HMODULE m = GetModuleHandleW(L"vulkan-1.dll");
-    if (m) hook_swapchains(m);
-    void* fn = m ? reinterpret_cast<void*>(GetProcAddress(m, "vkQueuePresentKHR")) : nullptr;
+void hook_present_beat(HMODULE mod) {
+    HMODULE m = mod ? mod : GetModuleHandleW(L"vulkan-1.dll");
+    if (!m) {
+        static std::atomic<bool> said_missing{false};
+        if (!said_missing.exchange(true, std::memory_order_relaxed))
+            log("[nr] vulkan-1.dll's vkQueuePresentKHR could not be hooked: a Vulkan game's frames are not seen by the "
+                "stall watch");
+        return;
+    }
+    static std::atomic<bool> started{false};
+    if (started.exchange(true, std::memory_order_acq_rel)) return;
+    hook_swapchains(m);
+    void* fn = reinterpret_cast<void*>(GetProcAddress(m, "vkQueuePresentKHR"));
     if (!fn || MH_CreateHook(fn, reinterpret_cast<void*>(&hk_queue_present<0>), reinterpret_cast<void**>(&real_queue_present[0])) != MH_OK ||
         MH_EnableHook(fn) != MH_OK)
         log("[nr] vulkan-1.dll's vkQueuePresentKHR could not be hooked: a Vulkan game's frames are not seen by the "
@@ -7085,7 +7126,13 @@ void hook_present_beat() {
 // it was seen), its queue, the model's Vulkan session. Once; false from then on when it could not be done.
 bool vk_route_ready(VkDevice wanted) {
     if (g_vk_is_dxvk) return false;   // one Vulkan session a process: it serves the D3D11 route here
-    if (!g_destroy_hooked) return false;   // said at start
+    if (!g_destroy_hooked.load(std::memory_order_acquire)) {
+        if (HMODULE m = GetModuleHandleW(L"vulkan-1.dll")) {
+            hook_device_creation(m);
+            hook_present_beat(m);
+        }
+    }
+    if (!g_destroy_hooked.load(std::memory_order_acquire)) return false;   // said at start
     if (g_vk.tried) {
         if (g_vk.ready || !g_vk.retry_ms || GetTickCount64() < g_vk.retry_ms) return g_vk.ready;
         g_vk.tried = false;   // the session's start failed: once more (5 s later)

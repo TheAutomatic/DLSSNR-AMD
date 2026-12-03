@@ -1277,19 +1277,23 @@ bool hook(void* object, int slot, void* detour, void** real, const char* name) {
     return false;
 }
 template <class Fn>
-bool hook_method(void* object, int slot, Fn detour, Fn* real, const char* name) {
-    if (!object) return false;
+bool hook_target(void* fn, Fn detour, Fn* real, const char* name) {
+    if (!fn) return false;
     std::lock_guard<std::mutex> install_lk(g_hook_install_m);
     if (*real) return true;
-    void* fn = (*reinterpret_cast<void***>(object))[slot];
     if (g_failed_hooks.has(fn)) return false;
-    const MH_STATUS st = nr::hudcap::MethodHook<Fn>::install_raw_method(object, slot, detour, real);
+    const MH_STATUS st = nr::hudcap::MethodHook<Fn>::install_raw(fn, detour, real);
     if (st != MH_OK) {
         if (g_failed_hooks.add(fn))
             log("[nr] HUD FIX capture: %s could not be hooked (%s)", name, MH_StatusToString(st));
         return false;
     }
     return true;
+}
+template <class Fn>
+bool hook_method(void* object, int slot, Fn detour, Fn* real, const char* name) {
+    if (!object) return false;
+    return hook_target((*reinterpret_cast<void***>(object))[slot], detour, real, name);
 }
 template <class Fn>
 bool hook_handler(void* object, int slot, typename nr::hudcap::MethodHook<Fn>::Handler handler, const char* name) {
@@ -1510,10 +1514,11 @@ bool hook_lists(ID3D12Device* device, ID3D12CommandQueue* queue) {
         }
     }
     if (queue) {
-        void** const qvt = *reinterpret_cast<void***>(queue);
-        void* const orig_qfn = nr::pe::split::orig_queue_execute(qvt);
-        if (!nr::pe::menu::queue_hooked(qvt[10]) && !nr::pe::menu::queue_hooked(orig_qfn))
-            ok = hook_method(queue, 10, &hk_execute, &real_execute, "ExecuteCommandLists") && ok;
+        ID3D12CommandQueue* const real_q = nr::pe::split::unwrap_d3d12_object(queue);
+        void** const qvt = real_q ? *reinterpret_cast<void***>(real_q) : nullptr;
+        void* const orig_qfn = qvt ? nr::pe::split::unwrap_peer_queue_execute(qvt) : nullptr;
+        if (qvt && !nr::pe::menu::queue_hooked(qvt[10]) && !nr::pe::menu::queue_hooked(orig_qfn))
+            ok = hook_target(orig_qfn, &hk_execute, &real_execute, "ExecuteCommandLists") && ok;
     } else {
         ok = false;
         log("[nr] HUD FIX capture: the swap chain's queue was not found");

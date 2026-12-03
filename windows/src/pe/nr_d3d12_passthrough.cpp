@@ -8,6 +8,7 @@
 #include "nr_path_u8.hpp"
 #include "nr_path_win.hpp"
 #include "nr_d3d12_direct_state.hpp"
+#include "nr_pe_d3d12split.hpp"
 #include "nr_pe_log.hpp"
 #include "nr_pe_session.hpp"
 #include "nr_pe_vkdevice.hpp"
@@ -425,6 +426,7 @@ constexpr uint64_t kAskAgainMs = 10000;
 constexpr int kAskTimes = 6;   // (then refused as before: a GPU nothing can identify is not asked about all game long)
 
 void on_device(ID3D12Device* device) {
+    device = nr::pe::split::unwrap_d3d12_object(device);
     if (!g_enabled || !device) return;
     if (g_canary_started.load()) return;
     if (const uint64_t at = g_ask_again_ms.load(); at && GetTickCount64() < at) return;
@@ -448,7 +450,7 @@ void on_device(ID3D12Device* device) {
         ID3D12Device* owner = nullptr;
         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&owner))) || !owner) queue = nullptr;
         else {
-            if (owner != device) queue = nullptr;
+            if (nr::pe::split::unwrap_d3d12_object(owner) != device) queue = nullptr;
             owner->Release();
         }
     }

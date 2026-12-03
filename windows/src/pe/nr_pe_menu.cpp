@@ -3,6 +3,7 @@
 #include "nr_vk_receipts.hpp"
 #include "nr_number.hpp"
 #include "nr_pe_menu.hpp"
+#include "nr_pe_d3d12split.hpp"
 #include "nr_swapchain_arbiter.hpp"
 #include "mingw_d3d12_compat.h"
 #include "nr_control_shared.hpp"
@@ -2177,6 +2178,13 @@ const VkPresentInfoKHR* vulkan_present(VkInstance instance, VkPhysicalDevice phy
     static thread_local VkPresentInfoKHR result;
     if (!info || info->swapchainCount != 1 || !info->pImageIndices || info->pImageIndices[0] >= images.size()) return nullptr;
     auto& o = g_vulkan[sc];
+    if (o && info->pWaitSemaphores) {
+        for (uint32_t wi = 0; wi < info->waitSemaphoreCount; ++wi) {
+            const VkSemaphore ws = info->pWaitSemaphores[wi];
+            for (const auto& s : o->submits)
+                if (s.done && s.done == ws) return nullptr;
+        }
+    }
     bool submitted_frame = false;
     try {
         nr::pe::control::start_input();
@@ -2259,16 +2267,17 @@ void vulkan_forget(VkDevice device, VkSwapchainKHR sc) {
 void watch_queues(ID3D12Device* device) {
     static std::once_flag once;
     std::call_once(once, [device] {
+        ID3D12Device* const real_dev = nr::pe::split::unwrap_d3d12_object(device);
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         ID3D12CommandQueue* q = nullptr;
-        if (!device || FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) || !q) {
+        if (!real_dev || FAILED(real_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) || !q) {
             say("no queue to learn the swap chains' queue from; no menu over D3D12 swap chains");
             return;
         }
         // IUnknown 3, ID3D12Object 4, ID3D12DeviceChild 1, ID3D12CommandQueue: UpdateTileMappings, CopyTileMappings,
         // ExecuteCommandLists
-        void* fn = (*reinterpret_cast<void***>(q))[10];
+        void* fn = nr::pe::split::unwrap_peer_queue_execute(*reinterpret_cast<void***>(q));
         q->Release();
         if (nr::hudcap::MethodHook<ExecuteFn>::install_raw(fn, &execute_hook, &g_execute) == MH_OK)
             g_queue_hook_fn.store(fn, std::memory_order_release);

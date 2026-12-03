@@ -2117,6 +2117,13 @@ const VkPresentInfoKHR* vulkan_present(VkInstance instance, VkPhysicalDevice phy
     static thread_local VkPresentInfoKHR result;
     if (!info || info->swapchainCount != 1 || !info->pImageIndices || info->pImageIndices[0] >= images.size()) return nullptr;
     auto& o = g_vulkan[sc];
+    if (o && info->pWaitSemaphores) {
+        for (uint32_t wi = 0; wi < info->waitSemaphoreCount; ++wi) {
+            const VkSemaphore ws = info->pWaitSemaphores[wi];
+            for (const auto& s : o->submits)
+                if (s.done && s.done == ws) return nullptr;
+        }
+    }
     bool submitted_frame = false;
     try {
         nr::pe::control::start_input();

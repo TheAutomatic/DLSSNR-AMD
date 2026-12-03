@@ -90,6 +90,8 @@ using ShadingRateCombiner = UINT;
 using StripCut = UINT;
 
 unsigned slot_count(ID3D12GraphicsCommandList* list) {
+    void** const vt = list ? *reinterpret_cast<void***>(list) : nullptr;
+    if (!vt) return 60;
     struct { const GUID* iid; unsigned slots; } versions[] = {
         {&kIIDList10, 86}, {&kIIDList9, 84}, {&kIIDList8, 82}, {&kIIDList7, 81}, {&kIIDList6, 80},
         {&kIIDList5, 79}, {&kIIDList4, 77}, {&kIIDList3, 68}, {&kIIDList2, 67}, {&kIIDList1, 66},
@@ -97,8 +99,9 @@ unsigned slot_count(ID3D12GraphicsCommandList* list) {
     for (const auto& v : versions) {
         IUnknown* p = nullptr;
         if (SUCCEEDED(list->QueryInterface(*v.iid, reinterpret_cast<void**>(&p))) && p) {
+            const bool same_vtable = (*reinterpret_cast<void***>(p) == vt);
             p->Release();
-            return v.slots;
+            if (same_vtable) return v.slots;
         }
     }
     return 60;
@@ -1737,6 +1740,91 @@ void invalidate(const std::shared_ptr<nr::gpu::Recording>& rec) {
 void set_split_execution_hooks(SplitBeginFn begin_fn, SplitEndFn end_fn) {
     g_split_begin.store(begin_fn, std::memory_order_release);
     g_split_end.store(end_fn, std::memory_order_release);
+}
+
+namespace {
+
+template <class Fn, class... Args>
+void* unwrap_peer_proc(void* fn, const char* proc_name, Args... args) {
+    if (!fn) return nullptr;
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(fn), &mod) && mod) {
+        if (auto orig = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(mod, proc_name)))) {
+            if (void* real_fn = orig(args...)) return real_fn;
+        }
+    }
+    return fn;
+}
+
+}  // namespace
+
+IUnknown* unwrap_interposer_unknown(IUnknown* obj) {
+    if (!obj) return nullptr;
+    static const GUID kStreamlineUnwrapIID = {
+        0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
+    struct CacheEntry {
+        void** vt = nullptr;
+        bool is_proxy = false;
+    };
+    thread_local CacheEntry cache[16]{};
+    thread_local unsigned next_slot = 0;
+
+    IUnknown* cur = obj;
+    for (int depth = 0; depth < 4 && cur; ++depth) {
+        void** vt = *reinterpret_cast<void***>(cur);
+        if (!vt) break;
+        bool known = false;
+        bool known_proxy = false;
+        for (const auto& e : cache) {
+            if (e.vt == vt) {
+                known = true;
+                known_proxy = e.is_proxy;
+                break;
+            }
+        }
+        if (known && !known_proxy) break;
+
+        IUnknown* real = nullptr;
+        if (SUCCEEDED(cur->QueryInterface(kStreamlineUnwrapIID, reinterpret_cast<void**>(&real))) &&
+            real && real != cur) {
+            real->Release();
+            if (!known) cache[next_slot++ & 15u] = {vt, true};
+            cur = real;
+            continue;
+        }
+        if (real) real->Release();
+        if (!known) cache[next_slot++ & 15u] = {vt, false};
+        break;
+    }
+    return cur;
+}
+
+void* unwrap_peer_list_method(void** vt, unsigned slot) {
+    void* fn = unwrap_peer_proc<void* (*)(void**, unsigned)>(
+        orig_list_method(vt, slot), "CUX_OrigD3D12ListMethod", vt, slot);
+#if defined(_M_X64) || defined(__x86_64__)
+    if (fn && slot < kMaxSlots) {
+        const int n = g_class_count.load(std::memory_order_acquire);
+        for (int i = 0; i < n; ++i) {
+            const ListClass* c = g_classes[i];
+            if (c && slot < c->slots && c->entry[slot] == fn) return c->orig[slot];
+        }
+    }
+#endif
+    return fn;
+}
+
+void* unwrap_peer_queue_execute(void** qvt) {
+    void* fn = unwrap_peer_proc<void* (*)(void**)>(
+        orig_queue_execute(qvt), "CUX_OrigD3D12QueueExecute", qvt);
+#if defined(_M_X64) || defined(__x86_64__)
+    if (fn == reinterpret_cast<void*>(&hk_Execute)) {
+        const int n = g_queue_count.load(std::memory_order_acquire);
+        if (n > 0) return g_queue_classes[n - 1].execute;
+    }
+#endif
+    return fn;
 }
 
 }  // namespace nr::pe::split

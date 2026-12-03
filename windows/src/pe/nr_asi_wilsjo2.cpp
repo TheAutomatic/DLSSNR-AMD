@@ -12,6 +12,7 @@
 #include "nr_d3d12_direct_state.hpp"
 #include "nr_d3d12_passthrough.hpp"
 #include "nr_d3d12_passthrough_backend.hpp"
+#include "nr_pe_d3d12split.hpp"
 #include "nr_frame_reuse_d3d12.hpp"
 
 #include "nr_frame_pair.hpp"
@@ -224,6 +225,8 @@ void sweep_retired_stages() {
 // Ready on `device`: the stage; else null and why (making them is started on the first call).
 w2::Stage* programs(ID3D12Device* device, std::string* why, bool* building = nullptr) {
     if (building) *building = false;
+    device = nr::pe::split::unwrap_d3d12_object(device);
+    if (!device) { if (why) *why = "no D3D12 device"; return nullptr; }
     std::lock_guard<std::mutex> l(g_programs.m);
     if (g_programs.state == 2 && g_programs.device == device) return g_programs.stage.get();
     if (g_programs.state == 3 && g_programs.device == device) { *why = "its D3D12 programs: " + g_programs.why; return nullptr; }
@@ -279,6 +282,8 @@ w2::Stage* programs(ID3D12Device* device, std::string* why, bool* building = nul
 }
 // Standalone Present/utility callers wait briefly if the background loader just started so frame 1 stays on Direct.
 w2::Stage* programs_wait(ID3D12Device* device, std::string* why) {
+    device = nr::pe::split::unwrap_d3d12_object(device);
+    if (!device) { if (why) *why = "no D3D12 device"; return nullptr; }
     if (w2::Stage* st = programs(device, why)) return st;
     std::unique_lock<std::mutex> l(g_programs.m);
     g_programs.cv.wait_for(l, std::chrono::milliseconds(250), [&] {
@@ -1048,11 +1053,13 @@ bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Ow
     o.capture_layer = false;
     if (in_session && !nstage) return run_in_session(cmd, device, o, f, s, target, w, h, before_upscale);   // (vkd3d-proton)
     if (o.session) { nr::dlssnr::release_d3d12(o.session); o.session = nullptr; }
-    if (reuse && nstage) return run_native_reuse(cmd, device, o, f, s, target, w, h, before_upscale, nstage, nimpl);
+    ID3D12GraphicsCommandList* const native_cmd = nstage ? nr::pe::split::unwrap_d3d12_object(cmd) : cmd;
+    ID3D12Device* const native_dev = nstage ? nr::pe::split::unwrap_d3d12_object(device) : device;
+    if (reuse && nstage) return run_native_reuse(native_cmd, native_dev, o, f, s, target, w, h, before_upscale, nstage, nimpl);
     if (o.reuse12) o.reuse12.reset();   // (switched off: its images retire through the watermark)
     if (o.at_present) nr::pe::Session::note_frames_delayed(0);   // (this Present's frames on time)
     FlowExtras x;
-    return run_flow(cmd, device, o, f, s, target, w, h, before_upscale, nstage, nimpl, x);
+    return run_flow(native_cmd, native_dev, o, f, s, target, w, h, before_upscale, nstage, nimpl, x);
 }
 
 // The flow here on `target` (in place, UNORDERED_ACCESS), on the bridge's vkd3d-proton or the D3D12 passthrough (`nstage`).
@@ -1423,6 +1430,9 @@ std::optional<bool> run_direct_utility(
     if (is_vkd3d_device(device)) return std::nullopt;
     std::string why;
     if (!nr::pe::d3d12_direct::ready(device, cmd, &why)) return std::nullopt;
+    device = nr::pe::split::unwrap_d3d12_object(device);
+    cmd = nr::pe::split::unwrap_d3d12_object(cmd);
+    if (!device || !cmd) return std::nullopt;
     w2::Stage* st = native::programs_wait(device, &why);
     native::Stage12* impl = st ? native::programs_impl() : nullptr;
     if (!st || !impl) return std::nullopt;
