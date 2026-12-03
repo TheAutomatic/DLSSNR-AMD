@@ -405,6 +405,14 @@ cp -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta
 cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py LICENSE NOTICE "$pkg/"
 chmod +x "$pkg/install.sh" "$mt/extract_model.sh"
 
+cat > "$pkg/compat.json" <<'JSON'
+{
+  "component": "dlssnr",
+  "layoutSchema": 1,
+  "minLauncherVersion": "2.2.0-alpha2"
+}
+JSON
+
 # NR_SIGN=1: every Windows binary without a signature of its own signed with a self-signed certificate made for this
 # build (linux/build/sign_pe.py; some games load only signed DLLs and do not ask by whom)
 [[ "${NR_SIGN:-0}" == 1 ]] && python3 linux/build/sign_pe.py "$pkg"

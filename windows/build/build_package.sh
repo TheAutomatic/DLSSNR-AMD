@@ -438,6 +438,14 @@ for f in install.ps1 README.txt; do
 done
 sed -i 's/$/\r/' "$pkg/install.bat"
 
+cat > "$pkg/compat.json" <<'JSON'
+{
+  "component": "dlssnr",
+  "layoutSchema": 1,
+  "minLauncherVersion": "2.2.0-alpha2"
+}
+JSON
+
 # Two packages, as Linux has them: x86_64 (64-bit games, every route) and i686 (32-bit games: the ReShade routes). The
 # i686 one is the same folder without OptiScaler (64-bit only) and with the 32-bit loader, DXVK, ReShade and add-on in
 # the places the 64-bit ones take; each install.ps1 knows its games ($PackageBits) and names the other package for an
