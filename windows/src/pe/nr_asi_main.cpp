@@ -6557,6 +6557,14 @@ VKAPI_ATTR void VKAPI_CALL hk_get_queue2(VkDevice device, const VkDeviceQueueInf
     if (out && info && !is_internal_vk_device(device)) record_queue(device, *out, info->queueFamilyIndex);
 }
 
+HMODULE pin_vulkan_loader(HMODULE mod) {
+    HMODULE pinned = nullptr;
+    const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_PIN | (mod ? GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS : 0);
+    if (!GetModuleHandleExW(flags, mod ? reinterpret_cast<LPCWSTR>(mod) : L"vulkan-1.dll", &pinned))
+        log("[nr] vulkan-1.dll could not be pinned; its exports are not hooked");
+    return pinned;
+}
+
 void hook_device_creation(HMODULE mod) {
     // A Vulkan game has the Khronos loader in the process by now (it imports vulkan-1.dll); a D3D game does not, and it
     // is not loaded here (this runs under the loader lock, inside OptiScaler's DllMain).
@@ -6568,7 +6576,9 @@ void hook_device_creation(HMODULE mod) {
         return;
     }
     static std::atomic<bool> started{false};
-    if (started.exchange(true, std::memory_order_acq_rel)) return;
+    if (started.load(std::memory_order_acquire)) return;
+    m = pin_vulkan_loader(mod);
+    if (!m || started.exchange(true, std::memory_order_acq_rel)) return;
     g_enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
         reinterpret_cast<void*>(GetProcAddress(m, "vkEnumerateDeviceExtensionProperties")));
     g_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
@@ -7113,7 +7123,9 @@ void hook_present_beat(HMODULE mod) {
         return;
     }
     static std::atomic<bool> started{false};
-    if (started.exchange(true, std::memory_order_acq_rel)) return;
+    if (started.load(std::memory_order_acquire)) return;
+    m = pin_vulkan_loader(mod);
+    if (!m || started.exchange(true, std::memory_order_acq_rel)) return;
     hook_swapchains(m);
     void* fn = reinterpret_cast<void*>(GetProcAddress(m, "vkQueuePresentKHR"));
     if (!fn || MH_CreateHook(fn, reinterpret_cast<void*>(&hk_queue_present<0>), reinterpret_cast<void**>(&real_queue_present[0])) != MH_OK ||
