@@ -1821,7 +1821,11 @@ void* unwrap_peer_queue_execute(void** qvt) {
 #if defined(_M_X64) || defined(__x86_64__)
     if (fn == reinterpret_cast<void*>(&hk_Execute)) {
         const int n = g_queue_count.load(std::memory_order_acquire);
-        if (n > 0) return g_queue_classes[n - 1].execute;
+        for (int i = 0; i < n; ++i)
+            if (g_queue_classes[i].vtable == qvt) return g_queue_classes[i].execute;
+        if (n == 1) return g_queue_classes[0].execute;
+        log("[nr] D3D12: original ExecuteCommandLists is unknown for queue vtable %p", static_cast<void*>(qvt));
+        return nullptr;
     }
 #endif
     return fn;
