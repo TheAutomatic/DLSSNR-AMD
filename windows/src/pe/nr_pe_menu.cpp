@@ -193,6 +193,7 @@ struct Input {
         if (open_hit && mods_held && !(open && io.WantTextInput) && !taking) {
             open = !open;
             toggled = true;
+            log("[nr] NR Control: MenuKey requested the menu %s", open ? "open" : "closed");
         }
         if (open && esc_hit && !io.WantTextInput && !taking) open = false;   // Esc
         s->menu_open = open ? 1 : 0;
@@ -1865,7 +1866,7 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
     const auto said = [sc, known](const char* api) {
         DXGI_SWAP_CHAIN_DESC desc{};
         sc->GetDesc(&desc);
-        say(std::string("drawn over ") + (known ? "the game's own " : "a ") + api + " swap chain, " + std::to_string(desc.BufferDesc.Width) + "x" +
+        say(std::string("ready to draw over ") + (known ? "the game's own " : "a ") + api + " swap chain, " + std::to_string(desc.BufferDesc.Width) + "x" +
             std::to_string(desc.BufferDesc.Height) + ", DXGI format " + std::to_string(int(desc.BufferDesc.Format)) +
             ": " + encoding_of(sc, desc.BufferDesc.Format).name);
     };
@@ -2147,7 +2148,7 @@ void install_now() {
     std::string list;
     for (const auto& a : apis) list += (list.empty() ? "" : ", ") + a;
     if (!targets[0].used) { say("Present was not hooked; no menu"); return; }
-    say("its key ([NRControl] MenuKey, End by default) opens the menu (DXGI's Present hooked; probed with " + list +
+    say("DXGI Present hooks installed ([NRControl] MenuKey defaults to End; probed with " + list +
         " swap chains)");
     nr::pe::control::start_input();   // its keys from now on, not from NR's first evaluate
 }

@@ -4316,19 +4316,22 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
         }
     }
     void* const queue_ptr = static_cast<void*>(queue);
-    ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
-    const bool self_queue = own && same_com_object(own, queue);
-    if (own) own->Release();
-    ID3D12CommandQueue* drop_q = nullptr;
-    {
-        std::lock_guard<std::mutex> guard(g_sc_lock);
-        g_game_swapchains11.erase(sc);
-        ID3D12CommandQueue*& slot = g_game_swapchains[sc];
-        drop_q = slot;
-        slot = self_queue ? nullptr : queue;
-    }
-    if (drop_q) drop_q->Release();
-    if (self_queue) queue->Release();
+    const auto remember_queue = [queue](IDXGISwapChain* chain) {
+        ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(chain);
+        const bool self_queue = own && same_com_object(own, queue);
+        if (own) own->Release();
+        if (!self_queue) queue->AddRef();
+        ID3D12CommandQueue* drop_q = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(g_sc_lock);
+            g_game_swapchains11.erase(chain);
+            ID3D12CommandQueue*& slot = g_game_swapchains[chain];
+            drop_q = slot;
+            slot = self_queue ? nullptr : queue;
+        }
+        if (drop_q) drop_q->Release();
+    };
+    remember_queue(sc);
     {   // whose Present this is: a frame generator's (fg_library_name) or not; the game's newest chain decides
         void* fn = slot_function(sc, 8);   // (the class's own: the slot may lead to our detour)
         HMODULE owner = nullptr;
@@ -4347,19 +4350,35 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     }
     bool hooked = false;
     if (!g_standalone) {
-        hooked = hook_slot(sc, 8, kDetourPresent);
-        IDXGISwapChain1* sc1 = nullptr;
-        if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
-            hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
-            sc1->Release();
+        const auto hook_present_slots = [&](IDXGISwapChain* chain) {
+            bool ok = hook_slot(chain, 8, kDetourPresent);
+            IDXGISwapChain1* sc1 = nullptr;
+            if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+                if (static_cast<IDXGISwapChain*>(sc1) != chain) remember_queue(sc1);
+                ok = hook_slot(sc1, 22, kDetourPresent1) && ok;
+                sc1->Release();
+            }
+            return ok;
+        };
+        hooked = hook_present_slots(sc);
+        // Streamline can hand out its base interface; its OptiScaler swap chain receives those Presents directly.
+        // PresentDepth keeps a Present forwarded by the outer proxy from running the layers twice.
+        auto* base = nr::pe::split::unwrap_d3d12_object(sc);
+        HMODULE owner = nullptr;
+        std::wstring name;
+        if (base != sc && !fg_inner(base) && !system_function(slot_function(base, 8), &owner, &name) && owner == g_opti) {
+            remember_queue(base);
+            if (hook_present_slots(base))
+                log("[nr] Present layers: OptiScaler's swap chain %p under Streamline is hooked", static_cast<void*>(base));
         }
     }
+    queue->Release();
     if (g_standalone)
         log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found via standalone DXGI; they run at "
             "DXGI Present", static_cast<void*>(sc), queue_ptr);
     else if (hooked)
-        log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found; they run at its Present, "
-            "before OptiScaler's", static_cast<void*>(sc), queue_ptr);
+        log("[nr] Present layers: Present hooks installed for the game's swap chain %p (queue %p)",
+            static_cast<void*>(sc), queue_ptr);
     else
         log("[nr] Present layers: the game's swap chain %p found, but its Present is not hooked (above)",
             static_cast<void*>(sc));
@@ -5467,6 +5486,10 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     const uint64_t served = g_present.served_ms.load();
     const bool alive = !any_present || now_ms - g_present.wanted_since_ms < 1000 ||
                        (served >= g_present.wanted_since_ms && now_ms - served < 1000);
+    static bool said_no_present = false;
+    if (!alive && !said_no_present)
+        log("[nr] Present layers: no Present reached the layers for a second; they are skipped without changing placement");
+    said_no_present = !alive;
     const bool at_present = alive && !g_present.unusable.load(), at_present_w2 = alive && !g_present.unusable_w2.load();
     bool present_wanted = false, present_takes = false;   // Present layers at all; some run at Present now
     for (const Layer& l : chain->layers) {
