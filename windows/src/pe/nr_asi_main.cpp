@@ -4316,22 +4316,19 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
         }
     }
     void* const queue_ptr = static_cast<void*>(queue);
-    const auto remember_queue = [queue](IDXGISwapChain* chain) {
-        ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(chain);
-        const bool self_queue = own && same_com_object(own, queue);
-        if (own) own->Release();
-        if (!self_queue) queue->AddRef();
-        ID3D12CommandQueue* drop_q = nullptr;
-        {
-            std::lock_guard<std::mutex> guard(g_sc_lock);
-            g_game_swapchains11.erase(chain);
-            ID3D12CommandQueue*& slot = g_game_swapchains[chain];
-            drop_q = slot;
-            slot = self_queue ? nullptr : queue;
-        }
-        if (drop_q) drop_q->Release();
-    };
-    remember_queue(sc);
+    ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
+    const bool self_queue = own && same_com_object(own, queue);
+    if (own) own->Release();
+    ID3D12CommandQueue* drop_q = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        g_game_swapchains11.erase(sc);
+        ID3D12CommandQueue*& slot = g_game_swapchains[sc];
+        drop_q = slot;
+        slot = self_queue ? nullptr : queue;
+    }
+    if (drop_q) drop_q->Release();
+    if (self_queue) queue->Release();
     {   // whose Present this is: a frame generator's (fg_library_name) or not; the game's newest chain decides
         void* fn = slot_function(sc, 8);   // (the class's own: the slot may lead to our detour)
         HMODULE owner = nullptr;
@@ -4350,29 +4347,13 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     }
     bool hooked = false;
     if (!g_standalone) {
-        const auto hook_present_slots = [&](IDXGISwapChain* chain) {
-            bool ok = hook_slot(chain, 8, kDetourPresent);
-            IDXGISwapChain1* sc1 = nullptr;
-            if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
-                if (static_cast<IDXGISwapChain*>(sc1) != chain) remember_queue(sc1);
-                ok = hook_slot(sc1, 22, kDetourPresent1) && ok;
-                sc1->Release();
-            }
-            return ok;
-        };
-        hooked = hook_present_slots(sc);
-        // Streamline can hand out its base interface; its OptiScaler swap chain receives those Presents directly.
-        // PresentDepth keeps a Present forwarded by the outer proxy from running the layers twice.
-        auto* base = nr::pe::split::unwrap_d3d12_object(sc);
-        HMODULE owner = nullptr;
-        std::wstring name;
-        if (base != sc && !fg_inner(base) && !system_function(slot_function(base, 8), &owner, &name) && owner == g_opti) {
-            remember_queue(base);
-            if (hook_present_slots(base))
-                log("[nr] Present layers: OptiScaler's swap chain %p under Streamline is hooked", static_cast<void*>(base));
+        hooked = hook_slot(sc, 8, kDetourPresent);
+        IDXGISwapChain1* sc1 = nullptr;
+        if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+            hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
+            sc1->Release();
         }
     }
-    queue->Release();
     if (g_standalone)
         log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found via standalone DXGI; they run at "
             "DXGI Present", static_cast<void*>(sc), queue_ptr);
