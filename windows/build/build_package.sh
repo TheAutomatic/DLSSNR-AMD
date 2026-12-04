@@ -468,18 +468,25 @@ grep -q '^\$PackageBits = 64' "$pkg/install.ps1" || { echo "$pkg/install.ps1: \$
 # build (windows/build/sign_pe.py; some games load only signed DLLs and do not ask by whom)
 [[ "${NR_SIGN:-0}" == 1 ]] && python3 windows/build/sign_pe.py "$pkg" && python3 windows/build/sign_pe.py "$pkg32"
 
+# Slim launcher-only x86_64 package: drops the bundled OptiScaler runtime (optiscaler/release/)
+# so launcher hot-updates stay small while preserving optiscaler/asi (dlssnr-amd.asi), shaders/ACO,
+# standalone, reshade, dxvk, vulkan, model-tools, and compat.json.
+pkg_launcher="$out/package-launcher-x86_64"
+rm -rf -- "$pkg_launcher"; cp -a --reflink=auto -- "$pkg" "$pkg_launcher"
+rm -rf -- "$pkg_launcher/optiscaler/release" "$pkg_launcher/optiscaler/OptiScaler_LICENSE.txt" "$pkg_launcher/optiscaler/OptiScaler_SOURCE.txt"
+
 # ---- archive ------------------------------------------------------------------------------------
 # A Windows-only release's version already says preview (v0.0.4-win-preview).
 preview=-preview; [[ "$stamp" == *preview* ]] && preview=
 if command -v 7z >/dev/null; then
-    for a in x86_64 i686; do
+    for a in x86_64 i686 launcher-x86_64; do
         name="DLSSNR-AMD-Vulkan-Windows-$stamp$preview-$a"
-        dir=$pkg; [[ $a == i686 ]] && dir=$pkg32
+        dir=$pkg; [[ $a == i686 ]] && dir=$pkg32; [[ $a == launcher-x86_64 ]] && dir=$pkg_launcher
         rm -f -- "$out/$name.zip"
         ( cd "$dir" && 7z a -tzip -mm=Deflate -mx=6 -mmt="$NR_JOBS" -bd "$out/$name.zip" . > /dev/null )
     done
 else
-    # both zips at once (windows/build/parallel.sh's par: one compressor each)
+    # all three zips at once (windows/build/parallel.sh's par: one compressor each)
     zip_py='
 import os, sys, zipfile
 root, dst = sys.argv[1], sys.argv[2]
@@ -489,17 +496,17 @@ with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             full = os.path.join(d, f)
             z.write(full, os.path.relpath(full, root))
 '
-    for a in x86_64 i686; do
+    for a in x86_64 i686 launcher-x86_64; do
         name="DLSSNR-AMD-Vulkan-Windows-$stamp$preview-$a"
-        dir=$pkg; [[ $a == i686 ]] && dir=$pkg32
+        dir=$pkg; [[ $a == i686 ]] && dir=$pkg32; [[ $a == launcher-x86_64 ]] && dir=$pkg_launcher
         rm -f -- "$out/$name.zip"
         par python3 -c "$zip_py" "$dir" "$out/$name.zip"
     done
     par_wait
 fi
-for a in x86_64 i686; do
+for a in x86_64 i686 launcher-x86_64; do
     name="DLSSNR-AMD-Vulkan-Windows-$stamp$preview-$a"
-    dir=$pkg; [[ $a == i686 ]] && dir=$pkg32
+    dir=$pkg; [[ $a == i686 ]] && dir=$pkg32; [[ $a == launcher-x86_64 ]] && dir=$pkg_launcher
     mv -f -- "$out/$name.zip" "windows/package/$name.zip"
     du -sh -- "$dir"
     sha256sum -- "windows/package/$name.zip"

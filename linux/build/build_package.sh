@@ -425,3 +425,14 @@ tar -C "$pkg" -czf "$out/$archive" .
 mv -f -- "$out/$archive" "linux/package/$archive"   # one copy only; package-build/ is scratch
 du -sh -- "$pkg"
 sha256sum -- "linux/package/$archive"
+
+if [[ "$arch" == x86_64 ]]; then
+    pkg_launcher="$out/package-launcher-x86_64"
+    rm -rf -- "$pkg_launcher"; cp -a --reflink=auto -- "$pkg" "$pkg_launcher"
+    rm -rf -- "$pkg_launcher/optiscaler/release" "$pkg_launcher/optiscaler/OptiScaler_LICENSE.txt" "$pkg_launcher/optiscaler/OptiScaler_SOURCE.txt"
+    launcher_archive="DLSSNR-AMD-Vulkan-Linux-$version-launcher-x86_64.tar.gz"
+    tar -C "$pkg_launcher" -czf "$out/$launcher_archive" .
+    mv -f -- "$out/$launcher_archive" "linux/package/$launcher_archive"
+    du -sh -- "$pkg_launcher"
+    sha256sum -- "linux/package/$launcher_archive"
+fi
