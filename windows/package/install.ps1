@@ -125,7 +125,7 @@ if ($Route -notin @('remove', 'logs') -and $bits -ne $PackageBits) {
     $other = if ($bits -eq 32) { 'i686' } else { 'x86_64' }
     Fail "This is the $PackageBits-bit package and the game is $bits-bit: install with the package ending in -$other.zip."
 }
-if ($PackageBits -eq 64 -and $Route -ne 'logs' -and
+if ($Route -eq 'optiscaler' -and
     -not (Test-Path -LiteralPath (Join-Path $here 'optiscaler\release\OptiScaler.dll') -PathType Leaf)) {
     Fail 'The OptiScaler runtime is missing. Use the full x86_64 package, not the launcher update archive.'
 }
