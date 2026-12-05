@@ -22,12 +22,38 @@ struct PassOverride {
     std::optional<bool> automatic_mask;
 };
 
+// [Reuse] in dlssnr-amd.ini, read by every route (nr::Controls::reuse_every / reuse_split / reuse_phase): the network on
+// every Every-th frame, the frames between carrying its last edit forward along the motion vectors. Off by default.
+struct ReuseConfig {
+    int every = 0;       // 0 or 1: the network on every frame; 2..8
+    bool split = true;   // one network run spread over the Every frames
+    int phase = 0;       // 0 none; 1 / 2: network runs on frames whose camera jitter x is negative / positive
+    bool snap = true;   // Snap (Controls::reuse_snap)
+    bool history_gate = true;   // with Split: each run reads the network's own history (Controls::reuse_history_gate)
+    float blend = 0.5f;         // with HistoryGate: share of the fresh edit in each stored one (Controls::reuse_blend)
+    bool cut_drop = true;   // CutDrop (Controls::reuse_cut_drop)
+    bool relit = true;   // Relit (Controls::reuse_relit)
+    bool edge_fill = true;   // EdgeFill (Controls::reuse_edge_fill)
+    bool disocclusion = true;   // Disocclusion (Controls::reuse_disocclusion)
+};
+bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& value);
+void write_reuse(FILE* f, const ReuseConfig& r);
+inline void apply_reuse(Controls& c, const ReuseConfig& r) {
+    c.reuse_every = r.every; c.reuse_split = r.split; c.reuse_phase = r.phase;
+    c.reuse_snap = r.snap;
+    c.reuse_history_gate = r.history_gate; c.reuse_blend = r.blend;
+    c.reuse_cut_drop = r.cut_drop;
+    c.reuse_relit = r.relit;
+    c.reuse_edge_fill = r.edge_fill;
+    c.reuse_disocclusion = r.disocclusion;
+}
 // [Preprocess] in dlssnr-amd.ini, read by every route: nr::Preprocess and the
 // hotkey that flips Enabled for this run. See linux/shaders/renodx-prep/prep_math.glsl.
 struct PreprocessConfig {
     Preprocess values{};
     std::string hotkey = "Ctrl+F10";   // empty: none
     bool sound = true;                 // a cue when it switches on or off
+    ReuseConfig reuse{};               // [Reuse], read from the same file (the OptiScaler route's NGX parameters have no such keys)
 };
 // One key of the section into `p`; false when it is not one of its keys.
 bool parse_preprocess_key(PreprocessConfig& p, const std::string& key, const std::string& value);
@@ -280,6 +306,7 @@ class NetworkSwitch {
 inline Controls config_controls() { Controls c; c.noise_every_frame = true; return c; }
 struct Config {
     Controls controls = config_controls();   // pass 1, Passes, Enabled, ApplyModel, the apply-edit controls
+    ReuseConfig reuse{};          // [Reuse] (applied to `controls` as it is read)
     bool unlock_passes = false;
     bool colour_limit = true;     // ColourLimit (stacking: the edit's colour bounded, RenoDX's +/-1 stop)
     std::array<PassOverride, kMaxPasses - 1> pass{};   // pass[0] is pass 2

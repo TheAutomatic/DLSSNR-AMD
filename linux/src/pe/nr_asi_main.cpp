@@ -299,6 +299,19 @@ bool get_float(const NVSDK_NGX_Parameter* p, const char* name, float* out) {
     return true;
 }
 
+// [Reuse] Phase: the frame's camera jitter as the game hands it to the upscaler, for the runtime's record_engine calls of
+// this evaluate (nr::FrameHint), and a serial of evaluates.
+void hint_frame(const NVSDK_NGX_Parameter* p) {
+    static uint64_t serial = 0;
+    nr::FrameHint hint;
+    hint.serial = ++serial;
+    float jx = 0.0f, jy = 0.0f;
+    hint.jitter_known = get_float(p, "Jitter.Offset.X", &jx) && get_float(p, "Jitter.Offset.Y", &jy) && std::isfinite(jx) &&
+                        std::isfinite(jy);
+    hint.jitter_x = jx; hint.jitter_y = jy;
+    nr::set_frame_hint(hint);
+}
+
 // The colour formats the forked OptiScaler took as able to hold linear HDR (DlssNr_Pipeline_Dx12.h), with fix 7 of the
 // 0.0.7 OptiScaler route (nr_pe_optifix.cpp): R9G9B9E5 - what RE Engine games such as Resident Evil Requiem hand their
 // upscaler - and R32G32B32 typeless are float too. Both styles use this list.
@@ -945,6 +958,7 @@ bool read_frame(const NVSDK_NGX_Parameter* p, const Tracked& t, Frame& f) {
         f.motion_rect.height = std::min<uint32_t>(f.motion_rect.height, mh - f.motion_rect.y);
     }
     f.reset = get_uint(p, "Reset") != 0;
+    hint_frame(p);   // [Reuse] Phase
     if (!get_float(p, "DLSS.Pre.Exposure", &f.pre_exposure) || !(f.pre_exposure > 1e-6f) || !std::isfinite(f.pre_exposure)) f.pre_exposure = 1.0f;
     if (!get_float(p, "DLSS.Exposure.Scale", &f.exposure_scale) || !(f.exposure_scale > 0.0f) || !std::isfinite(f.exposure_scale)) f.exposure_scale = 1.0f;
     if (!get_float(p, "MV.Scale.X", &f.mv_x) || !std::isfinite(f.mv_x) || f.mv_x == 0.0f) f.mv_x = 1.0f;
@@ -6990,6 +7004,7 @@ bool read_frame_dims(const NVSDK_NGX_Parameter* p, VkFrame& f, const CreateSizes
         f.motion_rect.height = std::min<uint32_t>(f.motion_rect.height, mi.Height - f.motion_rect.y);
     }
     f.reset = get_uint(p, "Reset") != 0;
+    hint_frame(p);   // [Reuse] Phase
     if (!get_float(p, "DLSS.Pre.Exposure", &f.pre_exposure) || !(f.pre_exposure > 1e-6f) || !std::isfinite(f.pre_exposure)) f.pre_exposure = 1.0f;
     if (!get_float(p, "DLSS.Exposure.Scale", &f.exposure_scale) || !(f.exposure_scale > 0.0f) || !std::isfinite(f.exposure_scale)) f.exposure_scale = 1.0f;
     if (!get_float(p, "MV.Scale.X", &f.mv_x) || !std::isfinite(f.mv_x) || f.mv_x == 0.0f) f.mv_x = 1.0f;

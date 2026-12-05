@@ -168,10 +168,9 @@ nr::pe::Session& recording_session(bool vulkan) {
 // [Preprocess] in dlssnr-amd.ini beside this module: the file re-read at most once a second, the
 // hotkey every evaluate. Written with the defaults (off) when absent. OptiScaler knows nothing of it:
 // the change is made on the proxy it hands us and taken back out of the answer before it gets it back.
-nr::Preprocess preprocess_now() {
+const nr::pe::PreprocessConfig& ini_now() {
     static nr::pe::PreprocessFile file;
     static nr::pe::PreprocessConfig config;
-    static nr::pe::PreprocessSwitch toggle;
     static ULONGLONG next = 0;
     static uint64_t epoch = 0;
     const ULONGLONG now = GetTickCount64();
@@ -181,8 +180,16 @@ nr::Preprocess preprocess_now() {
         const char* folder = nr::pe::module_folder();
         if (*folder) file.poll(std::string(folder) + "\\dlssnr-amd.ini", config);
     }
-    return toggle.frame(config);
+    return config;
 }
+
+nr::Preprocess preprocess_now() {
+    static nr::pe::PreprocessSwitch toggle;
+    return toggle.frame(ini_now());
+}
+
+// [Reuse] in the same file, re-read the same way (Every N + Split: nr::Controls::reuse_every). Off by default.
+void reuse_now(nr::Controls& c) { nr::pe::apply_reuse(c, ini_now().reuse); }
 
 // [RenoDX] beside this module, re-read when it changes (at most once a second). Only the OptiScaler route's
 // RenoDX-style option reads it, and only when its hook went in at load (nr_pe_renodx_route.hpp).
@@ -1338,6 +1345,7 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
         f->controls.seed_fixed = !w2->noise_every_frame;   // (a wilsjo2 layer's NoiseEveryFrame off: the same seed always)
     }
     f->controls.preprocess = preprocess_now();
+    reuse_now(f->controls);
     // a wilsjo2 layer that runs [Preprocess] itself (nr_asi_wilsjo2*.cpp, from the frame's light): not again here
     f->prep_by_layer = false;
     if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2(); w2 && w2->prep_outside) {
@@ -1794,6 +1802,7 @@ int evaluate_vk(void* cmd_buffer, Feature* f, void* params, const void* color, c
         f->controls.seed_fixed = !w2->noise_every_frame;   // (a wilsjo2 layer's NoiseEveryFrame off: the same seed always)
     }
     f->controls.preprocess = preprocess_now();
+    reuse_now(f->controls);
     // a wilsjo2 layer that runs [Preprocess] itself (nr_asi_wilsjo2*.cpp, from the frame's light): not again here
     f->prep_by_layer = false;
     if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2(); w2 && w2->prep_outside) {
@@ -1968,6 +1977,7 @@ int evaluate_vk_asi(void* cmd_buffer, Feature* f, const VkImageRef& colour, cons
         f->controls.seed_fixed = !w2->noise_every_frame;   // (a wilsjo2 layer's NoiseEveryFrame off: the same seed always)
     }
     f->controls.preprocess = preprocess_now();
+    reuse_now(f->controls);
     // a wilsjo2 layer that runs [Preprocess] itself (nr_asi_wilsjo2*.cpp, from the frame's light): not again here
     f->prep_by_layer = false;
     if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2(); w2 && w2->prep_outside) {

@@ -1305,6 +1305,59 @@ inline void draw_optimized_layers_combo(nr::ini_edit::Ini& ini, const nr::contro
     ImGui::EndDisabled();
 }
 
+// [Reuse] Every N + Split, live (the DLL reads the file again each second; the first switch from every frame to Every 2
+// or more builds the network again, a few seconds). Phase stays a key of the file.
+inline void draw_reuse_options(nr::ini_edit::Ini& ini, const nr::control::Shared* s) {
+    ImGui::Separator();
+    ImGui::TextUnformatted(tr("Reuse (frame rate)"));
+    static const char* const everys[] = {NR_N("Off: the network on every frame"), NR_N("Every 2 frames (balanced)"),
+                                          NR_N("Every 3 frames"), NR_N("Every 4 frames (faster)"), NR_N("Every 5 frames"),
+                                          NR_N("Every 6 frames"), NR_N("Every 7 frames"), NR_N("Every 8 frames")};
+    int every = std::atoi(ini.get("Reuse", "Every", "0").c_str());
+    every = every <= 1 ? 1 : std::min(every, 8);
+    if (ImGui::BeginCombo(tr("Network runs##reuse"), tr(everys[every - 1]))) {
+        for (int e = 1; e <= 8; ++e)
+            if (ImGui::Selectable(tr(everys[e - 1]), e == every) && e != every) ini.set("Reuse", "Every", std::to_string(e < 2 ? 0 : e));
+        ImGui::EndCombo();
+    }
+    help("[Reuse] Every. How often the network runs; the frames between carry its last result forward along the game's "
+         "motion vectors, with no added latency. Every 2: balanced. Every 4: faster, but fast motion and areas that come "
+         "into view show the older result more. Off: the network on every frame (default).");
+    if (every <= 1) ImGui::BeginDisabled();
+    ini_flag(ini, "Split the run over the frames##reuse", "Reuse", "Split", "1",
+             "[Reuse] Split. On (default): one network run is spread over the frames until the next, so every frame costs "
+             "about the same (even frame pacing); the result shown is Every-1 frames older. Off: the whole network on one "
+             "frame, the others almost free (uneven frame times).");
+    ini_flag(ini, "Keep edges on moving things##reuse", "Reuse", "Snap", "1",
+             "[Reuse] Snap. On (default): The carried result is re-fitted to this frame's edges, so outlines and detail stay on a moving object instead of where it was. Off: about 0.2 ms a frame faster.");
+    ini_flag(ini, "Drop the old result on camera cuts##reuse", "Reuse", "CutDrop", "1",
+             "[Reuse] CutDrop. On (default): On a camera cut, the carried result of the old scene is dropped until the network has run on the new one.");
+    ini_flag(ini, "Follow light changes##reuse", "Reuse", "Relit", "1",
+             "[Reuse] Relit. On (default): Where a surface got darker since the network last ran (a light moved off it), the darkening the network added there fades out, so no old shadow is left behind.");
+    ini_flag(ini, "Fill the screen edge in pans##reuse", "Reuse", "EdgeFill", "1",
+             "[Reuse] EdgeFill. On (default): The strip a camera pan brings in at the screen edge gets the carried result of the nearest point that was on screen. Off: the plain picture there.");
+    ini_flag(ini, "Fill uncovered areas##reuse", "Reuse", "Disocclusion", "1",
+             "[Reuse] Disocclusion. On (default): Where something that was hidden comes into view (beside a moving character, the edge of a near object), the carried result is replaced by that of nearby points on the same surface: no dark or light outline around moving things. Uses the game's depth.");
+    const bool split = ini.get("Reuse", "Split", "1") != "0";
+    if (every >= 2 && !split) ImGui::BeginDisabled();
+    ini_flag(ini, "Steadier light between runs##reuse", "Reuse", "HistoryGate", "1",
+             "[Reuse] HistoryGate. On (default): each network run uses the network's own previous result, moved to the new "
+             "frame, as it does when it runs every frame, and each new result is mixed into the one carried so far ([Reuse] "
+             "Blend in dlssnr-amd.ini, default 0.5; needs Fill uncovered areas): steadier light and detail. Off: each run "
+             "starts fresh. Needs Split.");
+    if (every >= 2 && !split) ImGui::EndDisabled();
+    if (every <= 1) ImGui::EndDisabled();
+    // A layer's own frame reuse (NRFrameReuse / FrameReuse) wins over Every for that layer (nr_pe_session.cpp reuse_precedence)
+    if (every >= 2 && s) {
+        std::string layers;
+        for (const auto& r : s->layers)
+            if (r.number && r.reuse) layers += (layers.empty() ? "" : ", ") + std::to_string(r.number);
+        if (!layers.empty())
+            text_dim_wrapped(tr("Frame reuse is on in layer %s: it takes precedence there, Every applies to the other layers."),
+                             layers.c_str());
+    }
+}
+
 inline void draw_network_options(nr::ini_edit::Ini& ini, const nr::control::Shared* s, const NetworkOptions& o) {
     if (const char* e = std::getenv("NR_CONTROL_GLOBAL_OPEN")) ImGui::SetNextItemOpen(e[0] != '0');   // tests
     if (!section("Network model and options", ImGuiTreeNodeFlags_DefaultOpen)) return;
@@ -1407,6 +1460,7 @@ inline void draw_network_options(nr::ini_edit::Ini& ini, const nr::control::Shar
              "code and the game may stop - set it back to Auto). "
              "Takes effect when the game restarts.");
     }
+    draw_reuse_options(ini, s);
     {
         const std::string k = ini.get("Network", "Hotkey", "Ctrl+F11");
         ImGui::TextDisabled(tr("Next network: %s (see Hotkeys)"), k.empty() ? tr("no key") : k.c_str());

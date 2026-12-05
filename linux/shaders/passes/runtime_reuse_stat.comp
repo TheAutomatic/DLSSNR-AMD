@@ -1,0 +1,60 @@
+#version 460
+// Temporal reuse, the fade's input: the mean length of the motion accumulated since the stored edit was made, in pixels
+// of the model's extent, into word 1 of the stat buffer, which runtime_reuse_warp.comp of the same frame reads to fade
+// the edit out when the picture has moved further than the edit can be trusted. One workgroup walks the field.
+//
+// The shortcut: word 0 holds the field's largest texel length (runtime_reuse_stat_max.comp; read and cleared here).
+// When there is no fade (limit <= 0) or that largest length is below 0.99 x the limit, the warp's factor
+// clamp(2 - mean / limit, 0, 1) is exactly 1 whatever the mean is - a float sum of up to 2^24 non-negative terms in
+// this order is at most the largest term x (1 + 4e-3) - so the sum is left out and word 1 is 0 (a factor of 1 as well).
+// `exact` 0 (a field over 2^24 texels, where that bound does not hold): always the sum.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Stat { float mean_pixels[]; };
+layout(set = 0, binding = 1, rg32f) uniform readonly image2D motion;
+layout(push_constant) uniform Push {
+    uint width, height;       // the field
+    float scale_x, scale_y;   // field units -> uv
+    float pixels_x, pixels_y; // the model's extent
+    float limit;              // the warp's fade limit, pixels of the model's extent (0: no fade)
+    uint exact;               // 1: the shortcut may be taken
+} pc;
+shared float partial[256];
+shared bool s_skip;
+
+// The loads issued 16 at a time (one walk of the field by one workgroup is latency-bound); each invocation still
+// adds its texels i, i + 256, i + 512, ... one after another.
+float texel_length(uint i) {
+    const vec2 u = imageLoad(motion, ivec2(i % pc.width, i / pc.width)).xy * vec2(pc.scale_x, pc.scale_y);
+    const vec2 m = u * vec2(pc.pixels_x, pc.pixels_y);
+    const float l = length(m);
+    return (isnan(l) || isinf(l)) ? 0.0 : l;
+}
+
+void main() {
+    if (gl_LocalInvocationID.x == 0u) {
+        const float mx = mean_pixels[0];
+        mean_pixels[0] = 0.0;
+        s_skip = pc.exact != 0u && (!(pc.limit > 0.0) || mx < 0.99 * pc.limit);
+    }
+    barrier();
+    if (s_skip) {
+        if (gl_LocalInvocationID.x == 0u) mean_pixels[1] = 0.0;
+        return;
+    }
+    const uint count = pc.width * pc.height;
+    float sum = 0.0;
+    uint i = gl_LocalInvocationID.x;
+    for (; i + 256u * 15u < count; i += 256u * 16u) {
+        float v[16];
+        for (uint k = 0u; k < 16u; ++k) v[k] = texel_length(i + 256u * k);
+        for (uint k = 0u; k < 16u; ++k) sum += v[k];
+    }
+    for (; i < count; i += 256u) sum += texel_length(i);
+    partial[gl_LocalInvocationID.x] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gl_LocalInvocationID.x < s) partial[gl_LocalInvocationID.x] += partial[gl_LocalInvocationID.x + s];
+        barrier();
+    }
+    if (gl_LocalInvocationID.x == 0u) mean_pixels[1] = partial[0] / float(max(count, 1u));
+}

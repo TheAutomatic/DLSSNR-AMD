@@ -359,6 +359,7 @@ bool parse(const std::string& path, Config& c, bool& legacy) {
         const std::string value = trim(text.substr(equals + 1));
         if (name == "preprocess") { parse_preprocess_key(c.preprocess, key, value); continue; }
         if (name == "renodx") { parse_renodx_key(c.renodx, key, value); continue; }
+        if (name == "reuse") { if (parse_reuse_key(c.reuse, key, value)) apply_reuse(c.controls, c.reuse); continue; }
         if (name == "log") {
             if (key == "enabled") { if (auto b = parse_bool(value)) c.log_enabled = *b; }
             else if (key == "clearonstart") { if (auto b = parse_bool(value)) c.log_clear = *b; }
@@ -440,8 +441,10 @@ bool parse_preprocess_file(const std::string& path, PreprocessConfig& p) {
             continue;
         }
         const auto equals = text.find('=');
-        if (equals == std::string::npos || name != "preprocess") continue;
-        parse_preprocess_key(p, lower(trim(text.substr(0, equals))), trim(text.substr(equals + 1)));
+        if (equals == std::string::npos || (name != "preprocess" && name != "reuse")) continue;
+        const std::string key = lower(trim(text.substr(0, equals))), value = trim(text.substr(equals + 1));
+        if (name == "preprocess") parse_preprocess_key(p, key, value);
+        else parse_reuse_key(p.reuse, key, value);
     }
     std::fclose(file);
     return true;
@@ -1841,6 +1844,73 @@ void write_log(FILE* f, bool enabled, bool clear) {
         enabled ? 1 : 0, clear ? 1 : 0);
 }
 
+bool parse_reuse_key(ReuseConfig& r, const std::string& key, const std::string& value) {
+    if (key == "every") r.every = std::clamp(std::atoi(value.c_str()), 0, 8);
+    else if (key == "split") { if (auto b = parse_bool(value)) r.split = *b; }
+    else if (key == "phase") r.phase = std::clamp(std::atoi(value.c_str()), 0, 2);
+    else if (key == "snap") { if (auto b = parse_bool(value)) r.snap = *b; }
+    else if (key == "historygate") { if (auto b = parse_bool(value)) r.history_gate = *b; }
+    else if (key == "blend") r.blend = number(value, 0, 1, r.blend);
+    else if (key == "cutdrop") { if (auto b = parse_bool(value)) r.cut_drop = *b; }
+    else if (key == "relit") { if (auto b = parse_bool(value)) r.relit = *b; }
+    else if (key == "edgefill") { if (auto b = parse_bool(value)) r.edge_fill = *b; }
+    else if (key == "disocclusion") { if (auto b = parse_bool(value)) r.disocclusion = *b; }
+    else return false;
+    return true;
+}
+
+void write_reuse(FILE* f, const ReuseConfig& r) {
+    std::fprintf(f,
+        "\n[Reuse]\n"
+        "; Every N + Split: the network runs for every Every-th frame only, and the frames between carry its last result\n"
+        "; forward along the game's motion vectors (no added latency). Applies where NR runs on the Vulkan runtime (Linux /\n"
+        "; Proton: every route; Windows: Vulkan games and the Vulkan routes), not on Windows' native D3D12 passthrough, and\n"
+        "; not to a layer with frame reuse on (NRFrameReuse / FrameReuse): that takes precedence there. Applied live; the\n"
+        "; first switch from off rebuilds the network once.\n"
+        "\n"
+        "Every = %d\n"
+        "; 0 = off: the network on every frame (default). 2 = every second frame (balanced); 4 = every fourth frame (the\n"
+        "; faster tier; fast motion and uncovered areas show the older result more); 3, 5 .. 8 also work\n"
+        "\n"
+        "Split = %d\n"
+        "; with Every 2 or more: 1 = one network run spread over the Every frames, so every frame costs about the same\n"
+        "; (default; the result shown is Every-1 frames older); 0 = the whole network on one frame (uneven frame times)\n"
+        "\n"
+        "Phase = %d\n"
+        "; with Every 2 or more: 0 = no alignment (default); 1 = network runs start on frames whose camera jitter x is\n"
+        "; negative, 2 = positive: for an upscaler that does its own heavy work on alternate frames by the jitter's sign\n"
+        "\n"
+        "Snap = %d\n"
+        "; with Every 2 or more: 1 = the carried result is re-fitted to this frame's edges, so outlines and detail stay on\n"
+        "; a moving object instead of where it was (default); 0 = off (about 0.2 ms a frame faster at 2258x1270)\n"
+        "\n"
+        "CutDrop = %d\n"
+        "; with Every 2 or more: 1 = on a camera cut, the carried result of the old scene is dropped until the network\n"
+        "; has run on the new one (default); 0 = off\n"
+        "\n"
+        "Relit = %d\n"
+        "; with Every 2 or more: 1 = where a surface got darker since the network last ran (a light moved off it), the\n"
+        "; darkening the network added there fades out (default); 0 = off\n"
+        "\n"
+        "EdgeFill = %d\n"
+        "; with Every 2 or more: 1 = the strip a camera pan brings in at the screen edge gets the result of the nearest\n"
+        "; point that was on screen (default); 0 = no result there (the plain picture)\n"
+        "\n"
+        "Disocclusion = %d\n"
+        "; with Every 2 or more: 1 = where something that was hidden comes into view (beside a moving character, the\n"
+        "; edge of a near object), the carried result is replaced by that of nearby points on the same surface (default:\n"
+        "; no dark or light outline around moving things); 0 = off. Uses the game's depth\n"
+        "\n"
+        "HistoryGate = %d\n"
+        "; with Every 2 or more and Split: 1 = each network run uses the network's own previous result, moved to the new\n"
+        "; frame, as it does on every frame (default: steadier light and detail between runs); 0 = each run starts fresh\n"
+        "\n"
+        "Blend = %.2f\n"
+        "; with HistoryGate: how much of each new result replaces the one carried so far (default 0.5); lower = calmer\n"
+        "; changes between runs; 0 or 1 = the new result alone. Needs Disocclusion (its depth); without it, the new result alone\n",
+        r.every, r.split ? 1 : 0, r.phase, r.snap ? 1 : 0, r.cut_drop ? 1 : 0, r.relit ? 1 : 0, r.edge_fill ? 1 : 0, r.disocclusion ? 1 : 0, r.history_gate ? 1 : 0, double(r.blend));
+}
+
 bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {
     uint64_t stamp = stamp_of(path);
     if (!stamp && !tried_) {   // the installed copy first (restore_ini)
@@ -1865,6 +1935,7 @@ bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {
             write_inspect(f, InspectConfig{});
             write_hudfix(f, HudFixConfig{});
             write_nrcontrol(f);
+            write_reuse(f, d.reuse);
             write_log(f, d.log_enabled, d.log_clear);
             std::fclose(f);
             log("[nr] dlssnr-amd.ini was missing (and dlssnr-amd\\dlssnr-amd.default.ini too): written with the defaults");
@@ -2255,6 +2326,7 @@ void Config::save(const std::string& path, bool whole) {
         hud.mode = 0;   // HUD FIX off on the ReShade route
         write_hudfix(f, hud);
     }
+    write_reuse(f, reuse);
     write_log(f, log_enabled, log_clear);
     std::fclose(f);
     stamp_ = stamp_of(path);
