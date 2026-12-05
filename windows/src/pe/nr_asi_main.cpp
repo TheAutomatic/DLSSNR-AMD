@@ -3742,8 +3742,6 @@ struct GameSwapMeta {
     IDXGISwapChain* sc = nullptr;
     IDXGISwapChain* base = nullptr;      // unwrap_d3d12_object(sc), pointer value only
     IUnknown* identity = nullptr;        // QI(IUnknown) pointer value only
-    HWND hwnd = nullptr;                 // OutputWindow at adopt time
-    ID3D12Device* native_dev = nullptr;  // unwrap_d3d12_object(queue->GetDevice), pointer value only
 };
 std::vector<GameSwapMeta> g_game_swap_meta;
 void erase_game_swap_meta_locked(IDXGISwapChain* sc) {
@@ -3890,21 +3888,6 @@ ID3D12CommandQueue* resolve_unknown_swapchain_queue(IDXGISwapChain* sc, bool kno
     }
     DXGI_SWAP_CHAIN_DESC sd{};
     const bool have_desc = SUCCEEDED(sc->GetDesc(&sd));
-    if (!queue && have_desc && sd.OutputWindow && sd.BufferDesc.Width >= 64 && sd.BufferDesc.Height >= 64) {
-        ID3D12Device* sc_dev = swapchain_get_device_checked<ID3D12Device>(sc);
-        if (!sc_dev && base && base != sc) sc_dev = swapchain_get_device_checked<ID3D12Device>(base);
-        ID3D12Device* const sc_native_dev = sc_dev ? nr::pe::split::unwrap_d3d12_object(sc_dev) : nullptr;
-        if (sc_dev) sc_dev->Release();
-        if (sc_native_dev) {
-            std::lock_guard<std::mutex> guard(g_sc_lock);
-            for (auto it = g_game_swap_meta.rbegin(); it != g_game_swap_meta.rend(); ++it) {
-                if (it->hwnd == sd.OutputWindow && it->native_dev == sc_native_dev) {
-                    queue = lookup_stored_locked(it->sc);
-                    if (queue) { via = "hwnd+device"; break; }
-                }
-            }
-        }
-    }
     if (queue) {
         HMODULE owner = nullptr;
         std::wstring name;
@@ -4419,16 +4402,6 @@ void remember_d3d12_swapchain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, 
     IUnknown* ident = nullptr;
     if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&ident))) && ident) ident->Release();
     IDXGISwapChain* const base = nr::pe::split::unwrap_d3d12_object(chain);
-    DXGI_SWAP_CHAIN_DESC sd{};
-    HWND hwnd = SUCCEEDED(chain->GetDesc(&sd)) ? sd.OutputWindow : nullptr;
-    ID3D12Device* native_dev = nullptr;
-    {
-        ID3D12Device* d = nullptr;
-        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&d))) && d) {
-            native_dev = nr::pe::split::unwrap_d3d12_object(d);
-            d->Release();
-        }
-    }
     ID3D12CommandQueue* drop_q = nullptr;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
@@ -4439,7 +4412,7 @@ void remember_d3d12_swapchain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, 
         slot = self_queue ? nullptr : queue;
         erase_game_swap_meta_locked(chain);
         if (g_game_swap_meta.size() >= 16) g_game_swap_meta.erase(g_game_swap_meta.begin());
-        g_game_swap_meta.push_back(GameSwapMeta{chain, base, ident, hwnd, native_dev});
+        g_game_swap_meta.push_back(GameSwapMeta{chain, base, ident});
     }
     if (drop_q) drop_q->Release();
 }
