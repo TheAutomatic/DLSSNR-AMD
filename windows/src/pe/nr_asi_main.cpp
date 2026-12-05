@@ -1591,6 +1591,12 @@ struct PresentPath {
     std::atomic<bool> unusable{false};         // this swap chain cannot be served: the layers run after the upscaler
     std::atomic<bool> unusable_w2{false};      // the same for wilsjo2 layers (its finished picture's formats)
     std::atomic<uint64_t> served_ms{0};        // the last Present that ran its layers (GetTickCount64)
+    // Diagnostic counters for Present layers not reaching served_ms (issue #9; zero behavior change).
+    // skip_mask bits: 0x1 served_above, 0x2 fg_proxy_active, 0x4 fg_inner, 0x8 fg_proxy_held,
+    // 0x10 dlssg_taken, 0x20 not_due, 0x40 get_device_fail, 0x80 qi_sc3_fail, 0x100 get_buffer_fail.
+    std::atomic<uint64_t> top_seen{0};
+    std::atomic<uint64_t> sys_calls{0};
+    std::atomic<uint32_t> skip_mask{0};
     uint64_t wanted_since_ms = 0;              // since when evaluates have Present layers (0: none), under g_lock
     std::atomic<bool> wanted{false};           // the chain has RenoDX layers at Present (evaluates copy guides)
     std::atomic<uint64_t> wanted_checked_ms{0};   // when a Present last let present_layers look at the chain (below)
@@ -2188,8 +2194,10 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         return;
     }
     ID3D12Device* device = nullptr;
-    if (FAILED(at ? at->list->GetDevice(IID_PPV_ARGS(&device)) : queue->GetDevice(IID_PPV_ARGS(&device))) || !device)
+    if (FAILED(at ? at->list->GetDevice(IID_PPV_ARGS(&device)) : queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
+        g_present.skip_mask.fetch_or(0x40u, std::memory_order_relaxed);
         return;
+    }
     struct Dev { ID3D12Device* d; ~Dev() { d->Release(); } } hold{device};
     ID3D12Resource* back = nullptr;
     if (at) {
@@ -2197,10 +2205,16 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         back->AddRef();
     } else {
         IDXGISwapChain3* sc3 = nullptr;
-        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
+        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
+            g_present.skip_mask.fetch_or(0x80u, std::memory_order_relaxed);
+            return;
+        }
         const UINT index = sc3->GetCurrentBackBufferIndex();
         sc3->Release();
-        if (FAILED(sc->GetBuffer(index, IID_PPV_ARGS(&back))) || !back) return;
+        if (FAILED(sc->GetBuffer(index, IID_PPV_ARGS(&back))) || !back) {
+            g_present.skip_mask.fetch_or(0x100u, std::memory_order_relaxed);
+            return;
+        }
     }
     struct Back { ID3D12Resource* r; ~Back() { r->Release(); } } back_hold{back};
     // the back buffer's state where the layers find it and leave it
@@ -2266,6 +2280,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             log("[nr] Present layers: the swap chain can be served again");
     }
     g_present.served_ms = GetTickCount64();   // a Present of the game's reached its layers (evaluates: Present is alive)
+    g_present.skip_mask.store(0u, std::memory_order_relaxed);
     // HUD FIX's capture (nr_asi_hudcap.hpp): armed for Auto and Captured, its verdict on this frame
     const uint32_t hud_mode = chain->hud.mode;
     nr::asi::hudcap::set_capture_wanted(hud_mode == 1 || hud_mode == 3);   // (its view bookkeeping: only then)
@@ -3667,13 +3682,17 @@ void note_frame_generation() {
 }
 void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
     if (g_vk_swap_active.load(std::memory_order_acquire)) return;
+    g_present.sys_calls.fetch_add(1u, std::memory_order_relaxed);
     nr::pe::watchdog::beat();
     nr::pe::stats::shown_present();
     nr::pe::watchdog::Phase phase("the system's Present (NR Control's hook)");
     frame_generation_line();
     note_frame_generation();
     const bool served_above = GetTickCount64() - g_present.top_ms.load() < 1000;
-    const bool fg_owned = g_fg_proxy_active.load() || fg_inner(sc) || (g_fg_proxy_held.load() && !game_swapchain(sc));
+    const bool fg_active = g_fg_proxy_active.load();
+    const bool fg_in = fg_inner(sc);
+    const bool fg_held_other = g_fg_proxy_held.load() && !game_swapchain(sc);
+    const bool fg_owned = fg_active || fg_in || fg_held_other;
     const uint64_t probe = present_probe_budget() ? g_probe_presents.fetch_add(1) : ~0ull;
     const bool probing = probe < present_probe_budget();
     if (!served_above && !fg_owned) {
@@ -3686,7 +3705,13 @@ void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
         if (!taken && (present_due() || g_present.held.load())) {   // held: features to let go of
             if (probing) probe_back(sc, queue, "system Present, before the layers", probe);
             present_layers(sc, queue, false);
+        } else if (g_present.wanted.load(std::memory_order_relaxed)) {
+            g_present.skip_mask.fetch_or(taken ? 0x10u : 0x20u, std::memory_order_relaxed);
         }
+    } else if (g_present.wanted.load(std::memory_order_relaxed)) {
+        const uint32_t bits = (served_above ? 0x01u : 0u) | (fg_active ? 0x02u : 0u) |
+                              (fg_in ? 0x04u : 0u) | (fg_held_other ? 0x08u : 0u);
+        g_present.skip_mask.fetch_or(bits, std::memory_order_relaxed);
     }
     if (!g_present.wanted.load()) late_present(sc, queue, encoding);
     if (probing) g_probe_shown = probe + 1;   // on_shown: after NR Control
@@ -3797,6 +3822,7 @@ bool same_com_object(IUnknown* a, IUnknown* b) {
 
 void game_present_before(IDXGISwapChain* sc) {
     if (g_vk_swap_active.load(std::memory_order_acquire)) return;
+    g_present.top_seen.fetch_add(1u, std::memory_order_relaxed);
     nr::pe::watchdog::game_beat();
     nr::pe::stats::game_present();
     fg_pacing_restart();
@@ -5468,8 +5494,20 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     const bool alive = !any_present || now_ms - g_present.wanted_since_ms < 1000 ||
                        (served >= g_present.wanted_since_ms && now_ms - served < 1000);
     static bool said_no_present = false;
-    if (!alive && !said_no_present)
-        log("[nr] Present layers: no Present reached the layers for a second; they are skipped without changing placement");
+    if (!alive && !said_no_present) {
+        const nr::control::Shared* ctrl = nr::pe::control::page();
+        log("[nr] Present layers: no Present reached the layers for a second "
+            "(top_seen=%llu, top_q=%llu, sys=%llu, entered=%llu, skip=0x%x, fg_active=%d, fg_held=%d, menu_seq=%u); "
+            "they are skipped without changing placement",
+            static_cast<unsigned long long>(g_present.top_seen.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_pacing.top_calls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_present.sys_calls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_present.presents),
+            g_present.skip_mask.load(std::memory_order_relaxed),
+            g_fg_proxy_active.load(std::memory_order_relaxed) ? 1 : 0,
+            g_fg_proxy_held.load(std::memory_order_relaxed) ? 1 : 0,
+            ctrl ? ctrl->menu_seq : 0u);
+    }
     said_no_present = !alive;
     const bool at_present = alive && !g_present.unusable.load(), at_present_w2 = alive && !g_present.unusable_w2.load();
     bool present_wanted = false, present_takes = false;   // Present layers at all; some run at Present now

@@ -452,8 +452,22 @@ void watch() {
                 uint32_t keys[8] = {};
                 // (the swap chain's window can be a child of the one in front)
                 const HWND front = GetForegroundWindow();
-                const bool focused = front && (front == window || front == GetAncestor(window, GA_ROOT) ||
-                                               front == GetAncestor(window, GA_ROOTOWNER));
+                const HWND root = GetAncestor(window, GA_ROOT);
+                const HWND root_owner = GetAncestor(window, GA_ROOTOWNER);
+                const bool focused = front && (front == window || front == root || front == root_owner);
+                if (!focused && front) {
+                    DWORD front_pid = 0;
+                    if (GetWindowThreadProcessId(front, &front_pid) && front_pid == GetCurrentProcessId()) {
+                        static HWND last_mismatch = nullptr;
+                        if (front != last_mismatch) {
+                            last_mismatch = front;
+                            log("[nr] NR Control: input paused because foreground window %p (same PID) does not match "
+                                "swap-chain window %p (root=%p, owner=%p)",
+                                static_cast<void*>(front), static_cast<void*>(window),
+                                static_cast<void*>(root), static_cast<void*>(root_owner));
+                        }
+                    }
+                }
                 for (int vk = 1; vk < 256; ++vk)
                     if (focused && (GetAsyncKeyState(vk) & 0x8000)) keys[vk / 32] |= 1u << (vk % 32);
                 // the presses first (nr_control_shared.hpp `pressed`), then the keys: a key seen down has its press

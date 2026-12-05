@@ -194,6 +194,13 @@ struct Input {
             open = !open;
             toggled = true;
             log("[nr] NR Control: MenuKey requested the menu %s", open ? "open" : "closed");
+        } else if (open_hit) {
+            static bool blocked_said = false;
+            if (!blocked_said) {
+                blocked_said = true;
+                log("[nr] NR Control: MenuKey (vk=0x%02X, mods=0x%X) ignored (mods_held=%d, want_text=%d, taking=%d)",
+                    open_vk, open_mods, mods_held ? 1 : 0, (open && io.WantTextInput) ? 1 : 0, taking ? 1 : 0);
+            }
         }
         if (open && esc_hit && !io.WantTextInput && !taking) open = false;   // Esc
         s->menu_open = open ? 1 : 0;
