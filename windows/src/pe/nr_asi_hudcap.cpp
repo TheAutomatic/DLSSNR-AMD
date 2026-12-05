@@ -1517,8 +1517,11 @@ bool hook_lists(ID3D12Device* device, ID3D12CommandQueue* queue) {
         ID3D12CommandQueue* const real_q = nr::pe::split::unwrap_d3d12_object(queue);
         void** const qvt = real_q ? *reinterpret_cast<void***>(real_q) : nullptr;
         void* const orig_qfn = qvt ? nr::pe::split::unwrap_peer_queue_execute(qvt) : nullptr;
-        if (qvt && !nr::pe::menu::queue_hooked(qvt[10]) && !nr::pe::menu::queue_hooked(orig_qfn))
+        if (!qvt || (!orig_qfn && !nr::pe::menu::queue_hooked(qvt[10]))) {
+            ok = false;
+        } else if (!nr::pe::menu::queue_hooked(qvt[10]) && !nr::pe::menu::queue_hooked(orig_qfn)) {
             ok = hook_target(orig_qfn, &hk_execute, &real_execute, "ExecuteCommandLists") && ok;
+        }
     } else {
         ok = false;
         log("[nr] HUD FIX capture: the swap chain's queue was not found");

@@ -1591,6 +1591,12 @@ struct PresentPath {
     std::atomic<bool> unusable{false};         // this swap chain cannot be served: the layers run after the upscaler
     std::atomic<bool> unusable_w2{false};      // the same for wilsjo2 layers (its finished picture's formats)
     std::atomic<uint64_t> served_ms{0};        // the last Present that ran its layers (GetTickCount64)
+    // Diagnostic counters for Present layers not reaching served_ms (issue #9; zero behavior change).
+    // skip_mask bits: 0x1 served_above, 0x2 fg_proxy_active, 0x4 fg_inner, 0x8 fg_proxy_held,
+    // 0x10 dlssg_taken, 0x20 not_due, 0x40 get_device_fail, 0x80 qi_sc3_fail, 0x100 get_buffer_fail.
+    std::atomic<uint64_t> top_seen{0};
+    std::atomic<uint64_t> sys_calls{0};
+    std::atomic<uint32_t> skip_mask{0};
     uint64_t wanted_since_ms = 0;              // since when evaluates have Present layers (0: none), under g_lock
     std::atomic<bool> wanted{false};           // the chain has RenoDX layers at Present (evaluates copy guides)
     std::atomic<uint64_t> wanted_checked_ms{0};   // when a Present last let present_layers look at the chain (below)
@@ -2188,8 +2194,10 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         return;
     }
     ID3D12Device* device = nullptr;
-    if (FAILED(at ? at->list->GetDevice(IID_PPV_ARGS(&device)) : queue->GetDevice(IID_PPV_ARGS(&device))) || !device)
+    if (FAILED(at ? at->list->GetDevice(IID_PPV_ARGS(&device)) : queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
+        g_present.skip_mask.fetch_or(0x40u, std::memory_order_relaxed);
         return;
+    }
     struct Dev { ID3D12Device* d; ~Dev() { d->Release(); } } hold{device};
     ID3D12Resource* back = nullptr;
     if (at) {
@@ -2197,10 +2205,16 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         back->AddRef();
     } else {
         IDXGISwapChain3* sc3 = nullptr;
-        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
+        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
+            g_present.skip_mask.fetch_or(0x80u, std::memory_order_relaxed);
+            return;
+        }
         const UINT index = sc3->GetCurrentBackBufferIndex();
         sc3->Release();
-        if (FAILED(sc->GetBuffer(index, IID_PPV_ARGS(&back))) || !back) return;
+        if (FAILED(sc->GetBuffer(index, IID_PPV_ARGS(&back))) || !back) {
+            g_present.skip_mask.fetch_or(0x100u, std::memory_order_relaxed);
+            return;
+        }
     }
     struct Back { ID3D12Resource* r; ~Back() { r->Release(); } } back_hold{back};
     // the back buffer's state where the layers find it and leave it
@@ -2266,6 +2280,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             log("[nr] Present layers: the swap chain can be served again");
     }
     g_present.served_ms = GetTickCount64();   // a Present of the game's reached its layers (evaluates: Present is alive)
+    g_present.skip_mask.store(0u, std::memory_order_relaxed);
     // HUD FIX's capture (nr_asi_hudcap.hpp): armed for Auto and Captured, its verdict on this frame
     const uint32_t hud_mode = chain->hud.mode;
     nr::asi::hudcap::set_capture_wanted(hud_mode == 1 || hud_mode == 3);   // (its view bookkeeping: only then)
@@ -3667,13 +3682,17 @@ void note_frame_generation() {
 }
 void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
     if (g_vk_swap_active.load(std::memory_order_acquire)) return;
+    g_present.sys_calls.fetch_add(1u, std::memory_order_relaxed);
     nr::pe::watchdog::beat();
     nr::pe::stats::shown_present();
     nr::pe::watchdog::Phase phase("the system's Present (NR Control's hook)");
     frame_generation_line();
     note_frame_generation();
     const bool served_above = GetTickCount64() - g_present.top_ms.load() < 1000;
-    const bool fg_owned = g_fg_proxy_active.load() || fg_inner(sc) || (g_fg_proxy_held.load() && !game_swapchain(sc));
+    const bool fg_active = g_fg_proxy_active.load();
+    const bool fg_in = fg_inner(sc);
+    const bool fg_held_other = g_fg_proxy_held.load() && !game_swapchain(sc);
+    const bool fg_owned = fg_active || fg_in || fg_held_other;
     const uint64_t probe = present_probe_budget() ? g_probe_presents.fetch_add(1) : ~0ull;
     const bool probing = probe < present_probe_budget();
     if (!served_above && !fg_owned) {
@@ -3686,7 +3705,13 @@ void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
         if (!taken && (present_due() || g_present.held.load())) {   // held: features to let go of
             if (probing) probe_back(sc, queue, "system Present, before the layers", probe);
             present_layers(sc, queue, false);
+        } else if (g_present.wanted.load(std::memory_order_relaxed)) {
+            g_present.skip_mask.fetch_or(taken ? 0x10u : 0x20u, std::memory_order_relaxed);
         }
+    } else if (g_present.wanted.load(std::memory_order_relaxed)) {
+        const uint32_t bits = (served_above ? 0x01u : 0u) | (fg_active ? 0x02u : 0u) |
+                              (fg_in ? 0x04u : 0u) | (fg_held_other ? 0x08u : 0u);
+        g_present.skip_mask.fetch_or(bits, std::memory_order_relaxed);
     }
     if (!g_present.wanted.load()) late_present(sc, queue, encoding);
     if (probing) g_probe_shown = probe + 1;   // on_shown: after NR Control
@@ -3712,6 +3737,22 @@ void on_shown(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
 std::mutex g_sc_lock;
 std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_game_swapchains;   // the game's; nullptr when GetDevice() returns the queue (no COM ref held), else AddRef'd queue
 std::unordered_set<IDXGISwapChain*> g_game_swapchains11;                      // D3D11 swap chains seen (pointer-only; no COM ref held)
+// POD identity metadata captured while adopted D3D12 swap chains are alive (never dereferenced later; g_sc_lock).
+struct GameSwapMeta {
+    IDXGISwapChain* sc = nullptr;
+    IDXGISwapChain* base = nullptr;      // unwrap_d3d12_object(sc), pointer value only
+    IUnknown* identity = nullptr;        // QI(IUnknown) pointer value only
+};
+std::vector<GameSwapMeta> g_game_swap_meta;
+void erase_game_swap_meta_locked(IDXGISwapChain* sc) {
+    g_game_swap_meta.erase(std::remove_if(g_game_swap_meta.begin(), g_game_swap_meta.end(),
+                                          [sc](const GameSwapMeta& m) { return m.sc == sc; }),
+                           g_game_swap_meta.end());
+}
+bool fg_inner(IDXGISwapChain* sc);
+void* slot_function(void* object, int slot);
+bool system_function(void* fn, HMODULE* owner, std::wstring* name);
+void remember_d3d12_swapchain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, bool allow_self_queue);
 bool game_swapchain(IDXGISwapChain* sc) {
     std::lock_guard<std::mutex> guard(g_sc_lock);
     return g_game_swapchains.count(sc) != 0;
@@ -3795,18 +3836,96 @@ bool same_com_object(IUnknown* a, IUnknown* b) {
     return ok;
 }
 
+// Fallback queue resolution when a game Present enters our hooked swap-chain vtable with a pointer not in
+// g_game_swapchains (e.g. Streamline/interposer alias or unhooked factory path) or when self_queue's GetDevice fails.
+// Never dereferences stored swap-chain pointers (only compares POD metadata captured at adopt time).
+ID3D12CommandQueue* resolve_unknown_swapchain_queue(IDXGISwapChain* sc, bool known_entry, bool d3d12_self) {
+    if (!sc || fg_inner(sc)) return nullptr;
+    if (ID3D11Device* probe11 = swapchain_get_device_checked<ID3D11Device>(sc)) {
+        probe11->Release();
+        return nullptr;
+    }
+    IUnknown* ident = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&ident))) && ident) ident->Release();
+    IDXGISwapChain* const base = nr::pe::split::unwrap_d3d12_object(sc);
+
+    ID3D12CommandQueue* queue = nullptr;
+    const char* via = nullptr;
+    auto lookup_stored_locked = [&](IDXGISwapChain* key) -> ID3D12CommandQueue* {
+        const auto it = g_game_swapchains.find(key);
+        if (it != g_game_swapchains.end() && it->second) {
+            it->second->AddRef();
+            return it->second;
+        }
+        return nullptr;
+    };
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        if (base && base != sc) {
+            queue = lookup_stored_locked(base);
+            if (queue) via = "unwrapped-map";
+        }
+        if (!queue) {
+            for (auto it = g_game_swap_meta.rbegin(); it != g_game_swap_meta.rend(); ++it) {
+                if (ident && it->identity == ident) {
+                    queue = lookup_stored_locked(it->sc);
+                    if (queue) { via = "com-identity"; break; }
+                }
+                if (base && it->base == base) {
+                    queue = lookup_stored_locked(it->sc);
+                    if (queue) { via = "unwrapped-base"; break; }
+                }
+            }
+        }
+    }
+    if (!queue && !d3d12_self) {
+        queue = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
+        if (queue) via = "GetDevice";
+    }
+    if (!queue && base && base != sc) {
+        queue = swapchain_get_device_checked<ID3D12CommandQueue>(base);
+        if (queue) via = "unwrapped-GetDevice";
+    }
+    DXGI_SWAP_CHAIN_DESC sd{};
+    const bool have_desc = SUCCEEDED(sc->GetDesc(&sd));
+    if (queue) {
+        HMODULE owner = nullptr;
+        std::wstring name;
+        const bool allow_self = !d3d12_self && system_function(slot_function(sc, 8), &owner, &name);
+        remember_d3d12_swapchain(sc, queue, allow_self);
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            log("[nr] Present layers: resolved swap chain %p (hwnd %p, %ux%u) -> queue %p via %s",
+                static_cast<void*>(sc), static_cast<void*>(have_desc ? sd.OutputWindow : nullptr),
+                have_desc ? sd.BufferDesc.Width : 0u, have_desc ? sd.BufferDesc.Height : 0u,
+                static_cast<void*>(queue), via ? via : "?");
+        }
+        return queue;
+    }
+    static std::atomic<void*> last_failed{nullptr};
+    if (last_failed.exchange(sc, std::memory_order_relaxed) != sc) {
+        log("[nr] Present layers: could not resolve D3D12 queue for swap chain %p (known=%d, self=%d, hwnd=%p, %ux%u)",
+            static_cast<void*>(sc), known_entry ? 1 : 0, d3d12_self ? 1 : 0,
+            static_cast<void*>(have_desc ? sd.OutputWindow : nullptr),
+            have_desc ? sd.BufferDesc.Width : 0u, have_desc ? sd.BufferDesc.Height : 0u);
+    }
+    return nullptr;
+}
+
 void game_present_before(IDXGISwapChain* sc) {
     if (g_vk_swap_active.load(std::memory_order_acquire)) return;
+    g_present.top_seen.fetch_add(1u, std::memory_order_relaxed);
     nr::pe::watchdog::game_beat();
     nr::pe::stats::game_present();
     fg_pacing_restart();
     ID3D12CommandQueue* queue = nullptr;
     ID3D11Device* d11 = nullptr;
-    bool d3d12_self = false, d3d11_seen = false;
+    bool known_entry = false, d3d12_self = false, d3d11_seen = false;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
         const auto it = g_game_swapchains.find(sc);
         if (it != g_game_swapchains.end()) {
+            known_entry = true;
             if (it->second) { queue = it->second; queue->AddRef(); }   // (fg_forget may let it go)
             else d3d12_self = true;
         }
@@ -3814,6 +3933,7 @@ void game_present_before(IDXGISwapChain* sc) {
     }
     if (!queue && d3d12_self) queue = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
     if (!queue && d3d11_seen) d11 = swapchain_get_device_checked<ID3D11Device>(sc);
+    if (!queue && !d11 && !d3d11_seen) queue = resolve_unknown_swapchain_queue(sc, known_entry, d3d12_self);
     struct Pin { ID3D12CommandQueue* q; ~Pin() { if (q) q->Release(); } } pin{queue};
     // NR_PRESENT_UNDER=1 (measurement only): leave the layers to NR Control's Present hook, under OptiScaler (and after
     // its frame generation), for comparing the two places
@@ -4271,6 +4391,32 @@ void on_present11(IDXGISwapChain* sc, ID3D11Device* device) {
     if (d11_present_due()) d11_present_layers(sc, device);
 }
 
+void remember_d3d12_swapchain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, bool allow_self_queue) {
+    if (!chain || !queue) return;
+    bool self_queue = false;
+    if (allow_self_queue) {
+        ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(chain);
+        self_queue = own && same_com_object(own, queue);
+        if (own) own->Release();
+    }
+    IUnknown* ident = nullptr;
+    if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&ident))) && ident) ident->Release();
+    IDXGISwapChain* const base = nr::pe::split::unwrap_d3d12_object(chain);
+    ID3D12CommandQueue* drop_q = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        g_game_swapchains11.erase(chain);
+        ID3D12CommandQueue*& slot = g_game_swapchains[chain];
+        drop_q = slot;
+        if (!self_queue) queue->AddRef();
+        slot = self_queue ? nullptr : queue;
+        erase_game_swap_meta_locked(chain);
+        if (g_game_swap_meta.size() >= 16) g_game_swap_meta.erase(g_game_swap_meta.begin());
+        g_game_swap_meta.push_back(GameSwapMeta{chain, base, ident});
+    }
+    if (drop_q) drop_q->Release();
+}
+
 void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     ID3D12CommandQueue* queue = nullptr;
     if (!device || !sc) return;
@@ -4286,6 +4432,7 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
             if (const auto it = g_game_swapchains.find(sc); it != g_game_swapchains.end()) {
                 drop_q = it->second;
                 g_game_swapchains.erase(it);
+                erase_game_swap_meta_locked(sc);
             }
             g_game_swapchains11.insert(sc);
         }
@@ -4295,6 +4442,10 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
             hooked = hook_slot(sc, 8, kDetourPresent);
             IDXGISwapChain1* sc1 = nullptr;
             if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+                if (static_cast<IDXGISwapChain*>(sc1) != sc) {
+                    std::lock_guard<std::mutex> guard(g_sc_lock);
+                    g_game_swapchains11.insert(sc1);
+                }
                 hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
                 sc1->Release();
             }
@@ -4305,6 +4456,7 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
                          : ", but its Present is not hooked (above)");
         return;
     }
+    struct QueuePin { ID3D12CommandQueue* q; ~QueuePin() { if (q) q->Release(); } } qpin{queue};
     {
         ID3D12Device* d = nullptr;
         if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&d))) && d) {
@@ -4316,19 +4468,10 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
         }
     }
     void* const queue_ptr = static_cast<void*>(queue);
-    ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
-    const bool self_queue = own && same_com_object(own, queue);
-    if (own) own->Release();
-    ID3D12CommandQueue* drop_q = nullptr;
-    {
-        std::lock_guard<std::mutex> guard(g_sc_lock);
-        g_game_swapchains11.erase(sc);
-        ID3D12CommandQueue*& slot = g_game_swapchains[sc];
-        drop_q = slot;
-        slot = self_queue ? nullptr : queue;
-    }
-    if (drop_q) drop_q->Release();
-    if (self_queue) queue->Release();
+    HMODULE sys_owner = nullptr;
+    std::wstring sys_name;
+    const bool is_sys = system_function(slot_function(sc, 8), &sys_owner, &sys_name);
+    remember_d3d12_swapchain(sc, queue, is_sys);
     {   // whose Present this is: a frame generator's (fg_library_name) or not; the game's newest chain decides
         void* fn = slot_function(sc, 8);   // (the class's own: the slot may lead to our detour)
         HMODULE owner = nullptr;
@@ -4350,6 +4493,12 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
         hooked = hook_slot(sc, 8, kDetourPresent);
         IDXGISwapChain1* sc1 = nullptr;
         if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+            if (static_cast<IDXGISwapChain*>(sc1) != sc) {
+                HMODULE o1 = nullptr;
+                std::wstring n1;
+                const bool sys1 = system_function(slot_function(sc1, 8), &o1, &n1);
+                remember_d3d12_swapchain(sc1, queue, sys1);
+            }
             hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
             sc1->Release();
         }
@@ -4358,8 +4507,8 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
         log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found via standalone DXGI; they run at "
             "DXGI Present", static_cast<void*>(sc), queue_ptr);
     else if (hooked)
-        log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found; they run at its Present, "
-            "before OptiScaler's", static_cast<void*>(sc), queue_ptr);
+        log("[nr] Present layers: Present hooks installed for the game's swap chain %p (queue %p)",
+            static_cast<void*>(sc), queue_ptr);
     else
         log("[nr] Present layers: the game's swap chain %p found, but its Present is not hooked (above)",
             static_cast<void*>(sc));
@@ -4457,6 +4606,7 @@ void fg_forget(void* context) {
         if (const auto sc = g_game_swapchains.find(it->second); sc != g_game_swapchains.end()) {
             if (sc->second) sc->second->Release();
             g_game_swapchains.erase(sc);
+            erase_game_swap_meta_locked(it->second);
         }
         g_fg_proxy.erase(it);
     }
@@ -4489,6 +4639,7 @@ bool adopt_fg_proxy(void* context, IUnknown* proxy, ID3D12CommandQueue* queue, c
             if (const auto it = g_game_swapchains.find(was); it != g_game_swapchains.end()) {
                 if (it->second) it->second->Release();
                 g_game_swapchains.erase(it);
+                erase_game_swap_meta_locked(was);
             }
         was = sc;
         g_fg_proxy_kind[context] = std::strcmp(who, "XeSS frame generation") == 0 ? 1 : std::strcmp(who, "FSR 3 frame generation") == 0 ? 4 : 2;
@@ -4520,7 +4671,11 @@ bool adopt_fg_proxy(void* context, IUnknown* proxy, ID3D12CommandQueue* queue, c
         ID3D12CommandQueue* drop = nullptr;
         {
             std::lock_guard<std::mutex> guard(g_sc_lock);
-            if (const auto it = g_game_swapchains.find(sc); it != g_game_swapchains.end()) { drop = it->second; g_game_swapchains.erase(it); }
+            if (const auto it = g_game_swapchains.find(sc); it != g_game_swapchains.end()) {
+                drop = it->second;
+                g_game_swapchains.erase(it);
+                erase_game_swap_meta_locked(sc);
+            }
             g_fg_proxy.erase(context);
             g_fg_proxy_kind.erase(context);
             fg_kinds_update();
@@ -5467,6 +5622,22 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     const uint64_t served = g_present.served_ms.load();
     const bool alive = !any_present || now_ms - g_present.wanted_since_ms < 1000 ||
                        (served >= g_present.wanted_since_ms && now_ms - served < 1000);
+    static bool said_no_present = false;
+    if (!alive && !said_no_present) {
+        const nr::control::Shared* ctrl = nr::pe::control::page();
+        log("[nr] Present layers: no Present reached the layers for a second "
+            "(top_seen=%llu, top_q=%llu, sys=%llu, entered=%llu, skip=0x%x, fg_active=%d, fg_held=%d, menu_seq=%u); "
+            "they are skipped without changing placement",
+            static_cast<unsigned long long>(g_present.top_seen.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_pacing.top_calls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_present.sys_calls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_present.presents),
+            g_present.skip_mask.load(std::memory_order_relaxed),
+            g_fg_proxy_active.load(std::memory_order_relaxed) ? 1 : 0,
+            g_fg_proxy_held.load(std::memory_order_relaxed) ? 1 : 0,
+            ctrl ? ctrl->menu_seq : 0u);
+    }
+    said_no_present = !alive;
     const bool at_present = alive && !g_present.unusable.load(), at_present_w2 = alive && !g_present.unusable_w2.load();
     bool present_wanted = false, present_takes = false;   // Present layers at all; some run at Present now
     for (const Layer& l : chain->layers) {
@@ -6557,6 +6728,14 @@ VKAPI_ATTR void VKAPI_CALL hk_get_queue2(VkDevice device, const VkDeviceQueueInf
     if (out && info && !is_internal_vk_device(device)) record_queue(device, *out, info->queueFamilyIndex);
 }
 
+HMODULE pin_vulkan_loader(HMODULE mod) {
+    HMODULE pinned = nullptr;
+    const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_PIN | (mod ? GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS : 0);
+    if (!GetModuleHandleExW(flags, mod ? reinterpret_cast<LPCWSTR>(mod) : L"vulkan-1.dll", &pinned))
+        log("[nr] vulkan-1.dll could not be pinned; its exports are not hooked");
+    return pinned;
+}
+
 void hook_device_creation(HMODULE mod) {
     // A Vulkan game has the Khronos loader in the process by now (it imports vulkan-1.dll); a D3D game does not, and it
     // is not loaded here (this runs under the loader lock, inside OptiScaler's DllMain).
@@ -6568,7 +6747,9 @@ void hook_device_creation(HMODULE mod) {
         return;
     }
     static std::atomic<bool> started{false};
-    if (started.exchange(true, std::memory_order_acq_rel)) return;
+    if (started.load(std::memory_order_acquire)) return;
+    m = pin_vulkan_loader(mod);
+    if (!m || started.exchange(true, std::memory_order_acq_rel)) return;
     g_enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
         reinterpret_cast<void*>(GetProcAddress(m, "vkEnumerateDeviceExtensionProperties")));
     g_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
@@ -7113,7 +7294,9 @@ void hook_present_beat(HMODULE mod) {
         return;
     }
     static std::atomic<bool> started{false};
-    if (started.exchange(true, std::memory_order_acq_rel)) return;
+    if (started.load(std::memory_order_acquire)) return;
+    m = pin_vulkan_loader(mod);
+    if (!m || started.exchange(true, std::memory_order_acq_rel)) return;
     hook_swapchains(m);
     void* fn = reinterpret_cast<void*>(GetProcAddress(m, "vkQueuePresentKHR"));
     if (!fn || MH_CreateHook(fn, reinterpret_cast<void*>(&hk_queue_present<0>), reinterpret_cast<void**>(&real_queue_present[0])) != MH_OK ||
