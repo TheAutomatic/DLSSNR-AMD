@@ -77,7 +77,8 @@ layout(set = 0, binding = 42) uniform texture2D DP6;
 // pass's Intensity and Style grade are applied here, pass after pass, as the network's post block does on its answer:
 // styles = 2 bits a pass, inten = the Intensity, for passes 1..3 and 4 and later (the session's pass_controls)
 layout(push_constant) uniform Push { uvec2 size, mbase, mgrid; vec2 mscale; uint mode, slot, n, flags; float k0, k1; uvec2 dbase, dgrid;
-                                     uint styles, pad0; vec4 inten; } pc;
+                                     uint styles, pad0; vec4 inten;
+                                     uint gflags; } pc;
 // pass k's answer from its input `base` and its network's own output `rgb` (fswin_t.comp's compose + grade)
 vec3 post(uint k, vec3 base, vec3 rgb) {
     if ((pc.flags & 2048u) == 0u) return rgb;
@@ -192,16 +193,17 @@ vec4 lvb(uint l, uint i, vec2 p, bool bil, vec4 wb) {
     const float sw = wb.x + wb.y + wb.z + wb.w;
     return sw > 1e-4 ? (a * wb.x + b * wb.y + cc * wb.z + d * wb.w) / sw * min(sw * 4.0, 1.0) : vec4(0.0);
 }
-// slot i's usable increments around p, filled from the coarsest level down; wl[l - 1]: level l's bilateral weights
-vec3 pull(uint i, vec2 p, bool bil, const vec4 wl[6]) {
-    const vec4 top0 = lvb(6u, i, p, false, vec4(0.0)), topd = bil ? lvb(6u, i, p, true, wl[5]) : top0;
-    const vec4 top = topd.a > 1e-4 ? topd : top0;   // (nothing at its depth even at the top: the plain mean)
-    vec3 e = top.a > 1e-4 ? top.rgb / top.a : vec3(0.0);
-    for (uint l = 5u; l >= 1u; --l) {
-        const vec4 m = lvb(l, i, p, bil, wl[l - 1u]);
-        e = m.rgb + (1.0 - m.a) * e;
-    }
-    return e;
+// slot i's usable increment around p, one level (gflags bits 1..3: NR_IL_FILL_L, 0 = the pyramid's end, 6).
+// The level's plain bilinear value; `bil` (NR_IL_PULL_BIL=1 with DFILL) weights its four texels by their mean
+// nearness instead. Where its coverage is short it fades to the slot's own moved increment (no black blotch).
+// One level is one ramp of that level's size: no level-to-level steps, so no square on leaves and grass.
+vec3 pull(uint i, vec2 p, bool bil, const vec4 wl[6], uint maxl, vec3 own) {
+    const vec4 t0 = lvb(maxl, i, p, false, vec4(0.0));
+    const vec4 td = bil ? lvb(maxl, i, p, true, wl[maxl - 1u]) : t0;
+    const vec4 t = td.a > 1e-4f ? td : t0;
+    const float cov = t.a;
+    if (cov <= 0.02f) return own;
+    return mix(own, t.rgb / cov, smoothstep(0.02f, 0.25f, cov));
 }
 // the motion field's change over the move d around motion texel c (its gradient from 2 texels either side, in pixels here)
 vec2 grad_v(ivec2 c, vec2 d) {
@@ -289,18 +291,26 @@ void body(uvec2 px) {
         // neighbours' (the room around a hole, not what was in front of it); then the slot's input as in mode 0
         const float trust = imageLoad(Trust, ip).r;
         if (trust >= 1.0) return;   // (all used: mode 0's input and increments stand)
-        const bool bil = (pc.flags & 67108864u) != 0u;
+        // (gflags 65536: NR_IL_PULL_BIL=0, the default, uses the level's plain bilinear mean; 1 also DFILL's
+        //  depth bilateral weights)
+        const bool bil = (pc.flags & 67108864u) != 0u && (pc.gflags & 65536u) != 0u;
         vec4 wl[6];
         if (bil) {
             const float near = imageLoad(DepthCur, ip).r;
             for (uint l = 1u; l <= 6u; ++l) wl[l - 1u] = lvw(l, vec2(px) + 0.5, near);
         }
+        // NR_IL_FILL_L (gflags bits 1..3: 1..6, 0 the pyramid's own end)
+        const uint fl = (pc.gflags >> 1u) & 7u;
+        const uint maxl = fl == 0u ? 6u : min(fl, 6u);
         const bool keep = (pc.flags & 268435456u) != 0u;
         vec3 z = keep ? imageLoad(Proxy, ip).rgb : imageLoad(Base, ip).rgb;
         for (uint i = 0u; i < pc.n; ++i) {
-            const vec3 v = mix(pull(i, vec2(px) + 0.5, bil, wl), ld(i, ip), trust);
+            const vec3 own = ld(i, ip);
+            const vec3 v = mix(pull(i, vec2(px) + 0.5, bil, wl, maxl, own), own, trust);
             st(i, ip, v);
-            if (i < pc.slot) z = post(i, z, z + v);
+            // (gflags 16: NR_IL_FILL_INPUT=0 keeps the network's input on the slots' own moved increments; the
+            //  default is the fill, which is what the tests showed keeps the old slots' ghost out of the answer)
+            if (i < pc.slot) z = post(i, z, z + ((pc.gflags & 16u) != 0u ? own : v));
         }
         if (keep) imageStore(Base, ip, vec4(clamp(z, 0.0, 1.0), imageLoad(Proxy, ip).a));
         else imageStore(Proxy, ip, vec4(clamp(z, 0.0, 1.0), imageLoad(Base, ip).a));
