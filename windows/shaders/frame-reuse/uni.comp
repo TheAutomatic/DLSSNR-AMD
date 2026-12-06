@@ -1,0 +1,895 @@
+#version 460
+// Frame reuse, unidirectional (no picture delay): frame d shows its own colour plus a REAL edit of the network's newest
+// finished answers (its network split over the N frames after it), carried along the game's vectors at full strength.
+// Per pixel a source is chosen - the newest answer moved, the older one moved, or the answer in place (a HUD that stays) -
+// and the input mismatch only CHOOSES between them; it never scales the edit. A pixel without a source (outside the
+// frame, another surface, an outline's context, a source that showed something else - HUD text over the world, another
+// object, the other layer - the screen's HUD vs the world) takes the real edits of this frame's neighbours of the same colour
+// and depth (a joint fill), a push-pull from its own depth or farther beyond them. One shader, modes (push constant `mode`):
+//   0  the running composed fields of the anchors (c: the banks stepped, bit per bank; a / b their read / write slots,
+//      8 bits a bank; d: a bank's first step, bit per bank; flags = 1 + the bank whose field is also written in UV form
+//      for the network - its vectors back to the frame N before - else 0): where each motion texel of this frame lies in
+//      an anchor frame (pixels), one step on from the field of the frame before (mode 9's vector, then the earlier field
+//      at the texel it lands on); beside it the field's VALIDITY, chained the same way: the step's depth consistency (this
+//      texel's nearness against the range of the frame before's 3 x 3 where it lands, 5..20 %) times "not hidden" (no
+//      nearer surface of this frame landed on that texel: mode 9's splat), times the earlier validity there
+//   8  the splat cleared; 9 the splat: every motion texel's 3 x 3 nearest-depth vector (kept for modes 0 and 10) and its
+//      nearness scattered onto the texel it lands on in the frame before (the nearest wins) - which surface the frame
+//      before showed there, as this frame's surfaces moved
+//  10  the screen layer (HUD), running: a pixel that keeps its value (3 codes) while textured (gradient >= 24) and the
+//      world moves under it (> 1 px at 1080p), 0.6 / 0.4 running, counted from 0.7 .. 0.85 (about three frames in a row);
+//      the gradient kept for mode 3; 11 / 12 its 5 x 5 and 13 x 13 maximum (rows, then columns)
+//  14  the joint fill: a pixel without a full source takes the real edits of this frame's valid neighbours (rings 2 .. 128 px
+//      at 1080p, 8 directions) weighted by their validity, colour (8 codes), log nearness (0.07) and distance (64 px)
+//   1  outline context classes of a depth image (rings 2..64 px at 720p, 8 directions: the nearest ring reaching a
+//      surface > 5 % nearer; 6 = none)
+//   2  a finished answer's edit (answer - its input) in its bank
+//   3  the carry: per pixel the chosen source's edit (Catmull-Rom) and its validity (the field's chained validity, outline
+//      context, occluded source, the same layer - screen or world - at the pixel and at its source, stay test on the
+//      screen layer only), the older answer where it fits better or
+//      where the newest has no source; plus log nearness and "uncovered by a move"; then level 2 of the push-pull (12
+//      limits stacked)
+//   4  the frame's log-nearness quantiles j / 12 (the fill's donor limits; one workgroup; before the carry)
+//   6  push-pull level l -> l + 1; 7 the pull at level l (levels 2 .. top hold the 12 buckets until pulled: the pull
+//      sums them up to each limit)
+//   13 the shown frame: the carried edit where it has a source, the fill elsewhere (mode 14's joint fill, the push-pull -
+//      level 1 in shared memory - beyond it)
+// Built per group (UNI_GROUP, one program each - only its own bindings: the D3D12 route's descriptor slot):
+//   0 field (modes 0, 8, 9), 1 context (1), 2 edit (2), 3 carry (3), 4 fill (6, 7), 5 the shown frame (13), 6 quantiles (4),
+//   7 screen layer (10, 11, 12), 8 joint fill (14)
+#ifndef UNI_GROUP
+#define UNI_GROUP 5
+#endif
+#define G(x) (UNI_GROUP==(x))
+#if G(3)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#if G(3)
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+layout(local_size_x=16,local_size_y=16) in;
+#if G(3)||G(5)||G(7)||G(8)||G(9)
+layout(binding=0) uniform sampler2D Current;
+#endif
+#if G(2)||G(3)
+layout(binding=1) uniform sampler2D Anchor0;
+#endif
+#if G(2)||G(3)
+layout(binding=2) uniform sampler2D Anchor1;
+#endif
+#if G(2)||G(3)
+layout(binding=3) uniform sampler2D Anchor2;
+#endif
+#if G(3)
+layout(binding=4) uniform sampler2D Edit0;
+#endif
+#if G(3)
+layout(binding=5) uniform sampler2D Edit1;
+#endif
+#if G(3)
+layout(binding=6) uniform sampler2D Edit2;
+#endif
+#if G(2)
+layout(binding=7,rgba16f) uniform writeonly image2D EditW0;
+#endif
+#if G(2)
+layout(binding=8,rgba16f) uniform writeonly image2D EditW1;
+#endif
+#if G(2)
+layout(binding=9,rgba16f) uniform writeonly image2D EditW2;
+#endif
+#if G(2)
+layout(binding=10) uniform sampler2D Rendered;
+#endif
+#if G(0)
+layout(binding=11) uniform sampler2D Motion;
+#endif
+#if G(0)||G(1)||G(3)||G(6)||G(9)
+layout(binding=12) uniform sampler2D Depth;
+#endif
+#if G(1)||G(3)
+layout(binding=13) uniform sampler2D ADepth0;
+#endif
+#if G(1)||G(3)
+layout(binding=14) uniform sampler2D ADepth1;
+#endif
+#if G(1)||G(3)
+layout(binding=15) uniform sampler2D ADepth2;
+#endif
+#if G(1)||G(3)
+layout(binding=16,r8) uniform image2D CtxNow;
+#endif
+#if G(1)||G(3)
+layout(binding=17,r8) uniform image2D Ctx0;
+#endif
+#if G(1)||G(3)
+layout(binding=18,r8) uniform image2D Ctx1;
+#endif
+#if G(1)||G(3)
+layout(binding=19,r8) uniform image2D Ctx2;
+#endif
+#if G(0)||G(3)
+layout(binding=20,rg32f) uniform image2D Field0;
+#endif
+#if G(0)||G(3)
+layout(binding=21,rg32f) uniform image2D Field1;
+#endif
+#if G(0)||G(3)
+layout(binding=22,rg32f) uniform image2D Field2;
+#endif
+#if G(0)||G(3)
+layout(binding=23,rg32f) uniform image2D Field3;
+#endif
+#if G(0)||G(3)
+layout(binding=24,rg32f) uniform image2D Field4;
+#endif
+#if G(0)||G(3)
+layout(binding=25,rg32f) uniform image2D Field5;
+#endif
+#if G(0)
+layout(binding=26,rg32f) uniform writeonly image2D NetUV;
+#endif
+#if G(3)||G(5)
+layout(binding=27,rgba16f) uniform image2D Carry;
+#endif
+#if G(3)||G(5)
+layout(binding=28,rg16f) uniform image2D Aux;
+#endif
+#if G(3)||G(5)||G(6)
+layout(binding=29,r32f) uniform image2D Thr;
+#endif
+#if G(3)||G(4)||G(5)
+layout(binding=30,rgba16f) uniform image2D Lev2;
+#endif
+#if G(4)
+layout(binding=31,rgba16f) uniform image2D Lev3;
+#endif
+#if G(4)
+layout(binding=32,rgba16f) uniform image2D Lev4;
+#endif
+#if G(4)
+layout(binding=33,rgba16f) uniform image2D Lev5;
+#endif
+#if G(4)
+layout(binding=34,rgba16f) uniform image2D Lev6;
+#endif
+#if G(4)
+layout(binding=35,rgba16f) uniform image2D Lev7;
+#endif
+#if G(4)
+layout(binding=36,rgba16f) uniform image2D Lev8;
+#endif
+#if G(5)
+#ifdef UNORM16_OUTPUT
+layout(binding=37,rgba16) uniform writeonly image2D Out;
+#else
+layout(binding=37,rgba16f) uniform writeonly image2D Out;
+#endif
+#endif
+#if G(0)
+layout(binding=38) uniform sampler2D DepthPrev;   // the frame before's depth (the guides' copy)
+layout(binding=39,r32ui) uniform uimage2D Splat;
+#endif
+#if G(0)||G(7)||G(9)
+layout(binding=40,rg32f) uniform image2D UMv;      // this frame's 3 x 3 nearest-depth vectors (pixels), mode 9
+#endif
+#if G(0)||G(3)
+layout(binding=41,r8) uniform image2D FieldV0;
+layout(binding=42,r8) uniform image2D FieldV1;
+layout(binding=43,r8) uniform image2D FieldV2;
+layout(binding=44,r8) uniform image2D FieldV3;
+layout(binding=45,r8) uniform image2D FieldV4;
+layout(binding=46,r8) uniform image2D FieldV5;
+#endif
+#if G(7)
+layout(binding=47) uniform sampler2D Prev;        // the frame before's colour
+layout(binding=48,rg16f) uniform image2D Raw;      // the screen layer's running value, its threshold
+layout(binding=49,r16f) uniform writeonly image2D GradW;
+layout(binding=50,rg16f) uniform image2D Tmp;
+layout(binding=51,rg8) uniform writeonly image2D ScreenW;
+#endif
+#if G(3)
+layout(binding=52) uniform sampler2D ScreenS;     // this frame's screen layer (5 x 5, 13 x 13)
+layout(binding=53) uniform sampler2D ScrA0;       // the anchors' (their frames')
+layout(binding=54) uniform sampler2D ScrA1;
+layout(binding=55) uniform sampler2D ScrA2;
+// (binding 56, this frame's gradient for the carry: in the low-pass image's alpha - Low, binding 60)
+#endif
+#if G(8)
+layout(binding=57) uniform sampler2D CarryS;
+layout(binding=58) uniform sampler2D AuxS;
+#endif
+#if G(5)||G(8)
+layout(binding=59,rgba16f) uniform image2D JFill;
+#endif
+#if G(3)||G(7)
+// the structural low-pass ([1 2 2 2 1] / 8 squared, edges clamped): rows [0, H) this frame's, [(1 + b) H, (2 + b) H) answer b's
+// (its frame's) - mode 10 writes them, the carry (mode 3) reads them
+layout(binding=60,rgba8) uniform image2D Low;
+#endif
+#if G(9)
+// (mode 15, unsplit's display) the rebuilt picture (mode 13's), the final one, the frame before's colour, the shown edit's history
+layout(binding=47) uniform sampler2D Prev;
+#ifdef UNORM16_OUTPUT
+layout(binding=37,rgba16) uniform readonly image2D Rebuilt;
+layout(binding=63,rgba16) uniform writeonly image2D Fin;
+#else
+layout(binding=37,rgba16f) uniform readonly image2D Rebuilt;
+layout(binding=63,rgba16f) uniform writeonly image2D Fin;
+#endif
+layout(binding=61,rgba16f) uniform image2D HistA;   // the shown edit (rgb) + nearness (a); flag 16: B is this frame's
+layout(binding=62,rgba16f) uniform image2D HistB;
+shared vec3 sI[400],sE[400],sH[400];shared float sZ[400],sHZ[400];
+#endif
+layout(push_constant) uniform Push {
+    uvec2 size, mgrid, dgrid;
+    uint mode, inverted;
+    uint a, b, c, d;          // mode-specific (banks, field slots, level)
+    uint flags;
+    uint age_new, age_old;
+    uint levels;              // the push-pull's top level (7, 8 above 2000 px wide)
+    // (a dynamic resolution) sizes as w | h << 16, 0 = this frame's (pc.size): g0.x the frame before's, g0.y the images'
+    // capacity, g1.x / g1.y / s0 bank 0 / 1 / 2's frame (the answer's)
+    uvec2 g0, g1;
+    uint s0, s1;              // (s1 unused)
+} pc;
+const int kLimits=12;
+
+float nearness(float z) {return pc.inverted!=0u?z:1.0-z;}
+uvec2 usz(uint v) {return v==0u?pc.size:uvec2(v&0xFFFFu,v>>16u);}
+uvec2 cap_size() {return usz(pc.g0.y);}
+uvec2 prev_size() {return usz(pc.g0.x);}
+uvec2 bank_size(uint b) {return usz(b==0u?pc.g1.x:b==1u?pc.g1.y:pc.s0);}
+// a bank read as the production does: its frame and the images all this frame's size
+bool bank_plain(uint b) {return all(equal(bank_size(b),pc.size))&&all(equal(cap_size(),pc.size));}
+// a pixel of this frame -> the bank frame's pixel (nearest), and a position -> its position there
+ivec2 bank_px(uint b,ivec2 p) {uvec2 s=bank_size(b);return clamp(ivec2((vec2(p)+.5)*vec2(s)/vec2(pc.size)),ivec2(0),ivec2(s)-1);}
+vec2 bank_q(uint b,vec2 q) {return q*vec2(bank_size(b))/vec2(pc.size);}
+// the uv of an image at the capacity for a position of the bank's frame, clamped to that frame's edge
+vec2 bank_uv(uint b,vec2 qa) {uvec2 s=bank_size(b);return clamp(qa,vec2(.5),vec2(s)-.5)/vec2(cap_size());}
+ivec2 mtex(vec2 q) {return clamp(ivec2(floor(q*vec2(pc.mgrid)/vec2(pc.size))),ivec2(0),ivec2(pc.mgrid)-1);}
+ivec2 dtex(vec2 q) {return clamp(ivec2(floor(q*vec2(pc.dgrid)/vec2(pc.size))),ivec2(0),ivec2(pc.dgrid)-1);}
+#if G(1)||G(3)
+float adepth(uint bank,ivec2 t) {
+    return nearness(bank==0u?texelFetch(ADepth0,t,0).r:bank==1u?texelFetch(ADepth1,t,0).r:texelFetch(ADepth2,t,0).r);
+}
+#endif
+#if G(3)
+vec3 anchor_at(uint bank,vec2 q) {vec2 uv=bank_plain(bank)?q/vec2(pc.size):bank_uv(bank,bank_q(bank,q));
+    return (bank==0u?textureLod(Anchor0,uv,0):bank==1u?textureLod(Anchor1,uv,0):textureLod(Anchor2,uv,0)).rgb;}
+#endif
+#if G(2)||G(3)
+vec3 anchor_px(uint bank,ivec2 p) {if(!bank_plain(bank))p=bank_px(bank,p);
+    return (bank==0u?texelFetch(Anchor0,p,0):bank==1u?texelFetch(Anchor1,p,0):texelFetch(Anchor2,p,0)).rgb;}
+#endif
+#if G(3)
+vec3 edit_px(uint bank,ivec2 p) {if(!bank_plain(bank))p=bank_px(bank,p);
+    return (bank==0u?texelFetch(Edit0,p,0):bank==1u?texelFetch(Edit1,p,0):texelFetch(Edit2,p,0)).rgb;}
+vec3 edit_at(uint bank,vec2 uv) {
+    return (bank==0u?textureLod(Edit0,uv,0):bank==1u?textureLod(Edit1,uv,0):textureLod(Edit2,uv,0)).rgb;}
+// the edit at q, Catmull-Rom (4 x 4 texels, edges clamped): bilinear would soften a moved edit's detail - sharp when
+// still, softer in motion. Nine bilinear reads: the middle two texels of each axis in one read at their weights' ratio.
+vec3 edit_cubic(uint bank,vec2 q) {
+    const bool plain=bank_plain(bank);
+    if(!plain)q=bank_q(bank,q);   // (the bank's frame's pixels)
+    vec2 x=q-.5;vec2 f=floor(x);vec2 t=x-f;
+    vec2 w0=((-.5*t+1.)*t-.5)*t,w1=(1.5*t-2.5)*t*t+1.,w2=((-1.5*t+2.)*t+.5)*t,w3=(.5*t-.5)*t*t;
+    vec2 w12=w1+w2,s=1./vec2(plain?pc.size:cap_size());
+    vec2 c0=(f-.5)*s,c12=(f+.5+w2/w12)*s,c3=(f+2.5)*s;   // (texel centres: f - 1, between f and f + 1, f + 2)
+    if(!plain) {   // (inside the bank's frame: the image beyond it holds nothing of it)
+        vec2 lo=.5*s,hi=(vec2(bank_size(bank))-.5)*s;
+        c0=clamp(c0,lo,hi);c12=clamp(c12,lo,hi);c3=clamp(c3,lo,hi);
+    }
+    return (edit_at(bank,vec2(c0.x,c0.y))*w0.x+edit_at(bank,vec2(c12.x,c0.y))*w12.x+edit_at(bank,vec2(c3.x,c0.y))*w3.x)*w0.y
+          +(edit_at(bank,vec2(c0.x,c12.y))*w0.x+edit_at(bank,vec2(c12.x,c12.y))*w12.x+edit_at(bank,vec2(c3.x,c12.y))*w3.x)*w12.y
+          +(edit_at(bank,vec2(c0.x,c3.y))*w0.x+edit_at(bank,vec2(c12.x,c3.y))*w12.x+edit_at(bank,vec2(c3.x,c3.y))*w3.x)*w3.y;
+}
+#endif
+#if G(3)||G(5)||G(6)
+float thr(int j) {return imageLoad(Thr,ivec2(j,0)).r;}
+#endif
+#if G(0)||G(3)
+vec2 field_load(uint i,ivec2 t) {
+    return (i==0u?imageLoad(Field0,t):i==1u?imageLoad(Field1,t):i==2u?imageLoad(Field2,t):
+            i==3u?imageLoad(Field3,t):i==4u?imageLoad(Field4,t):imageLoad(Field5,t)).rg;
+}
+#endif
+#if G(0)
+void field_store(uint i,ivec2 t,vec2 v) {
+    vec4 x=vec4(v,0,0);
+    if(i==0u)imageStore(Field0,t,x);else if(i==1u)imageStore(Field1,t,x);else if(i==2u)imageStore(Field2,t,x);
+    else if(i==3u)imageStore(Field3,t,x);else if(i==4u)imageStore(Field4,t,x);else imageStore(Field5,t,x);
+}
+#endif
+#if G(0)||G(3)
+float fieldv_load(uint i,ivec2 t) {
+    return (i==0u?imageLoad(FieldV0,t):i==1u?imageLoad(FieldV1,t):i==2u?imageLoad(FieldV2,t):
+            i==3u?imageLoad(FieldV3,t):i==4u?imageLoad(FieldV4,t):imageLoad(FieldV5,t)).r;
+}
+#endif
+#if G(0)
+void fieldv_store(uint i,ivec2 t,float v) {
+    vec4 x=vec4(v);
+    if(i==0u)imageStore(FieldV0,t,x);else if(i==1u)imageStore(FieldV1,t,x);else if(i==2u)imageStore(FieldV2,t,x);
+    else if(i==3u)imageStore(FieldV3,t,x);else if(i==4u)imageStore(FieldV4,t,x);else imageStore(FieldV5,t,x);
+}
+// a depth texel's nearness, this frame's / the frame before's (edges clamped)
+float dnear(ivec2 t) {return nearness(texelFetch(Depth,clamp(t,ivec2(0),ivec2(pc.dgrid)-1),0).r);}
+float dnear_prev(ivec2 t) {return nearness(texelFetch(DepthPrev,clamp(t,ivec2(0),ivec2(pc.dgrid)-1),0).r);}
+#endif
+#if G(3)
+float ctx(uint which,ivec2 t) {   // 0 this frame, 1 + bank an anchor's
+    float v=which==0u?imageLoad(CtxNow,t).r:which==1u?imageLoad(Ctx0,t).r:which==2u?imageLoad(Ctx1,t).r:imageLoad(Ctx2,t).r;
+    return floor(v*255.0+.5);
+}
+#endif
+uvec2 level_size(uint l) {uvec2 s=pc.size;for(uint k=0u;k<l;++k)s=(s+1u)/2u;return s;}
+#if G(4)||G(5)
+vec4 lev_load(uint l,ivec2 t) {
+#if G(4)
+    return l==2u?imageLoad(Lev2,t):l==3u?imageLoad(Lev3,t):l==4u?imageLoad(Lev4,t):l==5u?imageLoad(Lev5,t):
+           l==6u?imageLoad(Lev6,t):l==7u?imageLoad(Lev7,t):imageLoad(Lev8,t);
+#else
+    return imageLoad(Lev2,t);
+#endif
+}
+// F.interpolate(bilinear, align_corners false) of limit j's layer of level l at a texel of a grid `dst` wide
+vec4 lev_up(uint l,int j,vec2 dst_px,uvec2 dst) {
+    uvec2 s=level_size(l);vec2 src=(dst_px+.5)*vec2(s)/vec2(dst)-.5;
+    vec2 f=floor(src);vec2 w=src-f;ivec2 i0=ivec2(f);
+    ivec2 lo=ivec2(0),hi=ivec2(s)-1;
+    ivec2 a=clamp(i0,lo,hi),b=clamp(i0+1,lo,hi);int off=j*int(s.y);
+    vec4 v00=lev_load(l,ivec2(a.x,a.y+off)),v10=lev_load(l,ivec2(b.x,a.y+off));
+    vec4 v01=lev_load(l,ivec2(a.x,b.y+off)),v11=lev_load(l,ivec2(b.x,b.y+off));
+    return mix(mix(v00,v10,w.x),mix(v01,v11,w.x),w.y);
+}
+#endif
+#if G(4)
+void lev_store(uint l,ivec2 t,vec4 v) {
+    if(l==2u)imageStore(Lev2,t,v);else if(l==3u)imageStore(Lev3,t,v);else if(l==4u)imageStore(Lev4,t,v);
+    else if(l==5u)imageStore(Lev5,t,v);else if(l==6u)imageStore(Lev6,t,v);else if(l==7u)imageStore(Lev7,t,v);
+    else imageStore(Lev8,t,v);
+}
+#endif
+float maxc(vec3 v) {return max(v.r,max(v.g,v.b));}
+
+#if G(3)
+// the structural low-pass (mode 10's) of a layer (0 this frame, 1 + bank an answer's frame) at a pixel, and at any q (bilinear
+// between pixel centres, edges clamped); alpha: the frame's gradient (codes / 255)
+// (rows of layer k from k x the capacity's height; a bank's layer holds its frame at that frame's size)
+vec4 low_px(uint layer,ivec2 p) {return imageLoad(Low,ivec2(p.x,p.y+int(layer*cap_size().y)));}
+vec4 low_at(uint layer,vec2 q) {
+    ivec2 hi=ivec2(pc.size)-1;
+    if(layer>0u && !bank_plain(layer-1u)){q=bank_q(layer-1u,q);hi=ivec2(bank_size(layer-1u))-1;}
+    vec2 x=q-.5;vec2 f=floor(x);vec2 t=x-f;
+    ivec2 a=clamp(ivec2(f),ivec2(0),hi),b=clamp(ivec2(f)+1,ivec2(0),hi);
+    return mix(mix(low_px(layer,a),low_px(layer,ivec2(b.x,a.y)),t.x),mix(low_px(layer,ivec2(a.x,b.y)),low_px(layer,b),t.x),t.y);
+}
+vec3 anchor_low(uint bank,vec2 q) {return low_at(1u+bank,q).rgb;}
+vec3 anchor_low_px(uint bank,ivec2 p) {return low_px(1u+bank,bank_plain(bank)?p:bank_px(bank,p)).rgb;}
+vec3 current_low(ivec2 p) {return low_px(0u,p).rgb;}
+// an anchor frame's screen layer (5 x 5) at q
+float scr_at(uint bank,vec2 q) {vec2 uv=bank_plain(bank)?q/vec2(pc.size):bank_uv(bank,bank_q(bank,q));
+    return (bank==0u?textureLod(ScrA0,uv,0):bank==1u?textureLod(ScrA1,uv,0):textureLod(ScrA2,uv,0)).r;}
+// mode 3's carry of one answer (bank, field slot, age): its edit at this pixel (Catmull-Rom), the source's validity
+// (inside, the field's chained validity, outline context, not an occluded source, the same layer - screen or world - at the
+// pixel and at its source; 1 in place), the input mismatch at the source (codes: chooses between answers, never scales the
+// edit) and `src_n` its source's nearness there
+void carry(uint bank,uint slot,uint age,ivec2 p,vec3 I,float n_now,float grad,inout vec3 low_now,inout bool have_low,
+           out vec3 E,out float tr,out float mis,out float src_n) {
+    vec2 P=vec2(p)+.5;
+    vec2 q=age==0u?P:P+field_load(slot,mtex(P));   // (age 0: the network ran whole on this frame)
+    bool inside=all(greaterThanEqual(q,vec2(0)))&&all(lessThan(q,vec2(pc.size)));
+    src_n=adepth(bank,dtex(q));
+    tr=inside?(age==0u?1.:fieldv_load(slot,mtex(P))):0.;
+    E=edit_cubic(bank,q);
+    if((pc.flags&2u)!=0u) {   // the outline context (wide), faded out from 60 to 80 px a frame of motion at 720p
+        float dcl=ctx(0u,dtex(P))-ctx(1u+bank,dtex(q));
+        float wc=dcl<=1.?1.:dcl<=2.?.3:.05;
+        float sp=length(q-P)*(720./float(pc.size.y));
+        float fade=clamp((sp/float(max(age,1u))-60.)/20.,0.,1.);
+        tr*=wc+(1.-wc)*fade;
+    }
+    mis=maxc(abs(anchor_at(bank,q)-I))*255.;
+    vec3 alq=vec3(0);bool have_alq=false;   // (the anchor's low-pass at the source: read once)
+    if(mis>12.) {   // an occluded source (it showed something else): the structural mismatch over 12 .. 24 codes - the
+        // low-passes' difference (at most the pixel's own) or the pixel difference over the local gradient
+        if(!have_low){low_now=current_low(p);have_low=true;}
+        alq=anchor_low(bank,q);have_alq=true;
+        float sm=max(min(mis,maxc(abs(alq-low_now))*255.),mis/(1.+.12*grad));
+        tr*=1.-clamp((sm-12.)/12.,0.,1.);
+    }
+    if(length(q-P)>2.*float(pc.size.x)/1920.) {   // moved: the pixel and its source on the same layer (the screen's HUD or the
+        // world): a textured pixel that stays in place over the anchor's frame (its low-passes within 4..8 codes) - here
+        // and at the source -, and the running screen layer of this frame here against the anchor frame's there
+        if(!have_low){low_now=current_low(p);have_low=true;}
+        if(!have_alq)alq=anchor_low(bank,q);
+        float sc=(1.-clamp((maxc(abs(anchor_low_px(bank,p)-low_now))*255.-4.)/4.,0.,1.))*clamp((grad-8.)/8.,0.,1.);
+        vec4 lq=low_at(0u,q);   // (this frame's low-pass and gradient at the source)
+        float ss=(1.-clamp((maxc(abs(alq-lq.rgb))*255.-4.)/4.,0.,1.))*clamp((lq.a*255.-8.)/8.,0.,1.);
+        tr*=1.-abs(sc-ss);
+        tr*=1.-clamp(abs(texelFetch(ScreenS,p,0).r-scr_at(bank,q)),0.,1.);
+    }
+    // the answer in place where it fits clearly better - only on the screen layer (a HUD): a world surface of the same
+    // colour (a hand passing over a wall) would take another object's edit
+    float stay=maxc(abs(anchor_px(bank,p)-I))*255.;
+    if(stay<=6.&&stay+2.<mis&&length(q-P)>.5&&texelFetch(ScreenS,p,0).g>.5){E=edit_px(bank,p);tr=1.;mis=stay;}
+}
+#endif
+
+#if G(6)
+shared float sh_v[256];
+shared float sh_w[256];
+shared uint hist[4096];
+shared uint chunk[256];      // the histogram's 16-bin chunks, then their inclusive prefix
+shared float qmin,qmax;
+float sample_ln(uint i) {   // the i-th of every 97th pixel of the frame (row-major), its log nearness
+    uint idx=i*97u;vec2 P=vec2(float(idx%pc.size.x),float(idx/pc.size.x))+.5;
+    return log(max(nearness(texelFetch(Depth,dtex(P),0).r),1e-7));
+}
+#endif
+#if G(3)
+// the tile's pixel of an invocation: Morton order (4 consecutive invocations 2 x 2 pixels, 16 4 x 4, 64 8 x 8)
+ivec2 morton(uint l) {
+    return ivec2(int((l&1u)|((l>>1)&2u)|((l>>2)&4u)|((l>>3)&8u)),int(((l>>1)&1u)|((l>>2)&2u)|((l>>3)&4u)|((l>>4)&8u)));
+}
+#endif
+#if G(5)
+shared vec4 tile[11*11*12];
+shared uint s_need;          // the limits the tile's filled pixels read
+#endif
+
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+#if G(0)
+    if(pc.mode==8u) {   // the splat cleared
+        if(any(greaterThanEqual(p,ivec2(pc.mgrid))))return;
+        imageStore(Splat,p,uvec4(0));
+        return;
+    }
+    if(pc.mode==9u) {   // this texel's vector (3 x 3 nearest depth) kept; its nearness onto the texel it lands on (the nearest wins)
+        if(any(greaterThanEqual(p,ivec2(pc.mgrid))))return;
+        float best=-1e30;ivec2 bt=p;
+        for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+            ivec2 t=clamp(p+ivec2(dx,dy),ivec2(0),ivec2(pc.mgrid)-1);
+            float n=nearness(texelFetch(Depth,dtex((vec2(t)+.5)*vec2(pc.size)/vec2(pc.mgrid)),0).r);
+            if(n>best){best=n;bt=t;}
+        }
+        vec2 v=texelFetch(Motion,bt,0).rg*vec2(pc.size);
+        imageStore(UMv,p,vec4(v,0,0));
+        vec2 c=(vec2(p)+.5)*vec2(pc.size)/vec2(pc.mgrid);
+        float n=max(nearness(texelFetch(Depth,dtex(c),0).r),0.);
+        imageAtomicMax(Splat,mtex(c+v),floatBitsToUint(n));
+        return;
+    }
+    if(pc.mode==0u) {
+        if(any(greaterThanEqual(p,ivec2(pc.mgrid))))return;
+        vec2 v=imageLoad(UMv,p).rg;
+        vec2 c=(vec2(p)+.5)*vec2(pc.size)/vec2(pc.mgrid);
+        ivec2 at=mtex(c+v);
+        // the step's validity: this texel's nearness within the range of the frame before's 3 x 3 where it lands (5..20 %
+        // outside it: another surface), and not hidden then (a surface of this frame nearer than 1 % + half this texel's own
+        // 3 x 3 range landed on that texel: it covered this one in the frame before) - both only where it lands inside
+        float st=1.;
+        {
+            bool ins=all(greaterThanEqual(c+v,vec2(0)))&&all(lessThan(c+v,vec2(pc.size)));
+            ivec2 dt=dtex(c),dl=dtex((vec2(at)+.5)*vec2(pc.size)/vec2(pc.mgrid));
+            float nt=dnear(dt),lo=1e30,hi=-1e30,clo=1e30,chi=-1e30;
+            for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+                ivec2 o=ivec2(dx,dy);
+                if(all(greaterThanEqual(dl+o,ivec2(0)))&&all(lessThan(dl+o,ivec2(pc.dgrid)))){float x=dnear_prev(dl+o);lo=min(lo,x);hi=max(hi,x);}
+                if(all(greaterThanEqual(dt+o,ivec2(0)))&&all(lessThan(dt+o,ivec2(pc.dgrid)))){float x=dnear(dt+o);clo=min(clo,x);chi=max(chi,x);}
+            }
+            if(ins) {
+                float r=(max(lo-nt,0.)+max(nt-hi,0.))/max(nt,1e-6);
+                st=1.-clamp((r-.05)/.15,0.,1.);
+                float win=uintBitsToFloat(imageLoad(Splat,at).r),tol=.01*nt+.5*(chi-clo);
+                st*=1.-clamp((win-nt-tol)/max(tol,1e-9),0.,1.);
+            }
+        }
+        for(uint i=0u;i<3u;++i) if(((pc.c>>i)&1u)!=0u) {
+            uint rd=(pc.a>>(8u*i))&255u,wr=(pc.b>>(8u*i))&255u;
+            bool first=((pc.d>>i)&1u)!=0u;
+            vec2 Fp=first?vec2(0):field_load(rd,at);
+            if(!first && pc.g0.x!=0u)Fp*=vec2(pc.size)/vec2(prev_size());   // (the frame before at another size)
+            vec2 F=v+Fp;
+            field_store(wr,p,F);
+            fieldv_store(wr,p,(first?1.:fieldv_load(rd,at))*st);
+            if(pc.flags==i+1u)imageStore(NetUV,p,vec4(F/vec2(pc.size),0,0));
+        }
+        return;
+    }
+#endif
+#if G(1)
+    if(pc.mode==1u) {   // context: a = source (0 this frame's depth, 1 + bank), b = target (0 this frame, 1 + bank)
+        if(any(greaterThanEqual(p,ivec2(pc.dgrid))))return;
+        float u=float(pc.dgrid.y)/720.;
+        #define DZ(t) (pc.a==0u?texelFetch(Depth,t,0).r:pc.a==1u?texelFetch(ADepth0,t,0).r:pc.a==2u?texelFetch(ADepth1,t,0).r:texelFetch(ADepth2,t,0).r)
+        float n=nearness(DZ(p));float cls=6.;
+        for(int k=5;k>=0;--k) {
+            float r=float(2<<k)*u;bool hit=false;
+            for(int o=0;o<8;++o) {
+                const ivec2 dirs[8]=ivec2[8](ivec2(1,0),ivec2(1,1),ivec2(0,1),ivec2(-1,1),ivec2(-1,0),ivec2(-1,-1),ivec2(0,-1),ivec2(1,-1));
+                vec2 dd=vec2(dirs[o])*((dirs[o].x!=0&&dirs[o].y!=0)?.7071:1.);
+                ivec2 t=clamp(ivec2(roundEven(vec2(p)+dd*r)),ivec2(0),ivec2(pc.dgrid)-1);
+                float nn=nearness(DZ(t));
+                if((nn-n)/max(max(abs(nn),abs(n)),1e-7)>.05)hit=true;
+            }
+            if(hit)cls=float(k);
+        }
+        #undef DZ
+        vec4 o=vec4(cls/255.);
+        if(pc.b==0u)imageStore(CtxNow,p,o);else if(pc.b==1u)imageStore(Ctx0,p,o);else if(pc.b==2u)imageStore(Ctx1,p,o);
+        else imageStore(Ctx2,p,o);
+        return;
+    }
+#endif
+#if G(2)
+    if(pc.mode==2u) {   // edit of bank a
+        if(any(greaterThanEqual(p,ivec2(pc.size))))return;
+        vec4 e=vec4(texelFetch(Rendered,p,0).rgb-anchor_px(pc.a,p),1);
+        if(pc.a==0u)imageStore(EditW0,p,e);else if(pc.a==1u)imageStore(EditW1,p,e);else imageStore(EditW2,p,e);
+        return;
+    }
+#endif
+#if G(3)
+    if(pc.mode==3u) {   // carry: a = newest bank, b = its field slot, c = older bank, d = its slot; flags 1 = older valid
+        // (per 16 x 16 pixels); then level 2 of the push-pull (12 limits stacked)
+        uint li=gl_LocalInvocationIndex;
+        ivec2 tile=ivec2(gl_WorkGroupID.xy)*16;
+        p=tile+morton(li);
+        bool valid=all(lessThan(p,ivec2(pc.size)));
+        vec4 ct=vec4(0);float ln=0.;
+        if(valid) {
+            vec3 I=texelFetch(Current,p,0).rgb;
+            float n_now=nearness(texelFetch(Depth,dtex(vec2(p)+.5),0).r);
+            ivec2 hi=ivec2(pc.size)-1;
+            float grad=.5*(maxc(abs(texelFetch(Current,clamp(p+ivec2(1,0),ivec2(0),hi),0).rgb-texelFetch(Current,clamp(p-ivec2(1,0),ivec2(0),hi),0).rgb))+
+                           maxc(abs(texelFetch(Current,clamp(p+ivec2(0,1),ivec2(0),hi),0).rgb-texelFetch(Current,clamp(p-ivec2(0,1),ivec2(0),hi),0).rgb)))*255.;
+            vec3 low_now=vec3(0);bool have_low=false;
+            vec3 E;float tr,mn,sn;carry(pc.a,pc.b,pc.age_new,p,I,n_now,grad,low_now,have_low,E,tr,mn,sn);
+            ln=log(max(n_now,1e-7));
+            float occ=clamp((log(max(sn,1e-7))-ln-.05)/.10,0.,1.);
+            // the older answer where the newest has no source, or where it fits clearly better (the choice: the edits
+            // stay whole - the weights sum to the sources' validity)
+            if((pc.flags&1u)!=0u && (tr<1.||mn>2.)) {
+                vec3 Eo;float to,mo,so;carry(pc.c,pc.d,pc.age_old,p,I,n_now,grad,low_now,have_low,Eo,to,mo,so);
+                float s=to>.5?clamp((mn-mo-2.)/6.,0.,1.):0.;
+                float wn=tr*(1.-to*s),wo=to*(1.-tr*(1.-s));
+                E=(wn*E+wo*Eo)/max(wn+wo,1e-6);tr=clamp(wn+wo,0.,1.);
+            }
+            imageStore(Carry,p,vec4(E,tr));imageStore(Aux,p,vec4(ln,occ,0,0));
+            ct=vec4(E,tr);
+        }
+        float T[kLimits];for(int j=0;j<kLimits;++j)T[j]=thr(j);
+        int b=kLimits;   // in limit j (ln <= T[j]) from bucket b on
+        vec4 x2=vec4(0);
+        uvec2 s1=level_size(1u),s2=level_size(2u);
+        if(valid) {
+            b=0;for(int j=0;j<kLimits;++j)if(T[j]<ln)++b;
+            float w=ct.a;
+            // level 2 = the mean of its level-1 texels' means: this pixel's weight
+            ivec2 c1=p/2,q2=p/4;
+            float n0=float(min(2,int(pc.size.x)-2*c1.x)*min(2,int(pc.size.y)-2*c1.y));
+            float n1=float(min(2,int(s1.x)-2*q2.x)*min(2,int(s1.y)-2*q2.y));
+            x2=vec4(ct.rgb*w,w)/(n0*n1);
+        }
+        {   // 16 consecutive lanes = 4 x 4 pixels = a texel of the push-pull's level 2, stored from here (per bucket: the
+            // pull sums them up to its limit)
+            int blo=subgroupMin(valid?b:99),bhi=subgroupMax(valid?b:-1);
+            ivec2 p2=p/4;bool st2=(li&15u)==0u&&all(lessThan(p2,ivec2(s2)));
+            for(int k=0;k<kLimits;++k) {
+                if(k<blo||k>bhi){if(st2)imageStore(Lev2,ivec2(p2.x,p2.y+k*int(s2.y)),vec4(0));continue;}
+                bool mine=valid&&b==k;
+                vec4 l2=subgroupClusteredAdd(mine?x2:vec4(0),16u);
+                if(st2)imageStore(Lev2,ivec2(p2.x,p2.y+k*int(s2.y)),l2);
+            }
+        }
+        return;
+    }
+#endif
+#if G(6)
+    if(pc.mode==4u) {   // quantiles (one workgroup)
+        uint li=gl_LocalInvocationIndex;
+        uint n=(pc.size.x*pc.size.y+96u)/97u;
+        float lo=1e30,hi=-1e30;
+        for(uint i=li;i<n;i+=1024u) {   // (four samples in flight)
+            float v0=sample_ln(i),v1=i+256u<n?sample_ln(i+256u):v0,v2=i+512u<n?sample_ln(i+512u):v0,v3=i+768u<n?sample_ln(i+768u):v0;
+            lo=min(lo,min(min(v0,v1),min(v2,v3)));hi=max(hi,max(max(v0,v1),max(v2,v3)));
+        }
+        sh_v[li]=lo;sh_w[li]=hi;
+        for(uint k=li;k<4096u;k+=256u)hist[k]=0u;
+        barrier();
+        for(uint s=128u;s>0u;s>>=1u){if(li<s){sh_v[li]=min(sh_v[li],sh_v[li+s]);sh_w[li]=max(sh_w[li],sh_w[li+s]);}barrier();}
+        if(li==0u){qmin=sh_v[0];qmax=sh_w[0];}
+        barrier();
+        float width=max(qmax-qmin,1e-12)/4096.;
+        for(uint i=li;i<n;i+=1024u) {
+            float v[4];v[0]=sample_ln(i);v[1]=i+256u<n?sample_ln(i+256u):0.;v[2]=i+512u<n?sample_ln(i+512u):0.;
+            v[3]=i+768u<n?sample_ln(i+768u):0.;
+            for(uint t=0u;t<4u;++t)if(i+256u*t<n)atomicAdd(hist[min(uint((v[t]-qmin)/width),4095u)],1u);
+        }
+        barrier();
+        {uint s=0u;for(uint k=0u;k<16u;++k)s+=hist[li*16u+k];chunk[li]=s;}
+        barrier();
+        for(uint s=1u;s<256u;s<<=1u){uint x=li>=s?chunk[li-s]:0u;barrier();chunk[li]+=x;barrier();}
+        if(li<11u) {   // torch.quantile: linear between the sorted samples floor(pos) and floor(pos) + 1
+            float pos=float(li+1u)/12.*float(n-1u);uint r0=uint(floor(pos));float fr=pos-float(r0);
+            float val[2];
+            for(int t=0;t<2;++t) {
+                uint rank=min(r0+uint(t),n-1u);
+                // the first bin whose inclusive count passes the rank (the chunk by bisection, then its bins)
+                uint c0=0u,c1=255u;
+                while(c0<c1){uint m=(c0+c1)/2u;if(chunk[m]>rank)c1=m;else c0=m+1u;}
+                uint cum=c0>0u?chunk[c0-1u]:0u;uint b=c0*16u;
+                for(;b<c0*16u+15u;++b){if(cum+hist[b]>rank)break;cum+=hist[b];}
+                float within=(float(rank-cum)+.5)/float(max(hist[b],1u));
+                val[t]=qmin+(float(b)+within)*width;
+            }
+            imageStore(Thr,ivec2(int(li),0),vec4(mix(val[0],val[1],fr)));
+        }
+        if(li==11u)imageStore(Thr,ivec2(11,0),vec4(1e9));
+        return;
+    }
+#endif
+#if G(4)
+    if(pc.mode==6u) {   // level a -> a + 1
+        uvec2 s=level_size(pc.a),t=level_size(pc.a+1u);
+        if(any(greaterThanEqual(p,ivec2(t))))return;
+        for(int j=0;j<kLimits;++j) {
+            vec4 acc=vec4(0);float n=0.;
+            for(int cy=0;cy<2;++cy)for(int cx=0;cx<2;++cx) {
+                ivec2 c=p*2+ivec2(cx,cy);if(any(greaterThanEqual(c,ivec2(s))))continue;
+                acc+=lev_load(pc.a,ivec2(c.x,c.y+j*int(s.y)));n+=1.;
+            }
+            lev_store(pc.a+1u,ivec2(p.x,p.y+j*int(t.y)),acc/n);
+        }
+        return;
+    }
+#endif
+#if G(4)
+    if(pc.mode==7u) {   // the pull at level a (the top: its own mean; else from level a + 1's), in place: (e, support)
+        uvec2 s=level_size(pc.a);
+        if(any(greaterThanEqual(p,ivec2(s))))return;
+        vec4 v=vec4(0);
+        for(int j=0;j<kLimits;++j) {   // (the pyramid holds the buckets: limit j = the buckets up to j)
+            ivec2 t=ivec2(p.x,p.y+j*int(s.y));v+=lev_load(pc.a,t);
+            vec4 o;
+            if(pc.a==pc.levels) o=v.a>1e-6?vec4(v.rgb/max(v.a,1e-6),1):vec4(0);
+            else {
+                vec4 up=lev_up(pc.a+1u,j,vec2(p),s);float a=clamp(v.a,0.,1.);
+                o.rgb=v.a>0.?(v.rgb+(1.-a)*up.rgb)/max(v.a+(1.-a),1e-6):up.rgb;
+                o.a=max(a,up.a);
+            }
+            lev_store(pc.a,t,o);
+        }
+        return;
+    }
+#endif
+#if G(7)
+    if(pc.mode==10u) {   // the screen layer, running (flags 1: a frame before to compare with)
+        if(any(greaterThanEqual(p,ivec2(pc.size))))return;
+        ivec2 hi=ivec2(pc.size)-1;
+        vec3 I1=texelFetch(Current,p,0).rgb;
+        float grad=.5*(maxc(abs(texelFetch(Current,clamp(p+ivec2(1,0),ivec2(0),hi),0).rgb-texelFetch(Current,clamp(p-ivec2(1,0),ivec2(0),hi),0).rgb))+
+                       maxc(abs(texelFetch(Current,clamp(p+ivec2(0,1),ivec2(0),hi),0).rgb-texelFetch(Current,clamp(p-ivec2(0,1),ivec2(0),hi),0).rgb)))*255.;
+        imageStore(GradW,p,vec4(grad));
+        {   // the frame's structural low-pass ([1 2 2 2 1] / 8 squared, edges clamped) for the carry (mode 3)
+            const float k[5]=float[5](.125,.25,.25,.25,.125);vec3 acc=vec3(0);
+            for(int j=0;j<5;++j)for(int i=0;i<5;++i)acc+=k[i]*k[j]*texelFetch(Current,clamp(p+ivec2(i-2,j-2),ivec2(0),hi),0).rgb;
+            const vec4 lw=vec4(acc,clamp(grad/255.,0.,1.));   // (alpha: the gradient, for the carry at a moved source)
+            imageStore(Low,p,lw);
+            if(pc.c!=0u)imageStore(Low,ivec2(p.x,p.y+int(pc.c*cap_size().y)),lw);   // (a network frame: its answer's too)
+        }
+        float raw=0.;
+        if((pc.flags&1u)!=0u) {
+            ivec2 mt=clamp(ivec2(floor((vec2(p)+.5)*vec2(pc.mgrid)/vec2(pc.size))),ivec2(0),ivec2(pc.mgrid)-1);
+            // (flags 2: the frame before at another size - its colour and its running value (copied into Tmp) at this
+            // pixel's place there)
+            ivec2 pp=p;
+            if((pc.flags&2u)!=0u){uvec2 s=prev_size();pp=clamp(ivec2((vec2(p)+.5)*vec2(s)/vec2(pc.size)),ivec2(0),ivec2(s)-1);}
+            bool v=maxc(abs(I1-texelFetch(Prev,pp,0).rgb))*255.<=3.&&grad>=24.&&length(imageLoad(UMv,mt).rg)>float(pc.size.x)/1920.;
+            raw=.6*((pc.flags&2u)!=0u?imageLoad(Tmp,pp).r:imageLoad(Raw,p).r)+.4*(v?1.:0.);
+        }
+        imageStore(Raw,p,vec4(raw,clamp((raw-.7)/.15,0.,1.),0,0));
+        return;
+    }
+    if(pc.mode==11u) {   // its maxima along the row (5, 13)
+        if(any(greaterThanEqual(p,ivec2(pc.size))))return;
+        float m5=0.,m13=0.;
+        for(int d=-6;d<=6;++d) {
+            int x=p.x+d;if(x<0||x>=int(pc.size.x))continue;
+            float t=imageLoad(Raw,ivec2(x,p.y)).g;m13=max(m13,t);if(abs(d)<=2)m5=max(m5,t);
+        }
+        imageStore(Tmp,p,vec4(m5,m13,0,0));
+        return;
+    }
+    if(pc.mode==12u) {   // ... and along the column: the 5 x 5 and 13 x 13 maxima
+        if(any(greaterThanEqual(p,ivec2(pc.size))))return;
+        float m5=0.,m13=0.;
+        for(int d=-6;d<=6;++d) {
+            int y=p.y+d;if(y<0||y>=int(pc.size.y))continue;
+            vec2 t=imageLoad(Tmp,ivec2(p.x,y)).rg;m13=max(m13,t.g);if(abs(d)<=2)m5=max(m5,t.r);
+        }
+        imageStore(ScreenW,p,vec4(m5,m13,0,0));
+        return;
+    }
+#endif
+#if G(8)
+    if(pc.mode==14u) {   // the joint fill (only where the carry has no full source)
+        if(any(greaterThanEqual(p,ivec2(pc.size))))return;
+        vec4 ct=texelFetch(CarryS,p,0);
+        if(ct.a>=1.)return;
+        vec3 I=texelFetch(Current,p,0).rgb;float ln=texelFetch(AuxS,p,0).r;
+        vec2 P=vec2(p)+.5;float sc=float(pc.size.x)/1920.;ivec2 hi=ivec2(pc.size)-1;
+        vec3 num=vec3(0);float den=0.;
+        for(int ri=0;ri<7;++ri) {
+            float r=float(2<<ri);
+            for(int k=0;k<8;++k) {
+                float a=float(k)*.78539816+.39*float(ri);
+                vec2 d=r*vec2(cos(a),sin(a));vec2 q=P+d*sc;
+                if(any(lessThan(q,vec2(0)))||any(greaterThanEqual(q,vec2(pc.size))))continue;
+                // bilinear (edges clamped) of the validity, the validity-weighted edit, the colour, the log nearness
+                vec2 x=q-.5;vec2 f=floor(x);vec2 w=x-f;ivec2 i0=ivec2(f);
+                float G=0.,L=0.;vec3 EG=vec3(0),C=vec3(0);
+                for(int j=0;j<4;++j) {
+                    ivec2 t=clamp(i0+ivec2(j&1,j>>1),ivec2(0),hi);
+                    float wb=((j&1)!=0?w.x:1.-w.x)*((j>>1)!=0?w.y:1.-w.y);
+                    vec4 cc=texelFetch(CarryS,t,0);
+                    G+=wb*cc.a;EG+=wb*cc.rgb*cc.a;C+=wb*texelFetch(Current,t,0).rgb;L+=wb*texelFetch(AuxS,t,0).r;
+                }
+                float dc=maxc(abs(C-I))*255./8.,dz=(L-ln)/.07;
+                float wt=G*exp(-dc*dc)*exp(-dz*dz)*exp(-length(d)/64.);
+                num+=wt*EG/max(G,1e-3);den+=wt;
+            }
+        }
+        imageStore(JFill,p,vec4(num/max(den,1e-6),den/(den+.02)));
+        return;
+    }
+#endif
+#if G(5)
+    if(pc.mode==13u) {   // the shown frame
+        uvec2 s1=level_size(1u),s2=level_size(2u);
+        ivec2 o16=ivec2(gl_WorkGroupID.xy)*16;
+        vec2 base=floor((vec2(o16)+.5)*vec2(s1)/vec2(pc.size)-.5);
+        uint li=gl_LocalInvocationIndex;
+        if(li==0u)s_need=0u;
+        barrier();
+        float T[kLimits];for(int j=0;j<kLimits;++j)T[j]=thr(j);
+        bool inside=all(lessThan(p,ivec2(pc.size)));
+        vec4 cur=vec4(0),ct=vec4(0,0,0,1);vec2 ax=vec2(0);
+        int jh=0,lo=0,hi=0;
+        if(inside) {
+            cur=texelFetch(Current,p,0);ct=imageLoad(Carry,p);ax=imageLoad(Aux,p).rg;
+            if(ct.a<1.) {   // the limits this pixel reads: "all", its sixth's, the two around its own nearness (occluded)
+                float ln=ax.r;int lay=0;for(int k=1;k<11;k+=2)if(T[k]<ln)++lay;
+                jh=min(2*lay+1,kLimits-1);uint need=(1u<<11)|(1u<<jh);
+                if(ax.g>0.) {
+                    float tg=ln+.03;int idx=0;for(int k=0;k<kLimits;++k)if(T[k]<tg)++idx;
+                    lo=clamp(idx-1,0,kLimits-1);hi=clamp(idx,0,kLimits-1);need|=(1u<<lo)|(1u<<hi);
+                }
+                atomicOr(s_need,need);
+            }
+        }
+        barrier();
+        uint need=s_need;
+        uint nl=uint(bitCount(need));
+        for(uint k=li;k<121u*nl;k+=256u) {   // level 1 of the push-pull for the tile's texels (11 x 11), the limits read
+            uint tx=k%121u,r=k/121u;
+            uint m=need;for(uint s=0u;s<r;++s)m&=m-1u;
+            int j=findLSB(m);float Tj=thr(j);
+            ivec2 c=clamp(ivec2(base)+ivec2(int(tx%11u),int(tx/11u)),ivec2(0),ivec2(s1)-1);
+            vec4 l1=vec4(0);float n0=0.;
+            for(int py=0;py<2;++py)for(int px=0;px<2;++px) {
+                ivec2 f=c*2+ivec2(px,py);if(any(greaterThanEqual(f,ivec2(pc.size))))continue;
+                vec4 cc=imageLoad(Carry,f);float l=imageLoad(Aux,f).r;n0+=1.;
+                float w=l<=Tj?cc.a:0.;l1+=vec4(cc.rgb*w,w);
+            }
+            vec4 v=l1/n0;vec4 up=lev_up(2u,j,vec2(c),s1);float a=clamp(v.a,0.,1.);
+            vec4 o;o.rgb=v.a>0.?(v.rgb+(1.-a)*up.rgb)/max(v.a+(1.-a),1e-6):up.rgb;o.a=max(a,up.a);
+            tile[tx*12u+uint(j)]=o;
+        }
+        barrier();
+        if(!inside)return;
+        vec3 S=ct.rgb;
+        if(ct.a<1.) {   // the fill: the neighbours' real edits (push-pull), from the pixel's own depth or farther
+            vec2 src=(vec2(p)+.5)*vec2(s1)/vec2(pc.size)-.5;vec2 fl=floor(src);vec2 wt=src-fl;
+            ivec2 i0=clamp(ivec2(fl),ivec2(0),ivec2(s1)-1),i1=clamp(ivec2(fl)+1,ivec2(0),ivec2(s1)-1);
+            ivec2 t0=i0-ivec2(base),t1=i1-ivec2(base);
+            #define TL(t,j) tile[uint((t).y*11+(t).x)*12u+uint(j)]
+            vec4 fall=mix(mix(TL(t0,11),TL(ivec2(t1.x,t0.y),11),wt.x),mix(TL(ivec2(t0.x,t1.y),11),TL(t1,11),wt.x),wt.y);
+            #define U_OF(j,res) { \
+                vec4 f=mix(mix(TL(t0,j),TL(ivec2(t1.x,t0.y),j),wt.x),mix(TL(ivec2(t0.x,t1.y),j),TL(t1,j),wt.x),wt.y); \
+                res=(f.rgb*f.a+1e-3*fall.rgb)/(f.a+1e-3); }
+            float ln=ax.r,occ=ax.g;
+            vec3 UH;U_OF(jh,UH);
+            vec3 U=UH;
+            if(occ>0.) {
+                float tg=ln+.03;
+                float a=(hi>lo&&hi<kLimits-1)?clamp((tg-T[lo])/max(T[hi]-T[lo],1e-6),0.,1.):0.;
+                vec3 Ulo,Uhi;U_OF(lo,Ulo);U_OF(hi,Uhi);
+                U=occ*mix(Ulo,Uhi,a)+(1.-occ)*UH;
+            }
+            #undef U_OF
+            #undef TL
+            vec4 jf=imageLoad(JFill,p);   // the joint fill first, the push-pull where it found nothing
+            S=ct.rgb*ct.a+(1.-ct.a)*(jf.a*jf.rgb+(1.-jf.a)*U);
+        }
+        // (flag 1: an extended-range working copy - scRGB / linear HDR PQ-coded - keeps its sign and values above 1)
+        imageStore(Out,p,vec4((pc.flags&1u)!=0u?cur.rgb+S:clamp(cur.rgb+S,0.,1.),cur.a));
+        return;
+    }
+#endif
+#if G(9)
+    if(pc.mode==15u) {   // unsplit's display: the shown edit's temporal filter (flag 4) and the handover split (a > 0)
+        const ivec2 base=ivec2(gl_WorkGroupID.xy)*16-2,hi=ivec2(pc.size)-1;
+        const bool hist=(pc.flags&2u)!=0u,bnow=(pc.flags&16u)!=0u;
+        // the frame before's shown edit + nearness at q (bilinear; nearness < 0: none)
+        #define HIST(t) (bnow?imageLoad(HistA,t):imageLoad(HistB,t))
+        for(uint k=gl_LocalInvocationIndex;k<400u;k+=256u) {
+            const ivec2 t=clamp(base+ivec2(int(k%20u),int(k/20u)),ivec2(0),hi);
+            const vec3 I=texelFetch(Current,t,0).rgb;
+            sI[k]=I;sE[k]=imageLoad(Rebuilt,t).rgb-I;
+            sZ[k]=nearness(texelFetch(Depth,dtex(vec2(t)+.5),0).r);
+            vec4 h=vec4(0,0,0,-1);
+            if(hist) {
+                const vec2 q=vec2(t)+.5+imageLoad(UMv,mtex(vec2(t)+.5)).rg;
+                if(all(greaterThanEqual(q,vec2(0)))&&all(lessThan(q,vec2(pc.size)))) {
+                    const vec2 x=q-.5;const ivec2 i0=ivec2(floor(x));const vec2 f=x-vec2(i0);
+                    const ivec2 a0=clamp(i0,ivec2(0),hi),a1=clamp(i0+ivec2(1,0),ivec2(0),hi);
+                    const ivec2 a2=clamp(i0+ivec2(0,1),ivec2(0),hi),a3=clamp(i0+ivec2(1,1),ivec2(0),hi);
+                    h=mix(mix(HIST(a0),HIST(a1),f.x),mix(HIST(a2),HIST(a3),f.x),f.y);
+                }
+            }
+            sH[k]=h.rgb;sHZ[k]=h.a;
+        }
+        barrier();
+        if(any(greaterThan(p,hi)))return;
+        const uint c=uint((gl_LocalInvocationID.y+2u)*20u+gl_LocalInvocationID.x+2u);
+        const vec3 I=sI[c],E=sE[c];const float z=sZ[c];
+        vec3 oe=E;
+        if(hist && sHZ[c]>=0.) {
+            const vec2 q=vec2(p)+.5+imageLoad(UMv,mtex(vec2(p)+.5)).rg;
+            const vec2 x=q-.5;const ivec2 i0=ivec2(floor(x));const vec2 f=x-vec2(i0);
+            const vec3 oldI=mix(mix(texelFetch(Prev,clamp(i0,ivec2(0),hi),0).rgb,texelFetch(Prev,clamp(i0+ivec2(1,0),ivec2(0),hi),0).rgb,f.x),
+                                mix(texelFetch(Prev,clamp(i0+ivec2(0,1),ivec2(0),hi),0).rgb,texelFetch(Prev,clamp(i0+ivec2(1,1),ivec2(0),hi),0).rgb,f.x),f.y);
+            const float hz=sHZ[c],dz=abs(hz-z)/max(max(hz,z),1e-7),ce=maxc(abs(oldI-I))*255.;
+            #define REJ(v,lo,hi_) (1.-smoothstep(lo,hi_,v))
+            if((pc.flags&4u)!=0u) {   // display.comp's filter, in this copy's 8-bit-equivalent codes
+                vec3 si=vec3(0),si2=vec3(0),se=vec3(0),se2=vec3(0);
+                for(int y=-1;y<=1;y++)for(int xx=-1;xx<=1;xx++) {
+                    const uint i=uint(int(c)+y*20+xx);const vec3 v=sI[i]*255.,e=sE[i]*255.;
+                    si+=v;si2+=v*v;se+=e;se2+=e*e;
+                }
+                const vec3 mi=si/9.,me=se/9.,vi=max(si2/9.-mi*mi,vec3(0)),ve=max(se2/9.-me*me,vec3(0));
+                const vec3 ie=max(abs(oldI*255.-mi)-2.*sqrt(vi)-2.,vec3(0));
+                const float w=.75*REJ(dz,.03,.12)*REJ(maxc(ie),1.,8.)*REJ(ce,3.,12.);
+                const vec3 r=max(sqrt(ve),vec3(.5)),E8=E*255.,carried=(sH[c]+oldI-I)*255.;
+                const vec3 cl=clamp(carried,min(me-r,E8),max(me+r,E8));
+                oe=mix(E8,E8+(cl-E8)*w,greaterThan(se2,vec3(0)))/255.;
+            }
+            const float a=float(pc.a)*.001;
+            if(a>0.) {   // the handover split: toward the frame before's shown edit (its low band; flag 8: all of it)
+                const float g=REJ(dz,.03,.12)*REJ(ce,3.,12.);
+                if((pc.flags&8u)!=0u) oe+=a*g*(sH[c]-oe);
+                else {
+                    const float lz=log(max(z,1e-7));vec3 nt=vec3(0),nh=vec3(0);float den=0.;
+                    for(int y=-2;y<=2;y++)for(int xx=-2;xx<=2;xx++) {
+                        const uint i=uint(int(c)+y*20+xx);
+                        const float dc=maxc(abs(sI[i]-I))*255./8.,dl=(log(max(sZ[i],1e-7))-lz)/.05,wt=exp(-dc*dc)*exp(-dl*dl);
+                        nt+=wt*sE[i];nh+=wt*(sHZ[i]>=0.?sH[i]:sE[i]);den+=wt;   // (a tap without a history: its own edit)
+                    }
+                    oe+=a*g*(nh-nt)/max(den,1e-6);
+                }
+            }
+            #undef REJ
+        }
+        #undef HIST
+        const float al=texelFetch(Current,p,0).a;
+        imageStore(Fin,p,vec4((pc.flags&1u)!=0u?I+oe:clamp(I+oe,0.,1.),al));
+        if(bnow)imageStore(HistB,p,vec4(oe,z));else imageStore(HistA,p,vec4(oe,z));
+        return;
+    }
+#endif
+}

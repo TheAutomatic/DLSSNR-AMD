@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Build the Windows package (64-bit games on the AMD Windows driver):
 #   dlssnr-amd/     the network: Windows shaders (windows/build/assemble_product_data.sh), and in aco/ the
-#                   same network as ACO's machine code (ACO Mode, always tried first): RDNA4's, the int4 layers' in
-#                   int4/, RDNA3's and RDNA3.5's in rdna3/; each optimized network's SPIR-V and data in a folder of its
-#                   codename and level (CC_SMALL_FP8_OPTIMIZED, CC_SMALL_FP8_OPTIMIZED-performance,
-#                   CC_SMALL_FP8_OPTIMIZED-ultra, CC_SILVER_AARDWOLD_OPTIMIZED, CC_SILVER_AARDWOLD_OPTIMIZED-balanced,
+#                   same network as ACO's machine code (ACO Mode, always tried first), one folder per architecture:
+#                   RDNA4's in rdna4/ (the int4 layers' in rdna4/int4/), RDNA3's and RDNA3.5's in rdna3/; each
+#                   optimized network's SPIR-V and data in a folder of its codename and level
+#                   (CC_SMALL_FP8_OPTIMIZED, CC_SMALL_FP8_OPTIMIZED-performance, CC_SMALL_FP8_OPTIMIZED-ultra,
+#                   CC_SILVER_AARDWOLD_OPTIMIZED, CC_SILVER_AARDWOLD_OPTIMIZED-balanced,
 #                   CC_SILVER_AARDWOLD_OPTIMIZED-performance, CC_SILVER_AARDWOLD_OPTIMIZED-ultra)
 #   model-tools/    dlssnr_extract_model.exe: install.ps1 makes the model from the user's nvngx_dlssnr.dll;
 #                   dlssnr-int4-weights.exe: and the int4 layers' weights from the optimized networks'
@@ -141,20 +142,21 @@ if [[ -n "${NR_LANG_EXTRA:-}" ]]; then
     cp -- "$NR_LANG_EXTRA"/*.txt "$pkg/dlssnr-amd/lang/"
     [[ -d "$NR_LANG_EXTRA/fonts" ]] && cp -r -- "$NR_LANG_EXTRA/fonts" "$pkg/dlssnr-amd/lang/"
 fi
-# dlssnr-amd/aco/: the network as ACO's machine code, used wherever the driver takes it (ACO Mode; no setting):
-# one record per pipeline (windows/data/aco/records), the Linux network the records were made from
-# (linux/build/build_network.py; a record is found by its SPIR-V's hash) and the template aliases.
+# dlssnr-amd/aco/: the network as ACO's machine code, used wherever the driver takes it (ACO Mode; no setting), one
+# folder per architecture as in windows/data/aco. rdna4/: one record per pipeline (windows/data/aco/rdna4/records), the
+# Linux network the records were made from (linux/build/build_network.py; a record is found by its SPIR-V's hash), the
+# template aliases and the D3D12 route's outer kernels.
 aco="$pkg/dlssnr-amd/aco"
-mkdir -p -- "$aco/records"
-cp -r -- "$out/aco-shaders" "$aco/shaders"
-cp -- windows/data/aco/records/*.nrp "$aco/records/"
-cp -- windows/data/aco/d3d12_outer.nra "$aco/"
-cp -- windows/data/aco/shell-aliases.txt "$aco/"
+mkdir -p -- "$aco/rdna4/records"
+cp -r -- "$out/aco-shaders" "$aco/rdna4/shaders"
+cp -- windows/data/aco/rdna4/records/*.nrp "$aco/rdna4/records/"
+cp -- windows/data/aco/rdna4/d3d12_outer.nra "$aco/rdna4/"
+cp -- windows/data/aco/rdna4/shell-aliases.txt "$aco/rdna4/"
 # CC_SMALL_FP8_OPTIMIZED (ACO Mode only): the Linux network built with its changes (linux/build/build_network.py
 # --network CC_SMALL_FP8_OPTIMIZED: Quality; CC_SMALL_FP8_OPTIMIZED-performance: Performance); its records are with the
-# others in aco/records (found by the SPIR-V's hash), its SPIR-V in dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/shaders and
+# others in aco/rdna4/records (found by the SPIR-V's hash), its SPIR-V in dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/shaders and
 # dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/shaders where the runtime looks for it. CC_SILVER_AARDWOLD_OPTIMIZED
-# (ACO Mode only) the same way: --network CC_SILVER_AARDWOLD_OPTIMIZED, its records in aco/records, its SPIR-V in
+# (ACO Mode only) the same way: --network CC_SILVER_AARDWOLD_OPTIMIZED, its records in aco/rdna4/records, its SPIR-V in
 # dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/shaders.
 for n in CC_SMALL_FP8_OPTIMIZED CC_SMALL_FP8_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED; do
     mkdir -p -- "$pkg/dlssnr-amd/$n"
@@ -166,26 +168,28 @@ done
 # naming its record, nr_pipeline_binary.hpp record_reference, with the network's marker files) and the templates
 # (shells: small shaders with the network's interfaces) the driver compiles for the containers. CC_SMALL_FP8_OPTIMIZED
 # and CC_SILVER_AARDWOLD_OPTIMIZED (at Quality) have their records with the default ones.
-mkdir -p -- "$aco/rdna3/records" "$aco/rdna3/CC_SMALL_FP8_OPTIMIZED" "$aco/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED"
+mkdir -p -- "$aco/rdna3/records" "$aco/rdna3/CC_SMALL_FP8_OPTIMIZED" "$aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance" "$aco/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED"
 cp -r -- windows/data/aco/rdna3/shaders "$aco/rdna3/shaders"
 cp -r -- windows/data/aco/rdna3/CC_SMALL_FP8_OPTIMIZED/shaders "$aco/rdna3/CC_SMALL_FP8_OPTIMIZED/shaders"
+cp -r -- windows/data/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance/shaders "$aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance/shaders"
 cp -r -- windows/data/aco/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED/shaders "$aco/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED/shaders"
 cp -- windows/data/aco/rdna3/records/*.nrp "$aco/rdna3/records/"
 cp -- windows/data/aco/rdna3/d3d12_outer.nra "$aco/rdna3/"
 cp -r -- windows/data/aco/rdna3/shells "$aco/rdna3/shells"
 cp -- windows/data/aco/rdna3/shell-aliases.txt "$aco/rdna3/"
 if [[ "${NR_INT4:-1}" == 1 ]]; then
-    # The int4 layers as ACO's machine code (windows/data/aco/int4/records: the records of CC_SILVER_AARDWOLD_OPTIMIZED's
-    # three int4 levels, Balanced, Performance and Ultra Performance, and of CC_SMALL_FP8_OPTIMIZED's Ultra Performance -
-    # one folder, the records are named by their SPIR-V) and the Linux networks the records were made from
+    # The int4 layers as ACO's machine code (windows/data/aco/rdna4/int4/records: the records of
+    # CC_SILVER_AARDWOLD_OPTIMIZED's three int4 levels, Balanced, Performance and Ultra Performance, and of
+    # CC_SMALL_FP8_OPTIMIZED's Ultra Performance - one folder, the records are named by their SPIR-V) and the Linux
+    # networks the records were made from
     # (linux/build/build_network.py --network <name>; the optimized builds read their SPIR-V from their own dlssnr-amd
     # folder, --spv-dir-aco)
-    mkdir -p -- "$aco/int4/records"
-    cp -r -- "$out/aco-shaders-CC_SILVER_AARDWOLD_OPTIMIZED-balanced" "$aco/int4/shaders"
-    cp -- windows/data/aco/int4/records/*.nrp "$aco/int4/records/"
-    cp -- windows/data/aco/int4/shell-aliases.txt "$aco/int4/"
+    mkdir -p -- "$aco/rdna4/int4/records"
+    cp -r -- "$out/aco-shaders-CC_SILVER_AARDWOLD_OPTIMIZED-balanced" "$aco/rdna4/int4/shaders"
+    cp -- windows/data/aco/rdna4/int4/records/*.nrp "$aco/rdna4/int4/records/"
+    cp -- windows/data/aco/rdna4/int4/shell-aliases.txt "$aco/rdna4/int4/"
     # INT4 adds kernels whose PAL template is one of the native default shaders.
-    python3 - "$aco" <<'PY'
+    python3 - "$aco/rdna4" <<'PY'
 import sys
 from pathlib import Path
 root = Path(sys.argv[1]); aliases = {}
@@ -210,7 +214,7 @@ PY
         cp -r -- "$out/aco-shaders-$n" "$pkg/dlssnr-amd/$n/shaders"
     done
     # CC_SMALL_FP8_OPTIMIZED at Ultra Performance (RDNA4): dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra - its ViT int4 tables
-    # (vit/; vit-sink/ for the 1440p-class frames), settings.txt and the Linux network its records (aco/int4/records)
+    # (vit/; vit-sink/ for the 1440p-class frames), settings.txt and the Linux network its records (aco/rdna4/int4/records)
     # belong to (linux/build/build_network.py --network CC_SMALL_FP8_OPTIMIZED-ultra); install.ps1 makes its int4 weights
     # (dlssnr-int4-weights.exe --network CC_SMALL_FP8_OPTIMIZED [--sink]) and checks them against the SHA-256 files
     mkdir -p -- "$pkg/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra"
@@ -220,7 +224,7 @@ PY
     # the NR_I4_MMA2 pairs made with them) and the stand-ins naming them, one folder a level as dlssnr-amd's
     mkdir -p -- "$aco/rdna3/int4"
     cp -r -- windows/data/aco/rdna3/int4/records "$aco/rdna3/int4/records"
-    for lv in CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra; do
+    for lv in CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra CC_SMALL_FP8_OPTIMIZED-ultra; do
         mkdir -p -- "$aco/rdna3/$lv"
         cp -r -- "windows/data/aco/rdna3/$lv/shaders" "$aco/rdna3/$lv/shaders"
     done
@@ -244,7 +248,7 @@ fi
 python3 - "$pkg/dlssnr-amd" <<'PY'
 import struct, sys
 from pathlib import Path
-d = Path(sys.argv[1]); aco = d / 'aco'
+d = Path(sys.argv[1]); aco = d / 'aco' / 'rdna4'
 aliases = dict(line.split() for line in (aco / 'shell-aliases.txt').read_text().splitlines() if line.strip())
 dirs = [aco / 'shell', d / 'shaders', d / 'shaders' / 'temporal']
 def template(name):   # as nr_pipeline_binary.hpp create_aco looks for it
@@ -269,7 +273,7 @@ for root in [aco / 'shaders', aco / 'int4' / 'shaders'] + sorted(p / 'shaders' f
         missing.append(str(f.relative_to(d)))
 if missing:
     raise SystemExit('ACO Mode: cooperative-matrix kernels without a template among the native shaders '
-                     '(windows/data/aco/shell-aliases.txt):\n  ' + '\n  '.join(missing))
+                     '(windows/data/aco/rdna4/shell-aliases.txt):\n  ' + '\n  '.join(missing))
 PY
 # model-tools/: the extractor install.ps1 runs when the package has no model.
 bash windows/package/model-tools/build_extract_model.sh "$out/extract" > /dev/null
@@ -412,6 +416,10 @@ for f in install.ps1 README.txt; do
         { echo "$pkg/$f: not exactly one UTF-8 BOM" >&2; exit 1; }
 done
 sed -i 's/$/\r/' "$pkg/install.bat"
+# compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).
+# layoutSchema goes up when the package's folder layout changes (2: the ACO data in aco/rdna4/ and aco/rdna3/). Nothing of
+# NR reads it.
+printf '{\n  "component": "dlssnr",\n  "layoutSchema": 2\n}\n' > "$pkg/compat.json"
 
 # Two packages, as Linux has them: x86_64 (64-bit games, every route) and i686 (32-bit games: the ReShade routes). The
 # i686 one is the same folder without OptiScaler (64-bit only) and with the 32-bit loader, DXVK, ReShade and add-on in
@@ -434,9 +442,17 @@ grep -q '^\$PackageBits = 64' "$pkg/install.ps1" || { echo "$pkg/install.ps1: \$
 # build (windows/build/sign_pe.py; some games load only signed DLLs and do not ask by whom)
 [[ "${NR_SIGN:-0}" == 1 ]] && python3 windows/build/sign_pe.py "$pkg" && python3 windows/build/sign_pe.py "$pkg32"
 
+# The ACO data holds one folder per architecture and nothing beside them; no build step's leftovers (Python bytecode).
+for p in "$pkg" "$pkg32"; do
+    [[ "$(ls -A -- "$p/dlssnr-amd/aco" | tr '\n' ' ')" == "rdna3 rdna4 " ]] ||
+        { echo "$p/dlssnr-amd/aco: holds $(ls -A -- "$p/dlssnr-amd/aco" | tr '\n' ' '), want rdna4/ and rdna3/ only" >&2; exit 1; }
+done
+left=$(find "$pkg" "$pkg32" \( -name __pycache__ -o -name '*.pyc' \) -print)
+[[ -z "$left" ]] || { echo "Python bytecode in the package:" >&2; echo "$left" >&2; exit 1; }
+
 # ---- archive ------------------------------------------------------------------------------------
-# A Windows-only release's version already says preview (v0.0.4-win-preview).
-preview=-preview; [[ "$stamp" == *preview* ]] && preview=
+# A version that already says preview or alpha (v0.0.4-win-preview, v0.1.1-alpha) gets no -preview.
+preview=-preview; [[ "$stamp" == *preview* || "$stamp" == *alpha* ]] && preview=
 # both zips at once (linux/build/parallel.sh's par: one compressor each), then moved and listed in order
 zip_py='
 import os, sys, zipfile

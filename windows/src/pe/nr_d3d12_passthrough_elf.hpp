@@ -1031,14 +1031,14 @@ inline uint64_t record_reference(const Bytes& spv) {
     return 0;
 }
 
-// A kernel's ELF from its record: <aco>\records\<FNV of its SPIR-V>.nrp, or <aco>\int4\records\ for the int4 layers'
-// SPIR-V (a folder of int4 SPIR-V). `aco` is the package's dlssnr-amd\aco (d3d12_passthrough::aco_folder()). RDNA3
-// (`gfx11_mach`
-// not 0): the records in <aco>\rdna3\records (int4: <aco>\rdna3\int4\records), named by the stand-in's reference.
+// A kernel's ELF from its record: <aco>\rdna4\records\<FNV of its SPIR-V>.nrp, or <aco>\rdna4\int4\records\ for the
+// int4 layers' SPIR-V (a folder of int4 SPIR-V). `aco` is the package's dlssnr-amd\aco (d3d12_passthrough::aco_folder()).
+// RDNA3 (`gfx11_mach` not 0): the records in <aco>\rdna3\records (int4: <aco>\rdna3\int4\records), named by the
+// stand-in's reference.
 inline bool load_kernel_elf(const std::string& spv_dir, const std::wstring& aco_in, const Bytes& spv,
                             Bytes* out_elf, uint32_t out_dims[3], std::string* out_stem, std::string* why,
                             uint32_t gfx11_mach = 0) {
-    const std::wstring aco = gfx11_mach ? aco_in + L"\\rdna3" : aco_in;
+    const std::wstring aco = aco_in + (gfx11_mach ? L"\\rdna3" : L"\\rdna4");
     const uint64_t ref = gfx11_mach ? record_reference(spv) : 0;
     char stem[32];
     std::snprintf(stem, sizeof stem, "%016llx", (unsigned long long)(ref ? ref : fnv_hash(spv.data(), spv.size())));
@@ -1046,7 +1046,7 @@ inline bool load_kernel_elf(const std::string& spv_dir, const std::wstring& aco_
     const std::wstring file = utf8_to_wide(std::string(stem) + ".nrp");
     // The int4 layers' SPIR-V sits in <data>\<level>\shaders, the level one of CC_SILVER_AARDWOLD_OPTIMIZED-balanced,
     // CC_SILVER_AARDWOLD_OPTIMIZED-performance, CC_SILVER_AARDWOLD_OPTIMIZED-ultra, CC_SMALL_FP8_OPTIMIZED-ultra (RDNA3:
-    // aco\rdna3\<the same>\shaders), its records in aco\int4\records: the folder above `shaders`, not a substring
+    // aco\rdna3\<the same>\shaders), its records in aco\<arch>\int4\records: the folder above `shaders`, not a substring
     // anywhere in the path.
     const bool want_int4 = [&] {
         std::string d = spv_dir;
@@ -1064,7 +1064,7 @@ inline bool load_kernel_elf(const std::string& spv_dir, const std::wstring& aco_
     }();
     Bytes nrp;
     if (!read_file_w(aco + (want_int4 ? L"\\int4\\records\\" : L"\\records\\") + file, &nrp)) {
-        *why = std::string("no ACO record ") + stem + ".nrp in dlssnr-amd\\aco" + (gfx11_mach ? "\\rdna3" : "") +
+        *why = std::string("no ACO record ") + stem + ".nrp in dlssnr-amd\\aco" + (gfx11_mach ? "\\rdna3" : "\\rdna4") +
                (want_int4 ? "\\int4" : "") + "\\records";
         return false;
     }

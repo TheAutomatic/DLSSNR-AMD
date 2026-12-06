@@ -446,6 +446,15 @@ void hud_facts(const char* now, const char* why_game, const char* why_captured, 
         if (why[i]) std::snprintf(s->hud_why[i], sizeof s->hud_why[i], "%s", why[i]);
 }
 
+void latency_facts(uint32_t al_state, float period_ms, float latency_ms, uint32_t pace_state, float hold_ms, float hold_frames,
+                   uint32_t presents_per_frame) {
+    nr::control::Shared* s = shared();
+    if (!s) s = page();
+    s->al_state = al_state; s->al_period_ms = period_ms; s->al_latency_ms = latency_ms;
+    s->pace_state = pace_state; s->pace_hold_ms = hold_ms; s->pace_hold_frames = hold_frames; s->pace_presents = presents_per_frame;
+    s->latency_updated = uint32_t(GetTickCount64());
+}
+
 void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t state, const char* note) {
     {   // a layer the chain no longer has (a Present that waited for its slot while the chain changed): no row again
         std::lock_guard<std::mutex> g(g_chain_lock);
@@ -514,7 +523,9 @@ void report(const Status& st) {
         r->nr_width = st.nr_width; r->nr_height = st.nr_height;
         r->passes = st.passes;
         r->fast_passes = st.fast_passes; r->motion = st.motion;
-        if (r->state == 1u && st.il_missing)
+        if (r->state == 1u && st.spatial_missing)
+            std::snprintf(r->note, sizeof r->note, "%s", nr::control::kSpatialMissingNote);
+        else if (r->state == 1u && st.il_missing)
             std::snprintf(r->note, sizeof r->note, "%s", nr::control::il_missing_note(st.il_missing));
         else if (r->state == 1u && st.fast_fallback)
             std::snprintf(r->note, sizeof r->note, "%s", nr::control::fast_fallback_note(st.fast_fallback_spatial));

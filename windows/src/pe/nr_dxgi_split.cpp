@@ -25,6 +25,7 @@
 // name the hook does not recognise; Windows drops the trailing dot, Wine does not - measured under
 // GE-Proton 11-7, where it fails with 126) and otherwise the driver's calls stay on DXVK, as before.
 #include "nr_pe_log.hpp"
+#include "nr_path_u8.hpp"
 
 #include <windows.h>
 
@@ -74,7 +75,8 @@ HMODULE checked_system(HMODULE m, const char* how) {
     wchar_t got[MAX_PATH]{};
     const DWORD n = m ? GetModuleFileNameW(m, got, MAX_PATH) : 0;
     const bool ok = m && m != self && lower(std::wstring(got, n)) == lower(system_dir() + L"dxgi.dll");
-    log("[nr] dxgi split: system DXGI %s: %ls%s (error %lu)", how, m ? got : L"not loaded",
+    const std::string got_u8 = m ? nr::u8::narrow(got) : std::string("not loaded");
+    log("[nr] dxgi split: system DXGI %s: %s%s (error %lu)", how, got_u8.c_str(),
         m && !ok ? " - not the system file" : "", error);
     return ok ? m : nullptr;
 }
@@ -104,7 +106,8 @@ bool from_driver(const char** who) {
         if (!driver_store.empty() && p.compare(0, driver_store.size(), driver_store) == 0) {
             static thread_local char name[MAX_PATH];
             const auto slash = p.find_last_of(L'\\');
-            std::snprintf(name, sizeof name, "%ls", p.c_str() + (slash == std::wstring::npos ? 0 : slash + 1));
+            const std::string base = nr::u8::narrow(p.c_str() + (slash == std::wstring::npos ? 0 : slash + 1));
+            std::snprintf(name, sizeof name, "%s", base.c_str());
             *who = name;
             return true;
         }

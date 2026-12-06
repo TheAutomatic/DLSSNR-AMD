@@ -3,6 +3,8 @@
 #include "nr_gpu_arch.hpp"
 
 #include "nr_pe_log.hpp"
+#include "nr_test_fault.hpp"
+#include "nr_gpu_completion.hpp"
 #include "nr_vram_ledger.hpp"
 
 #include <d3d11_4.h>
@@ -30,6 +32,11 @@ struct Job {
     const void* owner{};    // what the recording reads and writes besides the images (the network)
     std::function<void()> dropped;   // see Device::on_drop
     std::vector<VkImage> images;   // acquired from the D3D side, released at end()
+    // Device::piece: the job's further command buffers (made when first wanted, kept with the job) and how many this
+    // recording uses - each submitted alone after `cmd`, the last with the job's signal and fence
+    std::vector<VkCommandBuffer> more;
+    uint32_t parts = 0;
+    VkCommandBuffer last() const { return parts ? more[parts - 1] : cmd; }
 };
 
 namespace {
@@ -560,7 +567,7 @@ bool Device::import_image(HANDLE handle, VkExternalMemoryHandleTypeFlagBits type
 }
 
 bool Device::create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                          std::string* why) {
+                          std::string* why, bool require_storage) {
     destroy(*out);
     const VkFormat vk = vulkan_colour_format_of(format);
     if (vk == VK_FORMAT_UNDEFINED) {
@@ -578,6 +585,10 @@ bool Device::create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height,
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     bool dedicated = false;
     if (storage && !external_ok(vk, base | VK_IMAGE_USAGE_STORAGE_BIT, type, &dedicated)) storage = false;
+    if (require_storage && !storage) {
+        *why = "the shared depth image cannot be written by a shader";
+        return false;
+    }
     if (!storage && !external_ok(vk, base, type, &dedicated)) {
         *why = "the driver cannot import a D3D12 texture of VkFormat " + std::to_string(unsigned(vk));
         return false;
@@ -615,7 +626,26 @@ bool Device::create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height,
     return true;
 }
 
-bool Device::d3d11_keyed_handover() const {
+namespace {
+// Keyed mutexes (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) require a DXGI 1.1+ adapter/factory;
+// D3D11 devices created from a DXGI 1.0 CreateDXGIFactory adapter reject them with E_INVALIDARG (e.g. FFXIV DX11).
+bool d3d11_supports_keyed_mutex(ID3D11Device* device) {
+    if (!device) return true;
+    IDXGIDevice* dxgi = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) || !dxgi) return false;
+    IDXGIAdapter* adapter = nullptr;
+    const HRESULT got = dxgi->GetAdapter(&adapter);
+    dxgi->Release();
+    if (FAILED(got) || !adapter) return false;
+    IDXGIFactory1* factory1 = nullptr;
+    const bool ok = SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory1))) && factory1 != nullptr;
+    if (factory1) factory1->Release();
+    adapter->Release();
+    return ok;
+}
+}  // namespace
+
+bool Device::d3d11_keyed_handover(ID3D11Device* device) const {
     // Default on when the driver exposes VK_KHR_win32_keyed_mutex: on AMD's Windows D3D11 driver a shared
     // ID3D11Fence alone occasionally lets Vulkan read the shared twin before D3D11's CopyResource is visible,
     // feeding the previous frame's NR output back in (periodic bright/dark flashes). NR_D11_VK_KEYED_MUTEX=0
@@ -635,12 +665,18 @@ bool Device::d3d11_keyed_handover() const {
         std::call_once(warned, [] {
             log("[nr] bridge: VK_KHR_win32_keyed_mutex unavailable; falling back to the shared fence for D3D11 hand-overs");
         });
+    } else if (device && !d3d11_supports_keyed_mutex(device)) {
+        static std::once_flag dxgi10_warned;
+        std::call_once(dxgi10_warned, [] {
+            log("[nr] bridge: D3D11 device uses a DXGI 1.0 adapter (no keyed mutexes); using the shared fence for D3D11 hand-overs");
+        });
+        return false;
     }
     return enabled && keyed_mutex_;
 }
 
 bool Device::create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                          std::string* why) {
+                          std::string* why, bool require_storage) {
     destroy(*out);
     const VkFormat vk = vulkan_colour_format_of(format);
     if (vk == VK_FORMAT_UNDEFINED) {
@@ -658,22 +694,36 @@ bool Device::create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height,
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     bool dedicated = false;
     if (storage && !external_ok(vk, base | VK_IMAGE_USAGE_STORAGE_BIT, type, &dedicated)) storage = false;
+    if (require_storage && !storage) {
+        *why = "the shared depth image cannot be written by a shader";
+        return false;
+    }
     if (!storage && !external_ok(vk, base, type, &dedicated)) {
         *why = "the driver cannot import a D3D11 texture of VkFormat " + std::to_string(unsigned(vk));
         return false;
     }
+    const bool keyed = d3d11_keyed_handover(device);
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width; desc.Height = height; desc.MipLevels = 1; desc.ArraySize = 1;
     desc.Format = format; desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (storage ? D3D11_BIND_UNORDERED_ACCESS : 0);
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
-                     (d3d11_keyed_handover() ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED);
+                     (keyed ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED);
     ID3D11Texture2D* texture = nullptr;
     HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
+    if (FAILED(hr) && !require_storage && (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
+        external_ok(vk, base, type, &dedicated)) {
+        storage = false;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        hr = device->CreateTexture2D(&desc, nullptr, &texture);
+    }
     if (FAILED(hr)) {
-        char text[96];
-        std::snprintf(text, sizeof text, "could not create a shared D3D11 texture (0x%08lX)", (unsigned long)hr);
+        char text[224];
+        std::snprintf(text, sizeof text,
+                      "could not create a shared D3D11 texture (0x%08lX; fmt %u, %ux%u, bind 0x%x, misc 0x%x, fl 0x%x, flags 0x%x)",
+                      (unsigned long)hr, unsigned(format), width, height, unsigned(desc.BindFlags),
+                      unsigned(desc.MiscFlags), unsigned(device->GetFeatureLevel()), unsigned(device->GetCreationFlags()));
         *why = text;
         return false;
     }
@@ -694,6 +744,7 @@ bool Device::create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height,
     if (!ok) { texture->Release(); return false; }
     out->d3d = texture;
     out->dxgi = format;
+    out->keyed = keyed;
     out->device = device;
     return true;
 }
@@ -745,6 +796,7 @@ bool Device::create_d3d10(ID3D10Device* device, uint32_t width, uint32_t height,
     if (!import_image(handle, type, width, height, vk, false, out, why)) { texture->Release(); return false; }
     out->d3d = texture;
     out->dxgi = format;
+    out->keyed = true;
     out->device = device;
     return true;
 }
@@ -776,10 +828,22 @@ bool Device::submit_keyed(Job* job, uint64_t generation, const std::vector<const
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.pNext = &km;
     si.commandBufferCount = 1; si.pCommandBuffers = &job->cmd;
+    // (a network run in parts: Device::piece) the release goes with the last part
+    VkWin32KeyedMutexAcquireReleaseInfoKHR last_km{VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR};
+    VkSubmitInfo last{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    if (job->parts) {
+        km.releaseCount = 0; km.pReleaseSyncs = nullptr; km.pReleaseKeys = nullptr;
+        last_km.releaseCount = uint32_t(memories.size());
+        last_km.pReleaseSyncs = memories.data();
+        last_km.pReleaseKeys = release.data();
+        last.pNext = &last_km;
+    }
     VkResult r;
+    bool abandoned = false;
     {
         std::lock_guard<std::mutex> guard(queue_mutex_);
-        r = vkQueueSubmit(queue_, 1, &si, job->fence);
+        r = vkQueueSubmit(queue_, 1, &si, job->parts ? VK_NULL_HANDLE : job->fence);
+        if (r == VK_SUCCESS && job->parts) r = submit_parts_locked(job, last, &abandoned);
     }
     {
         std::lock_guard<std::mutex> guard(jobs_mutex_);
@@ -791,6 +855,7 @@ bool Device::submit_keyed(Job* job, uint64_t generation, const std::vector<const
         } else {
             job->state = Job::Submitted;
             job->submitted = ++g_submits;
+            if (abandoned && job->dropped) calls.push_back(job->dropped);   // (its later parts did not run)
         }
     }
     for (auto& c : calls) c();
@@ -929,10 +994,39 @@ Job* Device::begin_locked(std::string* why, const void* owner) {
     job->owner = owner;
     job->dropped = nullptr;
     job->images.clear();
+    job->parts = 0;
     return job;
 }
 
 VkCommandBuffer Device::command_buffer(Job* job) const { return job ? job->cmd : VK_NULL_HANDLE; }
+
+VkCommandBuffer Device::piece(Job* job) {
+    static std::atomic<bool> said{false};
+    if (!job || job->state != Job::Recording) return VK_NULL_HANDLE;
+    if (job->parts >= job->more.size()) {
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool_; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+        VkCommandBuffer c = VK_NULL_HANDLE;
+        if (const VkResult e = vkAllocateCommandBuffers(device_, &ai, &c); e != VK_SUCCESS) {
+            if (!said.exchange(true))
+                log("[nr] bridge: a further command buffer for a network run in parts could not be made (%d); the run's "
+                    "parts so far take the rest of it", int(e));
+            return VK_NULL_HANDLE;
+        }
+        job->more.push_back(c);
+    }
+    const VkCommandBuffer c = job->more[job->parts];
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkResetCommandBuffer(c, 0) != VK_SUCCESS || vkBeginCommandBuffer(c, &bi) != VK_SUCCESS) {
+        if (!said.exchange(true))
+            log("[nr] bridge: a further command buffer for a network run in parts could not be begun; the run's parts so "
+                "far take the rest of it");
+        return VK_NULL_HANDLE;
+    }
+    ++job->parts;
+    return c;
+}
 
 uint64_t Device::generation(const Job* job) const { return job ? job->gen : 0; }
 
@@ -989,8 +1083,10 @@ void Device::acquire(Job* job, const std::vector<const Image*>& images) {
 }
 
 bool Device::end(Job* job, std::string* why) {
-    ownership(job->cmd, job->images, family_, false);
-    if (vkEndCommandBuffer(job->cmd) != VK_SUCCESS) {
+    ownership(job->last(), job->images, family_, false);   // (after the caller's work: in its last part)
+    bool ended = vkEndCommandBuffer(job->cmd) == VK_SUCCESS;
+    for (uint32_t i = 0; i < job->parts; ++i) ended = vkEndCommandBuffer(job->more[i]) == VK_SUCCESS && ended;
+    if (!ended) {
         *why = "could not close the bridge command buffer";
         abort(job);
         return false;
@@ -1095,10 +1191,22 @@ bool Device::submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wa
     si.waitSemaphoreCount = 1; si.pWaitSemaphores = &wait; si.pWaitDstStageMask = &stage;
     si.commandBufferCount = 1; si.pCommandBuffers = &job->cmd;
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &signal;
+    // (a network run in parts: Device::piece) the signal goes with the last part
+    VkTimelineSemaphoreSubmitInfo last_ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    VkSubmitInfo last{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    if (job->parts) {
+        ts.signalSemaphoreValueCount = 0; ts.pSignalSemaphoreValues = nullptr;
+        si.signalSemaphoreCount = 0; si.pSignalSemaphores = nullptr;
+        last_ts.signalSemaphoreValueCount = 1; last_ts.pSignalSemaphoreValues = &signal_value;
+        last.pNext = &last_ts;
+        last.signalSemaphoreCount = 1; last.pSignalSemaphores = &signal;
+    }
     VkResult r;
+    bool abandoned = false;
     {
         std::lock_guard<std::mutex> guard(queue_mutex_);
-        r = vkQueueSubmit(queue_, 1, &si, job->fence);
+        r = vkQueueSubmit(queue_, 1, &si, job->parts ? VK_NULL_HANDLE : job->fence);
+        if (r == VK_SUCCESS && job->parts) r = submit_parts_locked(job, last, &abandoned);
     }
     {
         std::lock_guard<std::mutex> guard(jobs_mutex_);
@@ -1114,11 +1222,34 @@ bool Device::submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wa
                 static bool said = false;
                 if (!said) { said = true; log("[nr] bridge: frames ran in another order than they were recorded; history restarts"); }
                 calls.push_back(job->dropped);
+            } else if (abandoned && job->dropped) {
+                calls.push_back(job->dropped);   // (its later parts did not run: the history starts again)
             }
         }
     }
     for (auto& c : calls) c();
     return r == VK_SUCCESS;
+}
+
+VkResult Device::submit_parts_locked(Job* job, const VkSubmitInfo& last, bool* abandoned) {
+    VkResult r = VK_SUCCESS;
+    for (uint32_t i = 0; i < job->parts && r == VK_SUCCESS; ++i) {
+        const bool end = i + 1 == job->parts;
+        VkSubmitInfo si = end ? last : VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1; si.pCommandBuffers = &job->more[i];
+        r = VK_ERROR_UNKNOWN;
+        for (int attempt = 0; attempt < 2 && r != VK_SUCCESS; ++attempt)
+            r = test_fault("present_part") ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                           : vkQueueSubmit(queue_, 1, &si, end ? job->fence : VK_NULL_HANDLE);
+    }
+    if (r == VK_SUCCESS) return r;
+    *abandoned = true;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        log("[nr] bridge: a part of a network run in parts could not be submitted (%d); that frame's later parts did not "
+            "run (the network starts afresh)", int(r));
+    nr::gpu::split_runs_abandoned.fetch_add(1, std::memory_order_acq_rel);
+    return vkQueueSubmit(queue_, 1, &last, job->fence);   // (the signals, so nothing waits for ever; the fence)
 }
 
 

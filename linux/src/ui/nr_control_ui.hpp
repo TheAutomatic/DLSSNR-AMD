@@ -61,6 +61,13 @@ inline void help(const char* text) {
 // NR Control's paged layout (nr_pe_menu.cpp): a page's parts are titled groups, always open. Elsewhere (the ReShade
 // Add-ons page) they stay collapsible headers.
 inline bool& paged() { static bool on = false; return on; }
+// Tests (NR_CONTROL_CLICKS, nr_pe_menu.cpp): the item just drawn, by its key's name ("<key>=<value>" for a list's
+// value, "<section>.<key>" for a file key). The hook is set there only; elsewhere this does nothing.
+using TestMark = void (*)(const char* key, int value, const char* section);
+inline TestMark& test_mark_hook() { static TestMark f = nullptr; return f; }
+inline void test_mark(const char* key, int value = -1, const char* section = nullptr) {
+    if (TestMark f = test_mark_hook()) f(key, value, section);
+}
 inline bool section(const char* title, ImGuiTreeNodeFlags flags = 0) {
     if (!paged()) return ImGui::CollapsingHeader(tr(title), flags);
     ImGui::Spacing();
@@ -85,6 +92,7 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
         case renodx_keys::kBool: {
             bool v = a.b(i);
             if (ImGui::Checkbox(tr(k.label), &v)) { a.b(i) = v; changed = true; }
+            test_mark(k.name);
             break;
         }
         case renodx_keys::kUint: {
@@ -98,10 +106,21 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
                 const int shown_v = v >= 0 && v < int(items.size()) ? v : int(k.def);
                 const char* shown = shown_v >= 0 && shown_v < int(items.size()) ? items[size_t(shown_v)].second : "";
                 if (*shown == '~') ++shown;
-                if (ImGui::BeginCombo(tr(k.label), tr(shown))) {
+                if (k.order) {   // (the menu's order of the values: k.order's digits; the values unchanged)
+                    std::vector<std::pair<int, const char*>> o;
+                    for (const char* d = k.order; *d; ++d) {
+                        const int n = *d - '0';
+                        if (n >= 0 && n < int(items.size())) o.push_back(items[size_t(n)]);
+                    }
+                    if (o.size() == items.size()) items.swap(o);
+                }
+                const bool opened = ImGui::BeginCombo(tr(k.label), tr(shown));
+                if (!opened) test_mark(k.name);   // (open: the last item is its list's window)
+                if (opened) {
                     for (const auto& [n, name] : items) {
                         if (*name == '~') continue;
                         if (ImGui::Selectable(tr(name), n == v) && n != v) { a.u(i) = uint32_t(n); changed = true; }
+                        test_mark(k.name, n);
                     }
                     ImGui::EndCombo();
                 }
@@ -109,6 +128,7 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
                 auto it = pending.find(id);
                 int v = it != pending.end() ? int(it->second) : int(a.u(i));
                 if (ImGui::SliderInt(tr(k.label), &v, int(k.lo), int(hi), "%d", ImGuiSliderFlags_AlwaysClamp)) pending[id] = float(v);
+                test_mark(k.name);
                 if (ImGui::IsItemDeactivatedAfterEdit() && pending.count(id)) {
                     a.u(i) = uint32_t(pending[id]); pending.erase(id); changed = true;
                 }
@@ -121,6 +141,7 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
             char fmt[8];
             std::snprintf(fmt, sizeof fmt, "%%.%uf", unsigned(k.decimals));
             if (ImGui::SliderFloat(tr(k.label), &v, k.lo, k.hi, fmt, ImGuiSliderFlags_AlwaysClamp)) pending[id] = v;
+            test_mark(k.name);
             if (ImGui::IsItemDeactivatedAfterEdit() && pending.count(id)) {
                 a.f(i) = pending[id]; pending.erase(id); changed = true;
             }
@@ -155,13 +176,22 @@ bool draw_key(A& a, int i, float hi_limit = 0.f) { return draw_key_in(renodx_key
 
 // A whole key table (the .asi's wilsjo2 layer page), group by group in its order. True when anything was committed.
 template <class A>
-bool draw_table(const renodx_keys::Key* table, int count, A& a, const std::function<void()>& after_first = {}) {
+bool draw_table(const renodx_keys::Key* table, int count, A& a, const std::function<void()>& after_first = {},
+                const std::function<bool()>& reuse_group = {}) {
     bool changed = false;
     std::vector<const char*> groups;
     for (int i = 0; i < count; ++i) {
         bool seen = false;
         for (const char* g : groups) seen |= std::strcmp(g, table[i].group) == 0;
         if (!seen) groups.push_back(table[i].group);
+    }
+    // `reuse_group` (the layer page's Frame reuse group, draw_frame_reuse_in): after Peripheral compression
+    static const char reuse_slot[] = "";
+    if (reuse_group) {
+        size_t at = groups.size();
+        for (size_t i = 0; i < groups.size(); ++i)
+            if (std::strcmp(groups[i], "Peripheral compression") == 0) at = i + 1;
+        groups.insert(groups.begin() + std::ptrdiff_t(at), reuse_slot);
     }
     // the wilsjo2 Resolution group: what applies at this Model resolution (greyed with the reason, the value kept)
     int working = -1, transfer = -1;
@@ -173,11 +203,12 @@ bool draw_table(const renodx_keys::Key* table, int count, A& a, const std::funct
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         if (gi == 1 && after_first) after_first();
         const char* g = groups[gi];
+        if (g == reuse_slot) { changed |= reuse_group(); continue; }
         if (!ImGui::CollapsingHeader(tr(g))) continue;   // every group folded at first
         for (int i = 0; i < count; ++i) {
             if (std::strcmp(table[i].group, g) != 0) continue;
             const char* n = table[i].name;
-            if (std::strcmp(n, "FrameReuse") == 0) continue;   // the layer page's own line (draw_frame_reuse_in)
+            if (std::strncmp(n, "FrameReuse", 10) == 0) continue;   // the layer page's Frame reuse group (draw_frame_reuse_in)
             const char* why = nullptr;
             if (working >= 0) {
                 const float scale = a.f(working);
@@ -201,7 +232,7 @@ bool draw_table(const renodx_keys::Key* table, int count, A& a, const std::funct
 // Placement, output rectangles, game exposure and frame-generation timing belong to the OptiScaler route.
 inline bool on_route(const char* name, Route route) {
     // frame reuse: the .asi's routes only (the ReShade route hands no motion vectors / depth to it)
-    if (std::strcmp(name, "NRFrameReuse") == 0) return route != Route::kReShade;
+    if (std::strncmp(name, "NRFrameReuse", 12) == 0) return route != Route::kReShade;
     if (route == Route::kOptiScaler) return true;
     // Present is still the OptiScaler route: its frame-generation controls remain available.
     if (route == Route::kOptiScalerPresent &&
@@ -216,9 +247,13 @@ inline bool on_route(const char* name, Route route) {
 // capture button and status, drawn at the end of the Screenshot group.
 // `keep` (optional): a key it returns false for is left out (the .asi's layer page: the layer's own Enabled and Placement
 // replace Enabled and NRHookPoint, and NR on / off and the screenshot keys are NR Control's, for all layers).
+// `look_unmade` (optional): the layer's note when its look's images could not be made (nr::control::kLookUnmadeNote) -
+// said in yellow under the header of the group whose setting needs them, folded or not.
+// `reuse_group` (optional): the layer page's Frame reuse group (draw_frame_reuse_in), after Peripheral compression.
 template <class A>
 bool draw_renodx(A& a, Route route, bool running, const std::function<void()>& screenshot = {},
-                 const std::function<bool(const char*)>& keep = {}, bool have_motion = false) {
+                 const std::function<bool(const char*)>& keep = {}, bool have_motion = false,
+                 const char* look_unmade = nullptr, const std::function<bool()>& reuse_group = {}) {
     using namespace renodx_keys;
     bool changed = false;
     std::vector<const char*> groups;
@@ -226,6 +261,23 @@ bool draw_renodx(A& a, Route route, bool running, const std::function<void()>& s
         bool seen = false;
         for (const char* g : groups) seen |= std::strcmp(g, kKeys[i].group) == 0;
         if (!seen) groups.push_back(kKeys[i].group);
+    }
+    // Peripheral compression (appended to the table) right after Resolution, the setting it works with
+    for (size_t i = 0; i < groups.size(); ++i)
+        if (std::strcmp(groups[i], "Peripheral compression") == 0) {
+            const char* g = groups[i];
+            groups.erase(groups.begin() + std::ptrdiff_t(i));
+            for (size_t j = 0; j < groups.size(); ++j)
+                if (std::strcmp(groups[j], "Resolution") == 0) { groups.insert(groups.begin() + std::ptrdiff_t(j + 1), g); g = nullptr; break; }
+            if (g) groups.push_back(g);
+            break;
+        }
+    static const char reuse_slot[] = "";
+    if (reuse_group) {
+        size_t at = groups.size();
+        for (size_t i = 0; i < groups.size(); ++i)
+            if (std::strcmp(groups[i], "Peripheral compression") == 0) at = i + 1;
+        groups.insert(groups.begin() + std::ptrdiff_t(at), reuse_slot);
     }
     auto value_of = [&](const char* name) -> float {
         const int i = key_index(name);
@@ -237,13 +289,19 @@ bool draw_renodx(A& a, Route route, bool running, const std::function<void()>& s
             default: return 0.f;
         }
     };
+    // the group of the setting that needs the look's images: Peripheral compression (it always carries the change back),
+    // else Resolution (below the frame's extent), else Adjust NR's look, else Composition (Detail stability)
+    const char* look_group = !look_unmade ? nullptr
+        : value_of("NRSpatialCompression") != 0.f ? "Peripheral compression"
+        : value_of("NRResolutionScale") < 1.f || value_of("NRFollowInputRes") != 0.f ? "Resolution"
+        : value_of("NRLookMode") != 0.f ? "Adjust NR's look" : "Composition";
     // One group's keys, greyed where the value does nothing now; `pass`: a "Pass N" group's N (0: none)
     auto keys_of = [&](const char* g, int pass) {
         for (int i = 0; i < kCount; ++i) {
             const Key& k = kKeys[i];
             if (std::strcmp(k.group, g) != 0 || !on_route(k.name, route) || (keep && !keep(k.name))) continue;
             if (!running && std::strcmp(k.name, "Enabled") != 0) continue;
-            if (std::strcmp(k.name, "NRFrameReuse") == 0) continue;   // the layer page's own line (draw_frame_reuse)
+            if (std::strncmp(k.name, "NRFrameReuse", 12) == 0) continue;   // the layer page's Frame reuse group (draw_frame_reuse)
             bool off = false;   // greyed out: the value is kept but does nothing now
             if (std::strncmp(k.name, "NRLook", 6) == 0 && std::strcmp(k.name, "NRLookMode") != 0 &&
                 std::strcmp(k.name, "NRLookUpsample") != 0)
@@ -252,6 +310,10 @@ bool draw_renodx(A& a, Route route, bool running, const std::function<void()>& s
                 value_of("NRLookStabilize") == 0.f)
                 off = true;
             if (std::strcmp(k.name, "NRSkinStructure") == 0) off = value_of("NRAutoMask") == 0.f;
+            if (std::strncmp(k.name, "NRSpatial", 9) == 0 && std::strcmp(k.name, "NRSpatialCompression") != 0)
+                off = value_of("NRSpatialCompression") == 0.f;
+            // with Peripheral compression on, its own Upsampling enlarges NR's change (NRSpatialUpsample)
+            if (std::strcmp(k.name, "NRLookUpsample") == 0) off = value_of("NRSpatialCompression") != 0.f;
             if (pass) {
                 char follow[32];
                 std::snprintf(follow, sizeof follow, "NRPass%dFollowPass1", pass);
@@ -272,13 +334,14 @@ bool draw_renodx(A& a, Route route, bool running, const std::function<void()>& s
     for (const char* g : groups) {
         const bool first = std::strcmp(g, "Neural Rendering") == 0;
         if (!running && !first) break;
+        if (g == reuse_slot) { changed |= reuse_group(); continue; }
         int pass = 0;   // "Pass 2", "Pass 3", "Pass 4 and later"
         if (std::strncmp(g, "Pass ", 5) == 0) pass = g[5] - '0';
         if (pass) continue;   // drawn inside Passes (legacy)
         bool any = false;   // a group with nothing left to show (the .asi's layer page) gets no header
         for (int i = 0; i < kCount && !any; ++i)
             any = std::strcmp(kKeys[i].group, g) == 0 && on_route(kKeys[i].name, route) && (!keep || keep(kKeys[i].name)) &&
-                  std::strcmp(kKeys[i].name, "NRFrameReuse") != 0 &&
+                  std::strncmp(kKeys[i].name, "NRFrameReuse", 12) != 0 &&
                   (running || std::strcmp(kKeys[i].name, "Enabled") == 0);
         if (!any && !(screenshot && std::strcmp(g, "Screenshot") == 0)) continue;
         if (std::strcmp(g, "Passes") == 0) {
@@ -350,7 +413,10 @@ bool draw_renodx(A& a, Route route, bool running, const std::function<void()>& s
         // Tests: photograph one settings group with NR_CONTROL_DUMP.
         const char* test_group = std::getenv("NR_CONTROL_GROUP_OPEN");
         if (test_group) ImGui::SetNextItemOpen(std::strcmp(test_group, g) == 0);
-        if (!ImGui::CollapsingHeader(tr(g))) continue;   // every group folded at first
+        const bool open = ImGui::CollapsingHeader(tr(g));   // every group folded at first
+        if (look_group && std::strcmp(look_group, g) == 0)
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.3f, 1.0f), "%s: %s", tr("not running"), tr_text(look_unmade));
+        if (!open) continue;
         if (test_group) ImGui::SetScrollHereY(0.f);
         keys_of(g, pass);
         if (screenshot && std::strcmp(g, "Screenshot") == 0) screenshot();

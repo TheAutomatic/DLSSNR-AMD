@@ -21,6 +21,7 @@
 #include <vulkan/vulkan.h>
 #include "nr_pipeline_binary.hpp"
 
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1094,7 +1095,22 @@ struct Kernel {
             if (b >= kAliasBase && b - kAliasBase < bindings.size())
                 aliases.push_back({b, bindings[b - kAliasBase]});
         for (const auto& alias : aliases) alias_bindings.push_back(alias.first);
-        const uint32_t nb = uint32_t(bindings.size());
+        // A persistent Swin kernel with alias bindings (RDNA3's records): the buffers after the last binding its
+        // shader declares stay out of the layout. Those records were compiled against the declared bindings; the
+        // sixth buffer the host passes (fswinpup* declares five) put the aliases one slot further than the record
+        // reads them (issue #7: its counters landed in the weights; hangs from 1080p, wrong pictures below). Only
+        // these kernels: the per-layer ones keep the layout they run with.
+        const auto persistent_swin = [&] {
+            std::string k = spirv_path.substr(spirv_path.find_last_of("/\\") + 1);
+            if (k.rfind("g_", 0) == 0) k.erase(0, 2);
+            if (k.size() < 7 || k.rfind("fswinp", 0) != 0) return false;
+            return std::isdigit(static_cast<unsigned char>(k[6])) != 0 || k.compare(6, 2, "ds") == 0 ||
+                   k.compare(6, 2, "up") == 0;
+        };
+        uint32_t declared_end = uint32_t(bindings.size());
+        if (!aliases.empty() && images.empty() && persistent_swin())
+            while (declared_end > 0 && !declared.count(declared_end - 1)) --declared_end;
+        const uint32_t nb = declared_end;
         const uint32_t ni = uint32_t(images.size());
         const uint32_t na = uint32_t(aliases.size());
         const uint32_t n = nb + ni + na;

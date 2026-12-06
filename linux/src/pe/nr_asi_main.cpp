@@ -61,6 +61,8 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include "nr_frame_latency.hpp"
+#include "nr_ffx_pacing.hpp"
 #include <tlhelp32.h>
 #include <psapi.h>
 
@@ -85,6 +87,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <deque>
+#include <condition_variable>
 
 #ifndef NR_BUILD_STAMP
 #define NR_BUILD_STAMP "unknown"
@@ -525,6 +529,10 @@ struct Tracked {
     uint64_t chain_version = 0;         // the chain the layers were last matched against
     ID3D12Resource* copy = nullptr;            // before the upscaler: the colour's region NR runs on
     D3D12_RESOURCE_STATES copy_state = D3D12_RESOURCE_STATE_COMMON;
+    // (a dynamic resolution) the region's size the copy was last used at, and whether it has moved: then the copy is made
+    // at the colour's allocation (every region fits) instead of at each region's size
+    uint32_t copy_w = 0, copy_h = 0;
+    bool copy_drs = false;
     ID3D12Resource* mirror = nullptr;          // before the upscaler: the colour as the game made it, NR's answer in its
     D3D12_RESOURCE_STATES mirror_state = D3D12_RESOURCE_STATE_COMMON;   // region - handed to the upscaler
     ID3D12Resource* out_copy = nullptr;        // after the upscaler, for an output subrect: its region
@@ -666,6 +674,7 @@ struct Chain {
     nr::pe::InspectConfig inspect;     // [Inspect]: NR Control's comparison
     nr::pe::HudFixConfig hud;          // [HudFix]
 };
+namespace pace { void configure(bool anti_latency, bool pacing); }
 // Under g_lock. A snapshot: an evaluate keeps the chain it started with while it lets go of the lock.
 std::shared_ptr<const Chain> chain_now() {
     static nr::pe::ChainFile file;
@@ -706,6 +715,18 @@ std::shared_ptr<const Chain> chain_now() {
     }
     chain.inspect = config.inspect;
     chain.hud = config.hud;
+    {   // Anti-Latency ([AntiLatency]) and even frame pacing (a layer with unidirectional, unsplit frame reuse and its pacing on)
+        bool pacing = false;
+        for (const Layer& l : chain.layers) {
+            if (l.cfg.processing == nr::pe::Processing::kWilsjo2)
+                pacing |= l.w2.frame_reuse && nr::frame_reuse::mode_whole(l.w2.frame_reuse_mode) && l.w2.frame_reuse_pacing;
+            else {
+                const auto& v = l.cfg.renodx.values;
+                pacing |= v.frame_reuse && nr::frame_reuse::mode_whole(v.frame_reuse_mode) && v.frame_reuse_pacing;
+            }
+        }
+        pace::configure(config.anti_latency.enabled, pacing);
+    }
     chain.output_rect = config.output_rect;
     ++chain.version;
     std::vector<int> numbers;
@@ -777,6 +798,25 @@ void match_layers(Tracked& t, const Chain& chain) {
 void layer_note(const Layer& l, uint32_t placement, uint32_t state, const char* note) {
     nr::pe::control::layer_ran(row_number(l), l.cfg.processing == nr::pe::Processing::kWilsjo2 ? 1u : 0u, placement, state,
                                note);
+}
+
+// A layer after the upscaler on an output it cannot write in place, when no copy of ours could be made (its format
+// has no writable twin, or no video memory): it does not run that frame and NR Control says why - nothing in its place.
+void copy_refused(const Layer& l, DXGI_FORMAT format, uint32_t w, uint32_t h) {
+    static DXGI_FORMAT said = DXGI_FORMAT_UNKNOWN;
+    if (said != format) {
+        said = format;
+        log("[nr] after the upscaler: a writable copy of the output (DXGI format %d, %ux%u) could not be made; the layer "
+            "does not run on these frames", int(format), w, h);
+    }
+    layer_note(l, 0, 3, "a writable copy of the output could not be made");
+}
+
+void skip_before_layers(const std::vector<const Layer*>& before, bool nr_on, const char* note) {
+    for (const Layer* l : before) {
+        if (l->cfg.processing == nr::pe::Processing::kWilsjo2 && !nr_on) continue;
+        layer_note(*l, 1u, 3u, note);
+    }
 }
 
 LayerState& layer_state(Tracked& t, const Layer& l) {
@@ -855,6 +895,10 @@ bool ensure_mirror(ID3D12Device* device, ID3D12Resource*& tex, D3D12_RESOURCE_ST
     return true;
 }
 
+bool rect_fits(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t tw, uint32_t th) {
+    return w && h && x < tw && y < th && w <= tw - x && h <= th - y;
+}
+
 void copy_region(ID3D12GraphicsCommandList* cmd, ID3D12Resource* dst, uint32_t dx, uint32_t dy, ID3D12Resource* src,
                  uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     D3D12_TEXTURE_COPY_LOCATION d{}, s{};
@@ -894,6 +938,8 @@ bool read_frame(const NVSDK_NGX_Parameter* p, const Tracked& t, Frame& f) {
         evaluate_render_size(p, t.create, uint32_t(cd.Width), cd.Height, &f.render_w, &f.render_h);
     f.color_x = get_uint(p, "DLSS.Input.Color.Subrect.Base.X");
     f.color_y = get_uint(p, "DLSS.Input.Color.Subrect.Base.Y");
+    const uint32_t cw = uint32_t(cd.Width), ch = cd.Height;
+    if (!cw || !ch) return false;
     // (the output's base only where the create turned output subrects on, as OptiScaler places it; create not seen: given)
     f.out_x = t.create.out_subrects != 0 ? get_uint(p, "DLSS.Output.Subrect.Base.X") : 0;
     f.out_y = t.create.out_subrects != 0 ? get_uint(p, "DLSS.Output.Subrect.Base.Y") : 0;
@@ -983,9 +1029,10 @@ bool inspect_copy(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Re
 // off), or the comparison of before (`off`, taken by inspect_copy) and now.
 void inspect_show(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const nr::pe::InspectConfig& ic, ID3D12Resource* off,
                   D3D12_RESOURCE_STATES& off_state, ID3D12Resource*& on, D3D12_RESOURCE_STATES& on_state,
-                  ID3D12Resource* frame) {
+                  ID3D12Resource* frame, uint32_t pw = 0, uint32_t ph = 0) {
     if (!off) return;
-    const D3D12_RESOURCE_DESC d = frame->GetDesc();
+    D3D12_RESOURCE_DESC d = frame->GetDesc();
+    if (pw && ph) { d.Width = pw; d.Height = ph; }   // (a dynamic resolution: the region in our larger copy)
     if (!ic.apply_model) {
         transition(cmd, off, off_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transition(cmd, frame, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1076,6 +1123,10 @@ bool run_renodx(ID3D12GraphicsCommandList* cmd, LayerState& ls, const Layer& lay
     rf.pre_exposure = f.pre_exposure;
     rf.exposure = f.exposure;
     rf.exposure_state = uint32_t(st.exposure);
+    {   // (a dynamic resolution) our copy made for a range of sizes: the picture's extent in it
+        const D3D12_RESOURCE_DESC td = target->GetDesc();
+        if (!colour && (uint64_t(w) < td.Width || h < td.Height)) { rf.picture_width = w; rf.picture_height = h; }
+    }
     route::begin_run(rf);
     route::note_encode(hdr, w, h);
     route::set_direct(colour ? nullptr : target);
@@ -1396,6 +1447,14 @@ struct PresentPath {
     ID3D12GraphicsCommandList* list = nullptr;
     ID3D12Fence* fence = nullptr;
     uint64_t submitted = 0, slot_value[kPresentRing] = {};
+    // An unsplit frame reuse network run's further parts (nr::pe::PresentPieces): lists of their own a ring slot has,
+    // executed one by one after the slot's list - each its own GPU job (made when first wanted; the slot's fence covers them)
+    std::vector<nr::pe::D3d12PieceList> pieces[kPresentRing];
+    // The staged submission's fence (execute_d3d12_parts_staged): signalled after each part, its own event to wait on
+    ID3D12Fence* piece_fence = nullptr;
+    HANDLE piece_event = nullptr;
+    uint64_t piece_value = 0;
+    void release_pieces() { for (auto& ring : pieces) nr::pe::d3d12_release_pieces(ring); }
     // HUD FIX's chain capture: its HUD count copied out by the slot's list (READBACK, 512 bytes a slot) and the image
     // whose copy it was checking (0: none in that slot)
     ID3D12Resource* hud_rb = nullptr;
@@ -1562,17 +1621,23 @@ bool reuse_needs_vectors_only() {
 }
 // A layer whose picture is shown later: frame reuse - the pair tools, DLSS-G's hand-over, the per-Present age and the
 // guide cuts follow it
-bool delayed_layer(const Layer& l) { return reuse_layer(l); }
+// (unidirectional frame reuse: nothing shown late - not delayed, not grouped; it runs alone at its Present)
+bool uni_reuse_layer(const Layer& l) {
+    return reuse_layer(l) && nr::frame_reuse::mode_uni(renodx_layer(l) ? l.cfg.renodx.values.frame_reuse_mode : l.w2.frame_reuse_mode);
+}
+bool delayed_layer(const Layer& l) { return reuse_layer(l) && !uni_reuse_layer(l); }
 // The delayed Present stages that run in a chain: frame reuse layers only where no Interleaved layer is (beside one each
 // is left out), several of them one group
 unsigned delayed_present_runs(const std::vector<Layer>& layers, bool interleaved_conflict) {
     if (interleaved_conflict) return 0u;
-    return unsigned(std::count_if(layers.begin(), layers.end(), [](const Layer& l) { return present_layer(l) && reuse_layer(l); }));
+    return unsigned(std::count_if(layers.begin(), layers.end(), [](const Layer& l) { return present_layer(l) && delayed_layer(l); }));
 }
 // Two-sided reuse needs the following rendered frame. An upscaler consumes
 // its input and returns its output in the same evaluation.
 bool refuse_reuse_placement(const Layer& layer) {
     if (present_layer(layer) || !reuse_layer(layer)) return false;
+    // (unidirectional: nothing shown late - every placement: after the upscaler, and before it on its jittered input)
+    if (uni_reuse_layer(layer)) return false;
     const int row=row_number(layer);
     const unsigned place=layer.cfg.placement==nr::pe::Placement::kBefore?1u:0u;
     layer_note(layer,place,3,nr::frame_reuse::placement);
@@ -1584,14 +1649,22 @@ bool refuse_reuse_placement(const Layer& layer) {
 void group_reuse(nr::frame_pair::PresentAge& age,const std::vector<const Layer*>& runs) {
     if (age.interleaved_conflict) return;
     unsigned first=unsigned(runs.size()),last=0,count=0;
-    for (unsigned i=0;i<runs.size();++i) if (reuse_layer(*runs[i])) {
+    for (unsigned i=0;i<runs.size();++i) if (delayed_layer(*runs[i])) {
         first=std::min(first,i);last=i;++count;
     }
     if (count<2) return;
     age.group_first=first;age.group_size=last-first+1;
     age.paired=count!=age.group_size;
+    // (its kind: the last delayed layer's - the one whose stage schedules the group; a member of the other kind is left out)
+    const Layer& tail=*runs[last];
+    age.group_whole=(renodx_layer(tail) ? tail.cfg.renodx.values.frame_reuse_mode : tail.w2.frame_reuse_mode)==3u;
+    age.group_followed=last+1<runs.size();
     age.isolate_chain=true;
 
+}
+// A delayed member of the group's own Bidirectional kind (the other kind is refused inside it and keeps its reason)
+bool group_kind(const Layer& l,const nr::frame_pair::PresentAge& age) {
+    return ((renodx_layer(l) ? l.cfg.renodx.values.frame_reuse_mode : l.w2.frame_reuse_mode)==3u)==age.group_whole;
 }
 
 // A real evaluate that omits its guides cuts that feature's stream. Do not
@@ -1600,7 +1673,7 @@ template<class Sets> void cut_reuse_guides(Sets& sets,uint32_t feature) {
     const auto chain=chain_now();
     for(const auto& layer:chain->layers) {
         if (refuse_reuse_placement(layer)) continue;
-        if (!present_layer(layer) || !delayed_layer(layer))continue;   // (frame reuse)
+        if (!present_layer(layer) || !reuse_layer(layer))continue;   // (frame reuse, every mode: no vectors carried past it)
         for(auto& guide:sets) if(guide.feature==feature) guide.serial=0;
     }
 }
@@ -1611,7 +1684,7 @@ void no_reuse_motion(const Layer& layer) {
 // With a single delayed layer at the end, its second half can run at the
 // start of the next Present, before any preceding layer touches network scratch.
 bool terminal_chain(const Chain& chain,const std::vector<const Layer*>& runs) {
-    return runs.size()>1 && reuse_layer(*runs.back()) &&
+    return runs.size()>1 && delayed_layer(*runs.back()) &&
            std::all_of(chain.layers.begin(),chain.layers.end(),present_layer) &&
            std::none_of(runs.begin(),runs.end()-1,[](const Layer* l){return delayed_layer(*l);});
 }
@@ -1706,7 +1779,44 @@ void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
 
 // After every ExecuteCommandLists (nr_pe_menu.hpp on_execute): a guide set recorded on one of these lists is submitted
 // on this queue; our fence on it is signalled after them, so a Present on another queue can tell when they ran.
+namespace pace {
+void executed(ID3D12CommandQueue*);
+bool holding();
+bool parts_possible();   // (below: whether a run asks for parts)
+nr::pe::PartsGate parts_gate();   // (below, after the worker's job queue: piece_gate_* as nr::pe::vk_submit_parts_staged asks)
+// The staged submission's gate on the even frame pacing worker (below, after its job queue): open while a present the
+// worker holds is due; seq0 = presents made when the frame began, deadline = when its parts must be in at the latest
+struct PieceGate { bool active = false; uint64_t seq0 = 0; double deadline = 0.0; };
+PieceGate piece_gate_begin();
+int piece_gate_check(const PieceGate& pg, double grace_ms, double horizon_ms, bool& imminent, bool& presented, double& wait_cap_ms);
+void piece_gate_wait(const PieceGate& pg, double max_ms);
+double now_ms();
+void sleep_until(double t);
+}
+
+// Unsplit frame reuse at the Present with even frame pacing: the screen waits for all GPU work queued before a
+// present goes in, so the held light frame's present, made while this heavy frame's network is being submitted, would
+// wait for the whole network. Its parts go in one by one (about two on the GPU at a time) and stop while the held
+// present is due (within 2.5 ms), until it has gone in + 1.5 ms; then the rest at once. The frame's deadline (or the
+// worker holding nothing) sends the rest at once too. The game thread waits here meanwhile.
+void execute_d3d12_parts_staged(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* first,
+                                const std::vector<ID3D12GraphicsCommandList*>& parts,
+                                ID3D12Fence* fence, HANDLE event, uint64_t& val) {
+    const nr::pe::PartsGate gate = pace::parts_gate();
+    const auto head = [&] {
+        ID3D12CommandList* one[] = {first};
+        queue->ExecuteCommandLists(1, one);
+    };
+    if (!gate.active) {
+        head();
+        nr::pe::d3d12_execute_parts(queue, parts);
+        nr::pe::staged_count(nr::pe::StagedOutcome::closed, pace::now_ms());
+        return;
+    }
+    nr::pe::d3d12_execute_parts_staged(queue, head, parts, fence, event, val, gate, "the Present layers (D3D12)");
+}
 void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* const* lists) {
+    pace::executed(queue);   // (Anti-Latency: the game thread's first lists of a frame)
     nr::asi::hudcap::d3d12_executed(count, lists, queue);   // HUD FIX's capture: the writes in the GPU's order
     std::lock_guard<std::mutex> guard(g_capture_lock);
     bool any = false;
@@ -1722,11 +1832,17 @@ void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* co
     if (!tracker.first) {
         ID3D12Device* device = nullptr;
         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
-            for (const auto& t : tickets) t->submitted({}); return;
+            for (const auto& t : tickets) t->submitted({});
+            { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a game queue's device could not be read: NR's recordings it runs are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
+            return;
         }
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&tracker.first)))) tracker.first = nullptr;
         device->Release();
-        if (!tracker.first) { for (const auto& t : tickets) t->submitted({}); return; }
+        if (!tracker.first) {
+            for (const auto& t : tickets) t->submitted({});
+            { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a completion fence for a game queue could not be made: NR's recordings it runs are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
+            return;
+        }
     }
     const uint64_t value = ++tracker.second;
     const bool signalled = SUCCEEDED(queue->Signal(tracker.first, value));
@@ -1736,6 +1852,7 @@ void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* co
         if (signalled) t->submitted([fence, value] { const auto done=fence->GetCompletedValue(); return done!=UINT64_MAX && done>=value; });
         else t->submitted({});
     }
+    if (!signalled) { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a game queue's completion fence could not be signalled: NR's recordings it ran then are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
     for (GuideSet& s : g_present.sets)
         if (s.queue == queue && !s.fence) { s.fence = tracker.first; s.value = tracker.second; }
 }
@@ -1787,7 +1904,9 @@ bool ensure_ring(ID3D12Device* device) {
     if (g_present.device == device && g_present.list) return true;
     if (g_present.list) { g_present.list->Release(); g_present.list = nullptr; }
     for (auto*& a : g_present.allocators) if (a) { a->Release(); a = nullptr; }
+    g_present.release_pieces();
     if (g_present.fence) { g_present.fence->Release(); g_present.fence = nullptr; }
+    if (g_present.piece_fence) { g_present.piece_fence->Release(); g_present.piece_fence = nullptr; }
     if (g_present.hud_rb) { g_present.hud_rb->Release(); g_present.hud_rb = nullptr; }
     for (auto& v : g_present.hud_rb_image) v = 0;
     g_present.clear_hud_inputs();
@@ -1800,6 +1919,10 @@ bool ensure_ring(ID3D12Device* device) {
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_present.fence))))
         return false;
     if (!g_present.event) g_present.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_present.piece_fence))))
+        g_present.piece_fence = nullptr;
+    if (!g_present.piece_event) g_present.piece_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_present.piece_value = 0;
     g_present.device = device;
     g_present.submitted = 0;
     for (auto& v : g_present.slot_value) v = 0;
@@ -2270,6 +2393,16 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     nr::gpu::Scope recording(nr::asi::hudcap::d3d12_recording(l));
     nr::asi::hudcap::d3d12_use_chain(hud_cap);
     g_d12_uses.touch();
+    // An unsplit frame reuse network run's parts (nr::pe::PresentPieces): further lists of this slot, executed in the order
+    // handed out after `l` - each its own GPU job (a compositor's work waits for one part, not the whole network). Not at
+    // DLSS-G's evaluate: its list is the game's, submitted by it. `parts`: the lists handed out this Present.
+    std::vector<ID3D12GraphicsCommandList*> parts;
+    nr::pe::PresentPieces pieces;
+    if (!at) pieces.next_d3d12 = [&parts, device, slot] {
+        return nr::pe::d3d12_piece_begin(device, g_present.pieces[slot], parts, "Present layers");
+    };
+    pieces.staged = !at && pace::parts_possible();   // (execute_d3d12_parts_staged: the held present between the parts)
+    const nr::pe::PiecesOn pieces_on(at ? nullptr : &pieces);
     // NRFrameReuse's even frames with frame generation: this frame's inputs it was handed valid until the present,
     // copied for the next Present (nr_asi_hudcap.hpp fg_delay)
     if (!at) nr::asi::hudcap::fg_delay_present(l);
@@ -2600,7 +2733,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         age.in_group=k>=age.group_first && k<age.group_first+age.group_size;
         age.group_index=age.in_group?unsigned(k-age.group_first):0;
         age.before_terminal=k+1<runs.size();
-        age.isolated_layer=age.isolate_chain && (age.in_group || reuse_layer(*runs[k].layer));
+        age.isolated_layer=age.isolate_chain && (age.in_group || delayed_layer(*runs[k].layer));
         auto* shown_guides=guides;
         if (age.frames) {
             shown_guides=nullptr;
@@ -2738,6 +2871,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
                     transition(l, g_present.target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     if (nr::asi::wilsjo2_convert(l, device, g_present.target, nullptr, g_present.linear, w, h, true)) {
                         done_run = nr::asi::wilsjo2_run(l, device, *pl.w2, wf, ws, g_present.linear, w, h, false);
+                        l = nr::pe::present_tail(l);   // (its network in parts: what follows goes into the last list)
                         if (done_run) {
                             transition(l, g_present.linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             // this layer's own delay this Present (the published one is the previous Present's)
@@ -2759,6 +2893,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
                 }
             } else {
                 done_run = nr::asi::wilsjo2_run(l, device, *pl.w2, wf, ws, g_present.target, w, h, false);
+                l = nr::pe::present_tail(l);
             }
             if (park_pq && done_run) pl.pq_index = (pl.pq_index + 1) % 3;
             pl.w2_reset = !done_run;
@@ -2818,12 +2953,14 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
                                        reset ? 1 : 0, nr::dlssnr::Controls6{}, g ? g->f.mv_x * share : 1.f,
                                        g ? g->f.mv_y * share : 1.f);
         }
+        l = nr::pe::present_tail(l);   // (its network in parts: what follows goes into the last list)
         route::end_run();
         if (g) pl.consumed = g->serial;
         ran = true;
             }();
+        l = nr::pe::present_tail(l);
         if (age.gathering() && age.group_index+1==age.group_size)
-            for(unsigned i=0;i<age.group_size;++i) if(reuse_layer(*run_layers[age.group_first+i]))
+            for(unsigned i=0;i<age.group_size;++i) if(delayed_layer(*run_layers[age.group_first+i]) && group_kind(*run_layers[age.group_first+i],age))
                 nr::pe::control::layer_reuse_group(row_number(*run_layers[age.group_first+i]),age.group_written,age.group_share,age.group_reason.c_str());
         if (k + 1 == runs.size() && (hud || (age.frames && shown_inputs() && shown_inputs()->source))) { fill_target(); hud_end(); }
         if (inspect && k == ib) {
@@ -2903,12 +3040,38 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         for (GuideSet* gs : readable) { gs->read_order = ++g_present.reads; gs->read_ticket = nr::gpu::current(); }
         return;
     }
-    if (FAILED(l->Close())) return;
+    // the slot's list, then the parts' lists in the order they were handed out (each its own ExecuteCommandLists: its
+    // own GPU job - vkd3d-proton submits every call apart)
+    ID3D12GraphicsCommandList* const first = g_present.list;
+    if (FAILED(first->Close())) return;
+    if (!nr::pe::d3d12_close_parts(parts)) {   // (as the slot's own list's: the Present keeps the game's image)
+        static bool said = false;
+        if (!said) { said = true; log("[nr] Present layers: a list of a network run in parts could not be closed; that Present keeps the game's image"); }
+        return;
+    }
     const uint64_t value = ++g_present.submitted;
     for (GuideSet* gs : readable) { gs->read_value = value; gs->read_order = ++g_present.reads; }
+    ID3D12Fence* const pfence = g_present.piece_fence;
+    if (pfence) pfence->AddRef();   // (kept while g_lock is open: the parts may take until the frame's deadline)
+    HANDLE const pevent = g_present.piece_event;
+    uint64_t pval = g_present.piece_value;
     guard.unlock();   // our own ExecuteCommandLists comes through on_execute
-    ID3D12CommandList* lists[] = {l};
-    queue->ExecuteCommandLists(1, lists);
+    if (parts.empty() || !pfence || !pevent) {
+        if (!parts.empty()) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                log("[nr] frame reuse (unsplit): the parts' fence could not be made: the network's parts go to the GPU at "
+                    "once (the held present waits for all of them)");
+            }
+        }
+        ID3D12CommandList* lists[] = {first};
+        queue->ExecuteCommandLists(1, lists);
+        nr::pe::d3d12_execute_parts(queue, parts);
+    } else {
+        execute_d3d12_parts_staged(queue, first, parts, pfence, pevent, pval);
+    }
+    if (pfence) pfence->Release();
     shot.submitted = true;
     const HRESULT signalled = queue->Signal(g_present.fence, value);
     std::lock_guard<std::mutex> relock(g_lock);
@@ -2918,6 +3081,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         log("[nr] Present layers: the queue's Signal failed (0x%08lX)", (unsigned long)signalled);
     }
     g_present.slot_value[slot] = value;
+    if (pval > g_present.piece_value) g_present.piece_value = pval;
     if (SUCCEEDED(signalled)) {   // F5's pair, once our list is done
         const uint8_t hdr = w2_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? 1 : w2_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 2 : 0;
         shot.deliver(g_present.fence, value, hdr, runs.size());
@@ -3112,8 +3276,18 @@ void pacing_watch() {
                     std::string v = value("drm-resident-vram:"), g = value("drm-resident-gtt:");
                     if (v.empty()) v = value("drm-memory-vram:");
                     if (g.empty()) g = value("drm-memory-gtt:");
-                    *v_kib += std::strtoull(v.c_str(), nullptr, 10);
-                    *g_kib += std::strtoull(g.c_str(), nullptr, 10);
+                    // the kernel prints a size in the largest unit it divides into: bytes, KiB or MiB (drm_file.c print_size)
+                    const auto kib = [](const std::string& s) -> uint64_t {
+                        char* end = nullptr;
+                        const uint64_t n = std::strtoull(s.c_str(), &end, 10);
+                        while (end && *end == ' ') ++end;
+                        if (end && std::strncmp(end, "GiB", 3) == 0) return n << 20;
+                        if (end && std::strncmp(end, "MiB", 3) == 0) return n << 10;
+                        if (end && std::strncmp(end, "KiB", 3) == 0) return n;
+                        return n >> 10;
+                    };
+                    *v_kib += kib(v);
+                    *g_kib += kib(g);
                 });
                 return any;
             };
@@ -3417,8 +3591,15 @@ void on_shown(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
 // original, written before the hook goes live - so a call that arrives the moment it does finds it. The system's DXGI
 // functions are patched in place by MinHook (hook_slot); any other module's only through the vtable slot.
 std::mutex g_sc_lock;
-std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_game_swapchains;   // the game's, with its queue (AddRef)
-std::unordered_map<IDXGISwapChain*, ID3D11Device*> g_game_swapchains11;       // a D3D11 game's, with its device (AddRef)
+std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_game_swapchains;   // the game's; nullptr when GetDevice() returns the queue (no COM ref held), else AddRef'd queue
+std::unordered_map<IDXGISwapChain*, ID3D11Device*> g_game_swapchains11;       // a D3D11 game's; nullptr when GetDevice() returns that device (no COM ref held), else AddRef'd device
+// a D3D11 swap chain forgotten (under g_sc_lock): the device held for it let go
+void forget11(IDXGISwapChain* sc) {
+    if (const auto it = g_game_swapchains11.find(sc); it != g_game_swapchains11.end()) {
+        if (it->second) it->second->Release();
+        g_game_swapchains11.erase(it);
+    }
+}
 bool game_swapchain(IDXGISwapChain* sc) {
     std::lock_guard<std::mutex> guard(g_sc_lock);
     return g_game_swapchains.count(sc) != 0;
@@ -3477,13 +3658,21 @@ void game_present_before(IDXGISwapChain* sc) {
     fg_pacing_restart();
     ID3D12CommandQueue* queue = nullptr;
     ID3D11Device* d11 = nullptr;
+    bool d3d12_self = false, d3d11_seen = false;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
         const auto it = g_game_swapchains.find(sc);
-        if (it != g_game_swapchains.end() && it->second) { queue = it->second; queue->AddRef(); }   // (fg_forget may let it go)
-        const auto it11 = g_game_swapchains11.find(sc);
-        if (it11 != g_game_swapchains11.end()) { d11 = it11->second; d11->AddRef(); }
+        if (it != g_game_swapchains.end()) {
+            if (it->second) { queue = it->second; queue->AddRef(); }   // (fg_forget may let it go)
+            else d3d12_self = true;
+        }
+        if (const auto it11 = g_game_swapchains11.find(sc); it11 != g_game_swapchains11.end()) {
+            if (it11->second) { d11 = it11->second; d11->AddRef(); }
+            else d3d11_seen = true;
+        }
     }
+    if (!queue && d3d12_self && FAILED(sc->GetDevice(IID_PPV_ARGS(&queue)))) queue = nullptr;
+    if (!queue && d3d11_seen && FAILED(sc->GetDevice(IID_PPV_ARGS(&d11)))) d11 = nullptr;
     struct Pin { ID3D12CommandQueue* q; ~Pin() { if (q) q->Release(); } } pin{queue};
     // NR_PRESENT_UNDER=1 (measurement only): leave the layers to NR Control's Present hook, under OptiScaler (and after
     // its frame generation), for comparing the two places
@@ -3665,6 +3854,218 @@ std::string take_game_sources() {   // the pacing thread: the last ten seconds' 
     return text;
 }
 
+// ---- Anti-Latency and even frame pacing (Linux) --------------------------------------------------------------------------
+// Anti-Latency ([AntiLatency] Enabled): the game's next frame starts no sooner than T after this one's (a wait after its DXGI
+// Present returns / at a Vulkan game's own present), T = the GPU's time a game frame x 1.015 + 0.03 ms: the GPU just short of
+// saturation, so no finished frame waits in a queue (AMD Anti-Lag's principle). The GPU's time a frame: a fence of ours
+// signalled on a D3D12 game's queue after its Present (the whole frame, frame generation's in-Present work too) against the
+// game thread's first ExecuteCommandLists of the frame; Vulkan / D3D11 games: the presents' completions.
+// Even frame pacing (a unidirectional unsplit layer's NRFrameReusePacing / FrameReusePacing): every present of the game's swap
+// chain (the newest made) is taken at winevulkan's vkQueuePresentKHR - vkd3d-proton's (on its "vkd3d_queue" thread, which
+// also submits the next frame: never held there), DXVK's and the game's own - and presented by a thread of ours at its time:
+// the game frame's start + D (the largest start -> done of the recent frames), k presents a game frame (frame generation) on an
+// even grid of the game frame's period / k, a present held at most one game frame. The device's queue calls then take our
+// queue lock (the D3D12 route does not hook them otherwise). Either switch: the presents go through the pacer (with pacing off
+// each is shown when done - the latency measured).
+namespace pace {
+std::atomic<bool> al{false}, hold{false};   // the switches as the chain has them (configure)
+bool on() { return al.load(std::memory_order_relaxed) || hold.load(std::memory_order_relaxed); }
+bool hold_on() { return hold.load(std::memory_order_relaxed); }
+bool limit_on() { return al.load(std::memory_order_relaxed); }
+std::mutex m;
+std::deque<double> starts;   // the game frames' starts whose present has not reached vkQueuePresentKHR yet
+std::deque<double> taken;    // the starts taken lately, newest last (under m): put back when k was counted wrong
+std::atomic<uint64_t> switch_epoch{0};   // bumped when a switch changes
+void configure(bool anti_latency, bool pacing) {
+    const bool a0 = al.exchange(anti_latency), h0 = hold.exchange(pacing);
+    if (a0 != anti_latency || h0 != pacing) {
+        // (the starts recorded before: their presents went straight while both were off - a later present must not take one:
+        // a present shown 3 s late was such a start)
+        { std::lock_guard<std::mutex> g(m); starts.clear(); taken.clear(); }
+        ++switch_epoch;   // (the presents-a-game-frame window starts again: frames passed straight are not in it)
+        log("[nr] Anti-Latency %s, even frame pacing %s", anti_latency ? "on" : "off", pacing ? "on (a layer with unsplit frame reuse)" : "off");
+    }
+}
+double now_ms() {
+    static const double inv = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0 / double(f.QuadPart); }();
+    LARGE_INTEGER c; QueryPerformanceCounter(&c); return double(c.QuadPart) * inv;
+}
+// Even frame pacing holding the game's presents now - its switch on and a present taken by the hold (take) in the last second:
+// FidelityFX frame generation's own pacing is set aside only then (nr_ffx_pacing.hpp; without the hold nothing evens its presents)
+std::atomic<double> held_at{0.0};
+bool holding() {
+    const double at = held_at.load(std::memory_order_relaxed);
+    return hold_on() && at > 0.0 && now_ms() - at < 1000.0;
+}
+void sleep_until(double t) {
+    for (;;) {
+        const double left = t - now_ms();
+        if (left <= 0.0) return;
+        if (left > 2.0) Sleep(DWORD(left - 1.5)); else if (left > 0.15) Sleep(0); else YieldProcessor();
+    }
+}
+double s_cur = 0.0;          // the current game frame's start (the limiter let the game's thread go)
+double T = 0.0;              // the limiter's period, ms (0: none yet)
+// a queue standing on the GPU: each of the last 16 frames' first GPU work waited behind the frame before (the least wait over
+// 1 ms) - the next frame starts later by an eighth of the least wait until it is gone (the period alone drains it by its 1.5 %
+// margin a frame: seconds after a switch that raised the cost). q_drain_at: when it was measured (older than 0.5 s: none)
+double q_drain = 0.0, q_drain_at = 0.0;
+double lim_ms = 0.0; uint64_t lim_n = 0;   // the limiter's waits (the status's window)
+std::atomic<int> api{0};     // 1: the game's frames end at a DXGI Present (D3D games), 2: at its own vkQueuePresentKHR
+std::atomic<uint64_t> frames_total{0};   // the game's frames ended, counted always (presents a game frame = takes / frames)
+std::atomic<DWORD> game_tid{0};   // the thread of the game's DXGI Present
+double first_ecl = 0.0;      // the game thread's first ExecuteCommandLists on its swap chain's queue since the frame began (under m)
+// the game's frame ends (its Present is called): its start goes to the queue the present takes it from
+void frame_end(int from) {
+    if (from == 2 && api.load() == 1) return;
+    ++frames_total;   // (always: presents still held are taken after both switches went off - a trace read them as 4 a frame)
+    if (!on()) return;
+    api = from;
+    if (from == 1) game_tid = GetCurrentThreadId();
+    std::lock_guard<std::mutex> g(m);
+    // (the limiter sets s_cur; with both switches off it returns at once - a start older than a second is from before: now)
+    if (const double t = now_ms(); s_cur == 0.0 || t - s_cur > 1000.0) s_cur = t;
+    starts.push_back(s_cur);
+    while (starts.size() > 8) starts.pop_front();
+}
+// the frame's first GPU work, Vulkan / D3D11 games: the first submit on the paced queue at or after the frame's start
+std::atomic<VkQueue> paced_q{VK_NULL_HANDLE};
+std::mutex sub_m;
+std::deque<double> sub_times;   // the paced queue's submits
+void submitted(VkQueue q) {
+    if (!q || q != paced_q.load(std::memory_order_relaxed)) return;
+    const double t = now_ms();
+    std::lock_guard<std::mutex> g(sub_m);
+    sub_times.push_back(t);
+    while (sub_times.size() > 1024) sub_times.pop_front();
+}
+double take_start() {   // (under m)
+    if (starts.empty()) return now_ms();
+    const double v = starts.front(); starts.pop_front();
+    taken.push_back(v);
+    while (taken.size() > 8) taken.pop_front();
+    return v;
+}
+// A D3D12 game's frame done on the GPU: our fence on its swap chain's queue after its Present
+// q / d: identities only (no reference); f is ours and holds its device, so d's address is not reused while f lives
+struct GameFence { ID3D12CommandQueue* q{}; ID3D12Device* d{}; ID3D12Fence* f{}; uint64_t v = 0; };
+GameFence gfence;   // (under m)
+struct GfWait { ID3D12Fence* f; uint64_t v; double s, a; double q = 0.0; };   // f: a reference of the wait's own
+// (q: the frame's first GPU work where seen - a D3D12 game's first ExecuteCommandLists - else its present returned: the
+// queue drain's wait behind the frame before, never read over)
+std::deque<GfWait> gf_waits;   // (under m)
+std::condition_variable gf_cv;
+std::atomic<double> gf_seen{0.0};   // the last game fence completion (ms)
+std::atomic<double> late_gf{0.0}, late_pacer{0.0};   // the longest start -> done of the recent frames: game fence / pacer (ms)
+std::atomic<int> t_calm{0};   // the limiter's period settled: updates in a row with its target within 3 %
+void game_fence_thread() {
+    std::deque<double> h, hq; nr::pe::frame_latency::Lateness hl; double prev = 0.0;
+    const HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (;;) {
+        GfWait w;
+        { std::unique_lock<std::mutex> g(m); gf_cv.wait(g, [] { return !gf_waits.empty(); }); w = gf_waits.front(); gf_waits.pop_front(); }
+        if (ev && w.f->GetCompletedValue() < w.v && SUCCEEDED(w.f->SetEventOnCompletion(w.v, ev))) WaitForSingleObject(ev, 2000);
+        const bool reached = w.f->GetCompletedValue() >= w.v;
+        w.f->Release();
+        if (!reached) continue;   // (not reached in 2 s: not a frame's cost)
+        const double c = now_ms();
+        const double b = c - std::max(prev, w.a);
+        hq.push_back(prev > 0.0 && w.q > 0.0 ? prev - w.q : -1.0); while (hq.size() > 16) hq.pop_front();   // (its wait behind the frame before)
+        prev = c;
+        // a stall (a network build, a hitch: > 100 ms and > 4 x the window's median) is not the GPU's frame cost; the heavy
+        // frames of the reuse cycle are
+        double med = 0.0;
+        if (h.size() >= 8) { std::vector<double> x(h.begin(), h.end()); std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end()); med = x[x.size() / 2]; }
+        if (b > 0.0 && !(b > 100.0 && (med <= 0.0 || b > 4.0 * med))) {
+            h.push_back(b); while (h.size() > 16) h.pop_front();
+            late_gf = hl.add(c - w.s);
+        }
+        gf_seen = c;
+        if (h.size() >= 16) {
+            double A = 0.0; for (double v : h) A += v; A /= double(h.size());
+            const double Tt = A * 1.015 + 0.03;
+            std::lock_guard<std::mutex> g(m);
+            T = T <= 0.0 || Tt > T ? Tt : T + std::max(-0.01 * T, Tt - T);   // (a rise at once: the frames never start faster than the GPU ends them)
+            t_calm = std::abs(Tt - T) <= 0.03 * T ? std::min(t_calm.load() + 1, 1 << 20) : 0;
+            double wmin = 1e300; for (double v : hq) wmin = std::min(wmin, v);
+            q_drain = hq.size() >= 16 && wmin > 1.0 ? wmin / 8.0 : 0.0; q_drain_at = now_ms();
+        }
+    }
+}
+void game_signal(IDXGISwapChain* sc) {   // (after the game's original Present; frame_end gave s_cur)
+    if (!limit_on()) return;
+    ID3D12CommandQueue* q = nullptr;
+    {
+        std::lock_guard<std::mutex> g(g_sc_lock);
+        const auto it = g_game_swapchains.find(sc);
+        if (it == g_game_swapchains.end()) return;
+        q = it->second; if (q) q->AddRef();
+    }
+    if (!q && FAILED(sc->GetDevice(IID_PPV_ARGS(&q)))) return;   // (a D3D12 swap chain's device: its queue)
+    static std::once_flag once;
+    std::call_once(once, [] { std::thread(game_fence_thread).detach(); });
+    ID3D12Device* d = nullptr;
+    if (FAILED(q->GetDevice(IID_PPV_ARGS(&d)))) { q->Release(); return; }
+    std::lock_guard<std::mutex> g(m);
+    if (gfence.q != q || gfence.d != d) {   // (a new queue or device - a remade device's queue may sit at the old address: a new fence)
+        if (gfence.f) gfence.f->Release();   // (waits still out hold their own reference)
+        gfence = GameFence{};
+        ID3D12Fence* f = nullptr;
+        if (SUCCEEDED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) {
+            gfence.q = q; gfence.d = d; gfence.f = f;
+            log("[nr] Anti-Latency: the game's frames timed on its D3D12 queue %p", static_cast<void*>(q));
+        }
+    }
+    if (gfence.q == q && gfence.f && SUCCEEDED(q->Signal(gfence.f, ++gfence.v))) {
+        gfence.f->AddRef();
+        GfWait w{gfence.f, gfence.v, s_cur, first_ecl > 0.0 ? first_ecl : s_cur};
+        w.q = first_ecl > 0.0 ? first_ecl : now_ms();
+        gf_waits.push_back(w); gf_cv.notify_all();
+    }
+    d->Release();
+    q->Release();
+}
+// after every ExecuteCommandLists (on_execute): the game thread's first on its swap chain's queue since the frame began
+void executed(ID3D12CommandQueue* q) {
+    if (!limit_on() || GetCurrentThreadId() != game_tid.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> g(m);
+    if (first_ecl == 0.0 && q == gfence.q) first_ecl = now_ms();
+}
+// the game's frame latency object (nr_frame_latency.hpp): after the limiter, at every game Present
+nr::pe::frame_latency::State lat_state;
+void latency(IDXGISwapChain* sc) {
+    double Tv; { std::lock_guard<std::mutex> g(m); Tv = T; }
+    // (the lateness only while the period is settled: a transient's - NR starting, a switch - let the raise grow the queue)
+    const double late = t_calm.load() >= 16 ? std::max(late_gf.load(), late_pacer.load()) : 0.0;
+    nr::pe::frame_latency::at_present(lat_state, sc, limit_on(), hold_on(), late, Tv);
+}
+void latency_forget(const void* sc) { nr::pe::frame_latency::forget(lat_state, sc); }
+// after the game's Present: the next frame starts no sooner than T after this one's start
+void limiter(int from) {
+    if (!on() || (from == 2 && api.load() == 1)) return;
+    double target = 0.0, step = 0.0, at = 0.0;
+    { std::lock_guard<std::mutex> g(m); if (limit_on() && T > 0.0) { target = s_cur + T; step = q_drain; at = q_drain_at; } }
+    const double t0 = now_ms();
+    if (step > 0.0 && t0 - at < 500.0) target = std::max(target, t0) + step;
+    if (target > t0) sleep_until(target);
+    const double t1 = now_ms();
+    std::lock_guard<std::mutex> g(m);
+    lim_ms += t1 - t0; ++lim_n;
+    s_cur = t1;
+    first_ecl = 0.0;
+}
+}  // namespace pace
+
+// The chain's switches (Anti-Latency, even frame pacing) read again twice a second at the game's Present, when nothing else
+// holds the chain's lock (chain_now polls the file)
+void pace_chain_refresh() {
+    static std::atomic<ULONGLONG> last{0};
+    const ULONGLONG now = GetTickCount64();
+    if (now - last.load(std::memory_order_relaxed) < 500) return;
+    last = now;
+    std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+    if (g.owns_lock()) chain_now();
+}
 void flush_xe_present(IDXGISwapChain*);
 std::atomic<bool> xe_proxies_seen{false};
 template <int K>
@@ -3683,7 +4084,9 @@ struct ScDetours {
         }
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
         const nr::asi::hudcap::PresentCall hand;   // frame generation's hand-overs now: OptiScaler's own
+        if (game) { pace_chain_refresh(); pace::frame_end(1); nr::pe::ffx_pacing::update(nr::frame_reuse::ran_lately() && pace::holding()); }
         const HRESULT hr = original<Fn>(kDetourPresent)(sc, sync, flags);
+        if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
@@ -3698,7 +4101,9 @@ struct ScDetours {
         }
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
         const nr::asi::hudcap::PresentCall hand;   // frame generation's hand-overs now: OptiScaler's own
+        if (game) { pace_chain_refresh(); pace::frame_end(1); nr::pe::ffx_pacing::update(nr::frame_reuse::ran_lately() && pace::holding()); }
         const HRESULT hr = original<Fn>(kDetourPresent1)(sc, sync, flags, params);
+        if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create(IDXGIFactory* f, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
@@ -3707,7 +4112,7 @@ struct ScDetours {
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreate)(f, device, desc, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out) note_queue(device, *out);
+        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
         if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
@@ -3719,7 +4124,7 @@ struct ScDetours {
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateHwnd)(f, device, hwnd, desc, fs, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out) note_queue(device, *out);
+        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
         if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
@@ -3731,7 +4136,7 @@ struct ScDetours {
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateCore)(f, device, window, desc, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out) note_queue(device, *out);
+        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
         if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
@@ -3742,7 +4147,7 @@ struct ScDetours {
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateComp)(f, device, desc, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out) note_queue(device, *out);
+        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
         if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
@@ -3942,13 +4347,27 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) {   // a D3D11 (D3D10) game's: its menu now
         ID3D11Device* d11 = nullptr;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d11))) || !d11) { nr::pe::menu::install(); return; }
+        // not held when the swap chain answers this very device at the Present (a wrapper's swap chain may not: the
+        // game's device is held then, as before)
+        ID3D11Device* own11 = nullptr;
+        const bool self11 = SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&own11))) && own11 == d11;
+        if (own11) own11->Release();
         menu_once11();
+        ID3D12CommandQueue* drop_q = nullptr;
+        ID3D11Device* drop11 = nullptr;
         {
             std::lock_guard<std::mutex> guard(g_sc_lock);
+            if (const auto it = g_game_swapchains.find(sc); it != g_game_swapchains.end()) {
+                drop_q = it->second;
+                g_game_swapchains.erase(it);
+            }
             ID3D11Device*& slot = g_game_swapchains11[sc];
-            if (slot) slot->Release();
-            slot = d11;
+            drop11 = slot;
+            slot = self11 ? nullptr : d11;
         }
+        if (drop_q) drop_q->Release();
+        if (drop11) drop11->Release();
+        if (self11) d11->Release();
         bool hooked = hook_slot(sc, 8, kDetourPresent);
         IDXGISwapChain1* sc1 = nullptr;
         if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
@@ -3969,12 +4388,22 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
             d->Release();
         }
     }
+    void* const queue_ptr = static_cast<void*>(queue);
+    // not held when the swap chain answers this very queue at the Present (a frame generator's swap chain may answer
+    // a queue of its own: the game's is held then, as before)
+    ID3D12CommandQueue* own = nullptr;
+    const bool self_queue = SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&own))) && own == queue;
+    if (own) own->Release();
+    ID3D12CommandQueue* drop_q = nullptr;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
+        forget11(sc);
         ID3D12CommandQueue*& slot = g_game_swapchains[sc];
-        if (slot) slot->Release();
-        slot = queue;
+        drop_q = slot;
+        slot = self_queue ? nullptr : queue;
     }
+    if (drop_q) drop_q->Release();
+    if (self_queue) queue->Release();
     {   // whose Present this is: a frame generator's (fg_library_name) or not; the game's newest chain decides
         void* fn = slot_function(sc, 8);   // (the class's own: the slot may lead to our detour)
         HMODULE owner = nullptr;
@@ -3999,7 +4428,7 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     }
     if (hooked)
         log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found; they run at its Present, "
-            "before OptiScaler's", static_cast<void*>(sc), static_cast<void*>(queue));
+            "before OptiScaler's", static_cast<void*>(sc), queue_ptr);
     else
         log("[nr] Present layers: the game's swap chain %p found, but its Present is not hooked (above)",
             static_cast<void*>(sc));
@@ -4112,7 +4541,7 @@ bool adopt_fg_proxy(void* context, IUnknown* proxy, ID3D12CommandQueue* queue, c
     IDXGISwapChain* sc = nullptr;
     if (FAILED(proxy->QueryInterface(IID_PPV_ARGS(&sc))) || !sc) return false;
     sc->Release();   // the game holds it
-    bool fresh = false;
+    bool fresh = false, new_proxy = false;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
         if (!queue)
@@ -4124,6 +4553,7 @@ bool adopt_fg_proxy(void* context, IUnknown* proxy, ID3D12CommandQueue* queue, c
             return false;
         }
         IDXGISwapChain*& was = g_fg_proxy[context];
+        new_proxy = was != sc;
         if (was && was != sc)
             if (const auto it = g_game_swapchains.find(was); it != g_game_swapchains.end()) {
                 if (it->second) it->second->Release();
@@ -4132,12 +4562,14 @@ bool adopt_fg_proxy(void* context, IUnknown* proxy, ID3D12CommandQueue* queue, c
         was = sc;
         g_fg_proxy_kind[context] = std::strcmp(who, "XeSS frame generation") == 0 ? 1 : std::strcmp(who, "FSR 3 frame generation") == 0 ? 4 : 2;
         fg_kinds_update();
+        forget11(sc);
         ID3D12CommandQueue*& slot = g_game_swapchains[sc];
         fresh = slot != queue;
         queue->AddRef();
         if (slot) slot->Release();
         slot = queue;
     }
+    if (new_proxy) pace::latency_forget(sc);   // (a new proxy, maybe at an old one's address)
     if (!fresh) return true;
     ID3D12Device* d = nullptr;
     if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&d))) && d) {
@@ -4190,6 +4622,9 @@ constexpr int kFgSlots = 8;
 struct FgSlot {
     PFN_XefgInit xefg_init; PFN_XefgInitDesc xefg_init_desc; PFN_XefgGetPtr xefg_get_ptr; PFN_XefgDestroy xefg_destroy;
     PFN_FfxCreate ffx_create; PFN_FfxDestroy ffx_destroy;
+    PFN_FfxCreate ffx_create_own; PFN_FfxDestroy ffx_destroy_own;   // OptiScaler's own calls past its hook of the exports
+    void* ffx_configure_own;   // its way past its hook of ffxConfigure (null: not hooked that way)
+    HMODULE module;   // the library (its ffxConfigure: nr_ffx_pacing.hpp)
     PFN_Fsr3Replace fsr3_replace; PFN_Fsr3Create fsr3_create; PFN_Fsr3CreateHwnd fsr3_create_hwnd;
 };
 FgSlot g_fg_slot[kFgSlots];
@@ -4288,9 +4723,31 @@ struct FfxSwapChainWrap { FfxHeader header; IDXGISwapChain4** swapchain; ID3D12C
 struct FfxSwapChainNew { FfxHeader header; IDXGISwapChain4** swapchain; void* desc; void* factory; ID3D12CommandQueue* queue; };
 struct FfxSwapChainHwnd { FfxHeader header; IDXGISwapChain4** swapchain; HWND hwnd; void* desc; void* fs; void* factory;
                           ID3D12CommandQueue* queue; };
+// A frame generation swap chain context made (anyone's: OptiScaler's own FSR frame generation too) - its frame pacing while
+// frame reuse runs (nr_ffx_pacing.hpp)
+bool ffx_swapchain_desc(const FfxHeader* desc) {
+    for (const FfxHeader* h = desc; h; h = h->next) if (nr::pe::ffx_pacing::swapchain_desc(h->type)) return true;
+    return false;
+}
+template <int S>
+void ffx_pacing_note(void** context, FfxHeader* desc, bool own = false) {
+    if (!context || !*context || !g_fg_slot[S].module) return;
+    for (FfxHeader* h = desc; h; h = h->next)
+        if (nr::pe::ffx_pacing::swapchain_desc(h->type)) {
+            void* const configure = own && g_fg_slot[S].ffx_configure_own ? g_fg_slot[S].ffx_configure_own
+                                  : reinterpret_cast<void*>(GetProcAddress(g_fg_slot[S].module, "ffxConfigure"));
+            nr::pe::ffx_pacing::note_swapchain(*context, reinterpret_cast<nr::pe::ffx_pacing::Configure>(configure));
+            return;
+        }
+}
 template <int S>
 uint32_t hk_ffx_create(void** context, FfxHeader* desc, const void* alloc) {
-    if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].ffx_create(context, desc, alloc);
+    if (ffx_swapchain_desc(desc)) nr::asi::hudcap::fg_hook_libraries_now();
+    if (!game_fg_call(__builtin_return_address(0))) {
+        const uint32_t rc = g_fg_slot[S].ffx_create(context, desc, alloc);
+        if (rc == 0) ffx_pacing_note<S>(context, desc);
+        return rc;
+    }
     IDXGISwapChain* wrapped = nullptr;   // WRAP: the game's swap chain goes under the proxy
     for (FfxHeader* h = desc; h; h = h->next)
         if (h->type == 0x30001u && reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain)
@@ -4298,6 +4755,7 @@ uint32_t hk_ffx_create(void** context, FfxHeader* desc, const void* alloc) {
     Fsr3Call call;
     const uint32_t rc = g_fg_slot[S].ffx_create(context, desc, alloc);
     if (rc != 0 || !context || !*context) return rc;
+    ffx_pacing_note<S>(context, desc);
     for (FfxHeader* h = desc; h; h = h->next) {
         IDXGISwapChain4** out = nullptr;
         ID3D12CommandQueue* queue = nullptr;
@@ -4323,8 +4781,28 @@ uint32_t hk_ffx_create(void** context, FfxHeader* desc, const void* alloc) {
 }
 template <int S>
 uint32_t hk_ffx_destroy(void** context, const void* alloc) {
-    if (context && *context && game_fg_call(__builtin_return_address(0))) fg_forget(*context);
+    if (context && *context) {
+        if (game_fg_call(__builtin_return_address(0))) fg_forget(*context);
+        nr::pe::ffx_pacing::forget(*context);   // (anyone's, before the library's: no call of ours on it after)
+        nr::asi::hudcap::ffx_delay_forget(*context);   // (anyone's: OptiScaler's own frame generation's inputs are followed too)
+    }
     return g_fg_slot[S].ffx_destroy(context, alloc);
+}
+// OptiScaler's own calls past its hook of the exports (its frame generation's swap chain and contexts)
+template <int S>
+uint32_t hk_ffx_create_own(void** context, FfxHeader* desc, const void* alloc) {
+    if (ffx_swapchain_desc(desc)) nr::asi::hudcap::fg_hook_libraries_now();
+    const uint32_t rc = g_fg_slot[S].ffx_create_own(context, desc, alloc);
+    if (rc == 0) ffx_pacing_note<S>(context, desc, true);
+    return rc;
+}
+template <int S>
+uint32_t hk_ffx_destroy_own(void** context, const void* alloc) {
+    if (context && *context) {
+        nr::pe::ffx_pacing::forget(*context);
+        nr::asi::hudcap::ffx_delay_forget(*context);
+    }
+    return g_fg_slot[S].ffx_destroy_own(context, alloc);
 }
 // FSR 3.0's frame-generation swap chain, made by the game's call: the swap chains its factory calls made are inner ones
 // (their Presents frame generation's, also from a presenting thread inside the game's executable), the proxy the game's.
@@ -4381,7 +4859,9 @@ void* fg_detour(int which) {
         case 5: return reinterpret_cast<void*>(&hk_ffx_destroy<S>);
         case 6: return reinterpret_cast<void*>(&hk_fsr3_replace<S>);
         case 7: return reinterpret_cast<void*>(&hk_fsr3_create<S>);
-        default: return reinterpret_cast<void*>(&hk_fsr3_create_hwnd<S>);
+        case 8: return reinterpret_cast<void*>(&hk_fsr3_create_hwnd<S>);
+        case 9: return reinterpret_cast<void*>(&hk_ffx_create_own<S>);
+        default: return reinterpret_cast<void*>(&hk_ffx_destroy_own<S>);
     }
 }
 void* fg_detour_of(int slot, int which) {
@@ -4420,11 +4900,12 @@ void hook_fg_library(HMODULE m) {
     std::lock_guard<std::mutex> guard(lock);
     if (!done.insert(m).second) return;
     if (used >= kFgSlots) {
-        log("[nr] Present layers: more than %d frame-generation libraries; %ls is not followed", kFgSlots, path);
+        log("[nr] Present layers: more than %d frame-generation libraries; %s is not followed", kFgSlots, nr::u8::narrow(path).c_str());
         return;
     }
     const int slot = used++;
     FgSlot& f = g_fg_slot[slot];
+    f.module = m;
     const auto hook_one = [&](const char* fn, int which, void** real) {
         void* target = reinterpret_cast<void*>(GetProcAddress(m, fn));
         if (!target) return false;
@@ -4441,15 +4922,26 @@ void hook_fg_library(HMODULE m) {
              hook_one("xefgSwapChainDestroy", 3, reinterpret_cast<void**>(&f.xefg_destroy)) &&
              hook_one("xefgSwapChainD3D12GetSwapChainPtr", 2, reinterpret_cast<void**>(&f.xefg_get_ptr));
     } else if (ffx) {
+        void* const own_create = nr::asi::hudcap::ffx_own_entry(reinterpret_cast<void*>(GetProcAddress(m, "ffxCreateContext")));
+        void* const own_destroy = nr::asi::hudcap::ffx_own_entry(reinterpret_cast<void*>(GetProcAddress(m, "ffxDestroyContext")));
+        f.ffx_configure_own = nr::asi::hudcap::ffx_own_entry(reinterpret_cast<void*>(GetProcAddress(m, "ffxConfigure")));
         ok = hook_one("ffxDestroyContext", 5, reinterpret_cast<void**>(&f.ffx_destroy)) &&
              hook_one("ffxCreateContext", 4, reinterpret_cast<void**>(&f.ffx_create));
+        // OptiScaler's own frame generation: both or neither (a creation seen whose destruction is not would leave a
+        // context we configure after it is gone)
+        if (ok && own_create && own_destroy) {
+            const bool d = nr::asi::hudcap::hook_own_entry(own_destroy, fg_detour_of(slot, 10), reinterpret_cast<void**>(&f.ffx_destroy_own));
+            const bool c = d && nr::asi::hudcap::hook_own_entry(own_create, fg_detour_of(slot, 9), reinterpret_cast<void**>(&f.ffx_create_own));
+            log("[nr] Present layers: %s's ffxCreateContext and ffxDestroyContext hooked by OptiScaler before: its own calls %s",
+                nr::u8::narrow(path).c_str(), c ? "followed past its hook too" : "not followed (its hook's trampoline could not be hooked)");
+        }
     } else {   // each that is there
         const bool a = hook_one("ffxReplaceSwapchainForFrameinterpolationDX12", 6, reinterpret_cast<void**>(&f.fsr3_replace));
         const bool b = hook_one("ffxCreateFrameinterpolationSwapchainDX12", 7, reinterpret_cast<void**>(&f.fsr3_create));
         const bool c = hook_one("ffxCreateFrameinterpolationSwapchainForHwndDX12", 8, reinterpret_cast<void**>(&f.fsr3_create_hwnd));
         ok = a || b || c;
     }
-    log("[nr] Present layers: %ls (%s frame generation) %s", path, xefg ? "XeSS" : fsr3 && !ffx ? "FSR 3" : "FSR",
+    log("[nr] Present layers: %s (%s frame generation) %s", nr::u8::narrow(path).c_str(), xefg ? "XeSS" : fsr3 && !ffx ? "FSR 3" : "FSR",
         ok ? "followed: the game's calls adopt the swap chain it presents to" : "not followed");
 }
 struct LdrUnicode { USHORT length, maximum; PWSTR buffer; };
@@ -4533,6 +5025,9 @@ nr::asi::Wilsjo2Frame wilsjo2_frame(const NVSDK_NGX_Parameter* p, const Frame& f
     // 4.4: IsHDR (or AutoExposure, OptiScaler fix 5) and the authority - the output, else the colour - a float format
     const DXGI_FORMAT authority = (f.output ? f.output : f.color)->GetDesc().Format;
     w.hdr = f.flags_known && (f.flags & (kFlagIsHdr | kFlagAutoExposure)) != 0 && float_colour(authority);
+    // before the upscaler the colour is the image processed (a linear HDR colour with a display-coded output: HDR there)
+    w.hdr_before = f.flags_known && (f.flags & (kFlagIsHdr | kFlagAutoExposure)) != 0 &&
+                   float_colour((f.color ? f.color : f.output)->GetDesc().Format);
     w.reset = f.reset;
     w.pre_exposure = f.pre_exposure;
     w.mv_x = std::isfinite(f.mv_x) && f.mv_x != 0.0f ? f.mv_x : 1.0f;
@@ -5099,13 +5594,19 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
         // extent at origin 0.
         const uint32_t rx = before_renodx ? f.color_x : 0u, ry = before_renodx ? f.color_y : 0u;
         const uint32_t rw = before_renodx ? f.render_w : w2_aw, rh = before_renodx ? f.render_h : w2_ah;
-        const DXGI_FORMAT format = f.color->GetDesc().Format;
+        const D3D12_RESOURCE_DESC cdesc = f.color->GetDesc();
+        const DXGI_FORMAT format = cdesc.Format;
+        if (!rect_fits(rx, ry, rw, rh, cdesc.Width, cdesc.Height)) {
+            skip_before_layers(before, nr_on, "the game's colour region lies outside its texture");
+            guard.unlock();
+            r = real_evaluate(cmd, h, p, callback);
+            goto after_layers;
+        }
         // The first layer, a RenoDX one, reads the game's colour where it is and stores its answer into the mirror
         // handed to the upscaler - no copy of the colour's region, no copy of the colour into the mirror, no copy of the
         // region back (three render-size copies; t.copy not needed). Where the region is the whole colour and nothing
         // reads the frame before that layer (no comparison, no held frame). NR_BEFORE_DIRECT=0: as before.
         static const bool before_direct_off = [] { const char* e = std::getenv("NR_BEFORE_DIRECT"); return e && e[0] == '0'; }();
-        const D3D12_RESOURCE_DESC cdesc = f.color->GetDesc();
         size_t ia0 = 0, ib0 = 0;
         const bool before_direct = !before_direct_off && before.front()->cfg.processing == nr::pe::Processing::kRenoDX &&
             rx == 0 && ry == 0 && uint64_t(rw) == cdesc.Width && rh == cdesc.Height &&
@@ -5157,9 +5658,20 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
             goto after_layers;
         }
         const DXGI_FORMAT copy_fmt = writable(format);
-        if (!ensure_texture(device, t.copy, t.copy_state, copy_fmt, rw, rh)) {
+        // (a dynamic resolution) at the region's size until that size moves, then at the colour's allocation: one copy for
+        // every region size (each one remade per size was kept 64 evaluates + 2 s); the layers are told the region's extent
+        if (t.copy_w && (t.copy_w != rw || t.copy_h != rh) && !t.copy_drs) {
+            t.copy_drs = true;
+            log("[nr] the render size moves (a dynamic resolution): the colour's copy before the upscaler made for sizes up to "
+                "%llux%u", (unsigned long long)std::max<uint64_t>(rw, cdesc.Width), std::max(rh, cdesc.Height));
+        }
+        t.copy_w = rw; t.copy_h = rh;
+        const uint32_t copy_aw = t.copy_drs ? uint32_t(std::max<uint64_t>(rw, cdesc.Width)) : rw;
+        const uint32_t copy_ah = t.copy_drs ? std::max(rh, cdesc.Height) : rh;
+        if (!ensure_texture(device, t.copy, t.copy_state, copy_fmt, copy_aw, copy_ah)) {
             // the layers before the upscaler cannot run this frame: the upscaler and the layers after it still do
             // (0.0.7 ran its after-SR NR on its own)
+            skip_before_layers(before, nr_on, "the colour could not be copied (see the log)");
             static bool said = false;
             if (!said) { said = true; log("[nr] the colour's copy could not be made; the layers before the upscaler skip such frames, the layers after it run"); }
             guard.unlock();
@@ -5198,7 +5710,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
             }
             if (inspect && k == ib)
                 inspect_show(cmd, device, chain->inspect, t.inspect_off, t.inspect_off_state, t.inspect_on,
-                             t.inspect_on_state, t.copy);
+                             t.inspect_on_state, t.copy, rw, rh);
         }
         // Handed to the upscaler: the colour's mirror (its own size, format and flags), NR's answer copied into the
         // region at its own place, the subrect as the game gave it; without one, the region itself at base 0
@@ -5300,6 +5812,8 @@ after_layers:
                 copy_region(cmd, f.output, 0, 0, t2.out_copy, 0, 0, uint32_t(od.Width), od.Height);
                 transition(cmd, f.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 transition(cmd, t2.out_copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            } else {
+                copy_refused(*l, od.Format, uint32_t(od.Width), od.Height);
             }
         } else if (whole) {
             run_renodx(cmd, ls, *l, 0, f, f.output, f.out_w, f.out_h, st);
@@ -5315,6 +5829,8 @@ after_layers:
             copy_region(cmd, f.output, f.out_x, f.out_y, t2.out_copy, 0, 0, f.out_w, f.out_h);
             transition(cmd, f.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             transition(cmd, t2.out_copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        } else {
+            copy_refused(*l, od.Format, f.out_w, f.out_h);
         }
         }();
         if (inspect && k == ib)
@@ -5611,7 +6127,9 @@ VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysica
 
 VKAPI_ATTR VkResult VKAPI_CALL hk_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
                                                 const VkAllocationCallbacks* a, VkDevice* out) {
-    return create_device(g_next_create_device.load(), g_create_instance.load(), phys, ci, a, out, __builtin_return_address(0));
+    PFN_vkCreateDevice next = g_next_create_device.load();
+    if (t_in_create) return next ? next(phys, ci, a, out) : VK_ERROR_INITIALIZATION_FAILED;
+    return create_device(next, g_create_instance.load(), phys, ci, a, out, __builtin_return_address(0));
 }
 VKAPI_ATTR VkResult VKAPI_CALL hk_export_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
                                                        const VkAllocationCallbacks* a, VkDevice* out) {
@@ -5675,6 +6193,11 @@ VKAPI_ATTR void VKAPI_CALL hk_export_destroy_instance(VkInstance instance, const
     }
     real_export_destroy_instance(instance, a);
 }
+bool is_own_create_device(PFN_vkVoidFunction f) {   // (a GetInstanceProcAddr answer that is ours: never stored as the next)
+    return f == reinterpret_cast<PFN_vkVoidFunction>(&hk_create_device) ||
+           f == reinterpret_cast<PFN_vkVoidFunction>(&hk_export_create_device) ||
+           f == reinterpret_cast<PFN_vkVoidFunction>(&hk_internal_create_device);
+}
 // The game's vkDestroyDevice (winevulkan's export, detoured beside vkCreateDevice): the device leaves the record, and
 // when NR's Vulkan route runs on it everything of ours on it goes first, while it is still there (vk_route_teardown).
 void vk_route_teardown(VkDevice device);
@@ -5682,6 +6205,7 @@ void end_receipts(VkDevice device);
 PFN_vkDestroyDevice real_destroy_device = nullptr;
 bool g_destroy_hooked = false;
 void forget_queues(VkDevice device);   // the game's queue records (below, with their hooks)
+namespace pace { void forget_device(VkDevice device); }
 VKAPI_ATTR void VKAPI_CALL hk_destroy_device(VkDevice device, const VkAllocationCallbacks* a) {
     if (device && g_internal_any.load(std::memory_order_acquire)) {   // OpenRR's own device: nothing of NR's was on it
         bool internal = false;
@@ -5696,6 +6220,7 @@ VKAPI_ATTR void VKAPI_CALL hk_destroy_device(VkDevice device, const VkAllocation
         }
     }
     if (device) {
+        pace::forget_device(device);
         nr::pe::menu::vulkan_forget(device);
         vk_route_teardown(device);
         forget_queues(device);
@@ -5727,7 +6252,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_enumerate_physical(VkInstance instance, uint32
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hk_gipa(VkInstance instance, const char* name) {
     const PFN_vkVoidFunction f = real_gipa(instance, name);
     if (f && name && !std::strcmp(name, "vkCreateDevice") && is_internal_vk_instance(instance)) {   // OpenRR's
-        if (f == reinterpret_cast<PFN_vkVoidFunction>(&hk_internal_create_device)) return f;
+        if (is_own_create_device(f)) return f;
         {
             std::lock_guard<std::mutex> guard(g_devices_lock);
             g_internal_create_device_procs[instance] = reinterpret_cast<PFN_vkCreateDevice>(f);
@@ -5735,6 +6260,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hk_gipa(VkInstance instance, const char
         return reinterpret_cast<PFN_vkVoidFunction>(&hk_internal_create_device);
     }
     if (f && name && !std::strcmp(name, "vkCreateDevice")) {
+        if (is_own_create_device(f)) return f;
         g_next_create_device.store(reinterpret_cast<PFN_vkCreateDevice>(f));
         if (instance) g_create_instance.store(instance);
         return reinterpret_cast<PFN_vkVoidFunction>(&hk_create_device);
@@ -6063,13 +6589,16 @@ nr::asi::VkCopySide copy_side(const NVSDK_NGX_Resource_VK* r, VkImageLayout layo
 // cannot write is taken into 32-bit float RGBA (a guide's copy; not the colour or the output, kept in their format).
 bool copy_in(VkCommandBuffer cmd, const NVSDK_NGX_Resource_VK* r, VkImageLayout layout, VkImageUsageFlags usage,
              uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, OwnImage& dst, VkImageLayout dst_end, bool wide = false,
-             bool written = false) {
+             bool written = false, uint32_t cap_w = 0, uint32_t cap_h = 0) {
+    // (a dynamic resolution) `dst` made at cap_w x cap_h (at least w x h): one image for every region size, the region at its origin
+    const uint32_t aw = std::max(w, cap_w), ah = std::max(h, cap_h);
     const auto& v = r->Resource.ImageViewInfo;
+    if (!rect_fits(sx, sy, w, h, v.Width, v.Height)) return false;
     const VkFormat format = VkFormat(v.Format);
     const VkImage game = reinterpret_cast<VkImage>(v.Image);
     const bool depth = depth_format(format);
     if (plain_view(r) && (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {   // (usage not known: the program, as 0.0.7)
-        if (!ensure_image(dst, format, w, h, depth)) return false;
+        if (!ensure_image(dst, format, aw, ah, depth)) return false;
         const VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         vk_barrier_at(cmd, game, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout_aspect(format), 0, 0);
         vk_barrier_at(cmd, dst.image, dst.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspect, 0, 0);
@@ -6088,7 +6617,7 @@ bool copy_in(VkCommandBuffer cmd, const NVSDK_NGX_Resource_VK* r, VkImageLayout 
     const bool sampled = usage ? (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 : !written;
     if (!sampled && !(usage ? (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 : written)) return false;
     const VkFormat to = depth ? VK_FORMAT_R32_SFLOAT : format;
-    if (!ensure_image(dst, to, w, h) && !(wide && ensure_image(dst, VK_FORMAT_R32G32B32A32_SFLOAT, w, h))) return false;
+    if (!ensure_image(dst, to, aw, ah) && !(wide && ensure_image(dst, VK_FORMAT_R32G32B32A32_SFLOAT, aw, ah))) return false;
     static bool said = false;
     if (!said) {
         said = true;
@@ -6181,10 +6710,12 @@ template<class Submit> VkResult tracked_submit(VkQueue q, VkFence game, const st
     }
     receipts::submitted(receipt);
     for (const auto& t : tickets) t->submitted(receipt ? std::function<bool()>([receipt] { return receipts::done(receipt); }) : std::function<bool()>{});
+    if (!receipt && !tickets.empty()) { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] Vulkan: a submission with NR's recordings got no completion fence: they are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
     for (VkSemaphore sem : sems) receipts::used(device, sem, receipt);
     return result;
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence f) {
+    pace::submitted(q);
     if (t_submit_depth) return real_queue_submit[I](q, n, s, f);
     SubmitDepth depth;
     QueueHold hold(q);
@@ -6215,9 +6746,11 @@ VkResult tracked_submit2(PFN_vkQueueSubmit2 submit, PFN_vkQueueSubmit fallback, 
     return tracked_submit(q, f, tickets, sems, [&](VkFence fence) { return submit(q, n, s, fence); }, fallback);
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f) {
+    pace::submitted(q);
     return tracked_submit2(real_queue_submit2[I], real_queue_submit[I] ? real_queue_submit[I] : real_queue_submit[0], q, n, s, f);
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_submit2_khr(VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f) {
+    pace::submitted(q);
     return tracked_submit2(real_queue_submit2_khr[I], real_queue_submit[I] ? real_queue_submit[I] : real_queue_submit[0], q, n, s, f);
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_wait_idle(VkQueue q) {
@@ -6227,15 +6760,32 @@ template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_wait_idle(VkQueue q) {
 // The Present layers of a native Vulkan game from the lowest present hook (null: the present as it came); see the
 // Vulkan Present section.
 thread_local VkResult t_present_failure = VK_SUCCESS;
+// the game's present served in front of OptiScaler's detour (nr_vk_front_present), on its way down through the detour:
+// it reaches the lowest hook from OptiScaler's module, still the game's frame end (taken there once)
+thread_local bool t_front_game = false;
 const VkPresentInfoKHR* vk_present_bottom(VkQueue q, const VkPresentInfoKHR* p, void* caller);
 VkResult present_receipt(PFN_vkQueuePresentKHR present, VkQueue q, const VkPresentInfoKHR* p);
+bool game_caller(void* address);
+namespace pace { bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkResult* out); }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_present(VkQueue q, const VkPresentInfoKHR* p) {
     nr::pe::watchdog::beat();   // a Vulkan game's frame (it has no DXGI Present)
     t_present_failure = VK_SUCCESS;
+    // a Vulkan game's own present ends its frame (Anti-Latency / even frame pacing); D3D games' frames end at their DXGI Present
+    const bool front = t_front_game;
+    t_front_game = false;
+    const bool vk_game = pace::api.load() != 1 && (front || game_caller(__builtin_return_address(0)));
     if (const VkPresentInfoKHR* mine = vk_present_bottom(q, p, __builtin_return_address(0))) p = mine;
     if (t_present_failure < 0) return t_present_failure;
-    QueueHold hold(q);
-    return present_receipt(real_queue_present[I], q, p);
+    if (vk_game) pace::frame_end(2);
+    VkResult r = VK_SUCCESS;
+    // (not under the queue's lock: take() may wait for the presents it holds, which the pacer presents under that lock -
+    // an earlier build deadlocked there when both switches went off)
+    if (!pace::take(q, p, real_queue_present[I], &r)) {
+        QueueHold hold(q);
+        r = present_receipt(real_queue_present[I], q, p);
+    }
+    if (vk_game) pace::limiter(2);
+    return r;
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_bind_sparse(VkQueue q, uint32_t n, const VkBindSparseInfo* b, VkFence f) {
     QueueHold hold(q);
@@ -6476,6 +7026,9 @@ struct VkTracked {
     std::map<int, VkLayerState> layers;
     uint64_t chain_version = 0;
     OwnImage copy, out_copy;
+    // (a dynamic resolution) the region size the copy was last used at, and whether it has moved: then made at the colour's extent
+    uint32_t copy_w = 0, copy_h = 0;
+    bool copy_drs = false;
     OwnImage guides[3];                 // depth, motion, exposure where read through their views (vk_plain_guides)
     OwnImage out_whole;                 // the output where it cannot be used in place (run_after_vk)
     OwnImage inspect_off, inspect_on;   // [Inspect]: the frame before the compared layers, and after them
@@ -6704,6 +7257,7 @@ bool read_frame_dims(const NVSDK_NGX_Parameter* p, VkFrame& f, const CreateSizes
         evaluate_render_size(p, create, ci.Width, ci.Height, &f.render_w, &f.render_h);
     f.color_x = get_uint(p, "DLSS.Input.Color.Subrect.Base.X");
     f.color_y = get_uint(p, "DLSS.Input.Color.Subrect.Base.Y");
+    if (!ci.Width || !ci.Height) return false;
     f.out_x = create.out_subrects != 0 ? get_uint(p, "DLSS.Output.Subrect.Base.X") : 0;   // (as read_frame)
     f.out_y = create.out_subrects != 0 ? get_uint(p, "DLSS.Output.Subrect.Base.Y") : 0;
     output_size(p, create, oi.Width, oi.Height, &f.out_w, &f.out_h);
@@ -6866,6 +7420,7 @@ void run_renodx_vk(VkCommandBuffer cmd, VkLayerState& ls, const Layer& layer, in
                                     f.motion_rect, (f.flags & kFlagDepthInverted) ? 1 : 0, f.reset || hold_released(row_number(layer)) ? 1 : 0,
                                     nr::dlssnr::Controls6{}, f.mv_x, f.mv_y);
     }
+    cmd = nr::pe::present_tail(cmd);   // (its network in our parts - nr::pe::PresentPieces: what follows, in the last)
     route::end_run();
     if (exposure)
         vk_barrier(cmd, reinterpret_cast<VkImage>(f.exposure->Resource.ImageViewInfo.Image), VK_IMAGE_LAYOUT_GENERAL,
@@ -7078,6 +7633,7 @@ void run_after_vk(VkCommandBuffer cmd, VkTracked& t2, const std::vector<const La
                                      // known" (usable_in_place: sampled only) - the copy was taken for not in place
                                      // again, and the layers never ran (10-27, vkinputs mip1 / nosrc after the upscaler)
         run_after_vk(cmd, t2, after, g, wf, nr_on, ic, final_here);
+        cmd = nr::pe::present_tail(cmd);
         if (!copy_out(cmd, t2.out_whole, f.output, f.output_layout, f.output_usage, 0, 0, gi.Width, gi.Height)) {
             static bool said_back = false;
             if (!said_back) { said_back = true; log("[nr] Vulkan route: the layers' answer could not be written back into the upscaler's output"); }
@@ -7098,6 +7654,7 @@ void run_after_vk(VkCommandBuffer cmd, VkTracked& t2, const std::vector<const La
         if (long(k) == held && ic.hold) vk_hold_inputs(cmd, t2, f, wf);
         if (inspect && k == ia) vk_inspect_copy(cmd, t2.inspect_off, output, VkFormat(oi.Format), oi.Width, oi.Height);
         run_after_one(cmd, t2, *l, f, wf, nr_on, output, whole);
+        cmd = nr::pe::present_tail(cmd);
         if (inspect && k == ib) vk_inspect_show(cmd, ic, t2, output, VkFormat(oi.Format), oi.Width, oi.Height);
     }
 }
@@ -7132,6 +7689,7 @@ void run_after_one(VkCommandBuffer cmd, VkTracked& t2, const Layer& layer, const
             vk_copy(cmd, output, f.out_x, f.out_y, t2.out_copy.image, 0, 0, f.out_w, f.out_h);
             vk_barrier(cmd, t2.out_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
             run_renodx_vk(cmd, ls, *l, 0, f, own_ref(t2.out_copy), f.out_w, f.out_h);
+            cmd = nr::pe::present_tail(cmd);
             vk_barrier(cmd, t2.out_copy.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             vk_barrier(cmd, output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             vk_copy(cmd, t2.out_copy.image, 0, 0, output, f.out_x, f.out_y, f.out_w, f.out_h);
@@ -7165,6 +7723,7 @@ void run_before_vk(VkCommandBuffer cmd, VkTracked& t, const std::vector<const La
         if (long(k) == held && ic.hold) vk_hold_inputs(cmd, t, f, wf);
         if (inspect && k == ia) vk_inspect_copy(cmd, t.inspect_off, frame, format, rw, rh);
         run_before_one(cmd, t, *l, f, wf, nr_on, copy, rw, rh);
+        cmd = nr::pe::present_tail(cmd);
         if (inspect && k == ib) vk_inspect_show(cmd, ic, t, frame, format, rw, rh);
     }
 }
@@ -7186,6 +7745,7 @@ void run_before_one(VkCommandBuffer cmd, VkTracked& t, const Layer& layer, const
             nr::asi::Wilsjo2VkImage target;
             target.image = reinterpret_cast<VkImage>(uintptr_t(copy.image)); target.format = VkFormat(copy.format);
             target.width = rw; target.height = rh; target.layout = VkImageLayout(copy.layout);
+            if (copy.width > rw || copy.height > rh) { target.extent_w = copy.width; target.extent_h = copy.height; }
             target.usage = VkImageUsageFlags(copy.usage);
             nr::asi::Wilsjo2VkFrame wr = wf;
             wr.reset = wr.reset || hold_released(row_number(*l));
@@ -7530,7 +8090,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
         age.in_group=k>=age.group_first && k<age.group_first+age.group_size;
         age.group_index=age.in_group?unsigned(k-age.group_first):0;
         age.before_terminal=k+1<runs.size();
-        age.isolated_layer=age.isolate_chain && (age.in_group || reuse_layer(*runs[k].layer));
+        age.isolated_layer=age.isolate_chain && (age.in_group || delayed_layer(*runs[k].layer));
         auto* shown_guides=guides;
         if (age.frames) {
             shown_guides=nullptr;
@@ -7643,6 +8203,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                             }
                         if (nr::asi::wilsjo2_convert_vk(cmd, w2_target, nullptr, w2_of(P.linear), w, h, true) &&
                             nr::asi::wilsjo2_run_vk(cmd, *ls.w2[0], wf, ws, w2_of(P.linear), w, h, false) && [&] {
+                                cmd = nr::pe::present_tail(cmd);   // (its network in our parts: what follows, in the last)
                                 const uint32_t lag = park_pq ? std::min<uint32_t>(age.frames - frames_before, 2u) : 0u;
                                 const auto source = park_pq ? w2_of(ls.pq[(ls.pq_index + 3 - lag) % 3]) : w2_target;
                                 return nr::asi::wilsjo2_convert_vk(cmd, w2_of(P.linear), &source, w2_of(P.encoded), w, h, false);
@@ -7658,6 +8219,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 } else {
                     done = nr::asi::wilsjo2_run_vk(cmd, *ls.w2[0], wf, ws, w2_target, w, h, false);
                 }
+                cmd = nr::pe::present_tail(cmd);
                 if (park_pq && done) ls.pq_index = (ls.pq_index + 1) % 3;
                 pl.w2_reset = !done;
                 if (done && age.gathering() && !layer.w2.frame_reuse && !g->depth.image)   // (as on D3D12)
@@ -7714,12 +8276,13 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                                             g ? g->motion_rect : whole, g ? (g->inverted ? 1 : 0) : 1, reset ? 1 : 0,
                                             nr::dlssnr::Controls6{}, g ? g->mv_x : 1.f, g ? g->mv_y : 1.f, &recorded_run);
             }
+            cmd = nr::pe::present_tail(cmd);   // (its network in our parts - nr::pe::PresentPieces: what follows, in the last)
             route::end_run();
             if (g) pl.consumed = g->serial;
             ran |= recorded_run;
         }();
         if (age.gathering() && age.group_index+1==age.group_size)
-            for(unsigned i=0;i<age.group_size;++i) if(reuse_layer(*run_layers[age.group_first+i]))
+            for(unsigned i=0;i<age.group_size;++i) if(delayed_layer(*run_layers[age.group_first+i]) && group_kind(*run_layers[age.group_first+i],age))
                 nr::pe::control::layer_reuse_group(row_number(*run_layers[age.group_first+i]),age.group_written,age.group_share,age.group_reason.c_str());
         if (k + 1 == runs.size()) {
             if (!age.frames && hud) vk_hud_end(cmd,P.hud_back,P.hud_stats,chain->hud,frame,format,w,h,hudless);
@@ -7839,6 +8402,510 @@ VkResult present_receipt(PFN_vkQueuePresentKHR present, VkQueue q, const VkPrese
     return result;
 }
 
+
+namespace pace {
+struct Job {
+    VkQueue q{}; PFN_vkQueuePresentKHR real{}; VkDevice device{}; VkSwapchainKHR sc{}; uint32_t index{}; VkSemaphore wait{};
+    VkFence fence{}; double s{}, c{};   // c: its GPU completion, seen by the watcher (0: not yet)
+    bool lost = false;                  // its fence was not seen signalled (a 5 s wait ran out, an error): never reused
+    double a{};                         // its game frame's first GPU work (Vulkan / D3D11 games' limiter)
+    uint32_t gj = 0, gk = 1;            // its place in the game frame's group of presents (frame generation: k a game frame)
+    bool has_id{}; uint64_t id{}; bool has_id2{}; uint64_t id2{}; bool has_fi{}; VkFence fi{}; bool has_mode{}; VkPresentModeKHR mode{};
+};
+std::condition_variable cv, hold_cv;   // hold_cv: the staged submission's gate (a present made / its target set)
+uint64_t pres_seq = 0;      // presents the worker made (under m)
+double pres_at = 0.0;       // when the last one returned (under m)
+double cur_target = 0.0;    // the present the worker waits to make: its time (0: none) (under m)
+double cur_period = 0.0;    // its period (under m)
+std::deque<std::shared_ptr<Job>> jobs, watch;   // to present / to see completed, in order (under m)
+int working = 0;             // a job out of the queue, not yet presented (under m)
+PieceGate piece_gate_begin() {
+    PieceGate pg;
+    if (!holding()) return pg;
+    std::lock_guard<std::mutex> g(m);
+    if (!working && jobs.empty()) return pg;
+    const double now = now_ms();
+    const double per = (limit_on() && T > 0.0) ? T : cur_period;
+    if (per <= 4.0) return pg;
+    const double dl = (limit_on() && T > 0.0 && s_cur > 0.0)
+        ? (s_cur + T + 1.5)
+        : (now + std::clamp(per + 1.0, 4.0, 30.0));
+    if (dl <= now + 1.0) return pg;
+    pg.active = true;
+    pg.seq0 = pres_seq;
+    pg.deadline = dl;
+    return pg;
+}
+// 0: go on (imminent: the held present due, or made less than grace ago; wait_cap_ms: how long to wait at most),
+// 1: the rest at once (the present made + grace past, or nothing held), 2: the rest at once (the deadline)
+int piece_gate_check(const PieceGate& pg, double grace_ms, double horizon_ms, bool& imminent, bool& presented, double& wait_cap_ms) {
+    std::lock_guard<std::mutex> g(m);
+    const double now = now_ms();
+    if (now >= pg.deadline) { imminent = false; presented = false; wait_cap_ms = 0.0; return 2; }
+    if (pres_seq != pg.seq0) {
+        presented = true;
+        const double left = (pres_at + grace_ms) - now;
+        if (left <= 0.0) { imminent = false; wait_cap_ms = 0.0; return 1; }
+        imminent = true;
+        wait_cap_ms = std::min(left, pg.deadline - now);
+        return 0;
+    }
+    presented = false;
+    if (!working && jobs.empty()) { imminent = false; wait_cap_ms = 0.0; return 1; }
+    const double rem_dl = pg.deadline - now;
+    if (cur_target > 0.0 && cur_target - now <= horizon_ms) {
+        imminent = true;
+        wait_cap_ms = std::min(std::max(0.2, (cur_target + grace_ms) - now), rem_dl);
+        return 0;
+    }
+    imminent = false;
+    wait_cap_ms = rem_dl;
+    return 0;
+}
+void piece_gate_wait(const PieceGate& pg, double max_ms) {
+    if (max_ms <= 0.05) return;
+    std::unique_lock<std::mutex> g(m);
+    if (pres_seq != pg.seq0 || (!working && jobs.empty()) || now_ms() >= pg.deadline) return;
+    hold_cv.wait_for(g, std::chrono::microseconds(long(max_ms * 1000.0)), [&] {
+        return pres_seq != pg.seq0 || (!working && jobs.empty()) || now_ms() >= pg.deadline;
+    });
+}
+// Whether a run asks for parts (nr::pe::PresentPieces::staged): a present held, unless the staged submission is sure not to
+// put it between them - the frame's deadline (Anti-Latency's s_cur + T + 1.5, fixed) within 1 ms already, or the held
+// present due only at or after it (it would go after all the parts: "past the frame's time"). Then the run stays whole.
+bool parts_possible() {
+    if (!holding()) return false;
+    std::lock_guard<std::mutex> g(m);
+    if (!(limit_on() && T > 0.0 && s_cur > 0.0)) return true;
+    const double dl = s_cur + T + 1.5;
+    if (dl <= now_ms() + 1.0) return false;
+    return !(cur_target > 0.0 && (working || !jobs.empty()) && cur_target >= dl);
+}
+nr::pe::PartsGate parts_gate() {
+    nr::pe::PartsGate gate;
+    const PieceGate pg = piece_gate_begin();
+    if (!pg.active) return gate;
+    gate.active = true;
+    gate.check = [pg](double grace, double horizon, bool& imminent, bool& presented, double& cap) {
+        return piece_gate_check(pg, grace, horizon, imminent, presented, cap);
+    };
+    gate.wait = [pg](double max_ms) { piece_gate_wait(pg, max_ms); };
+    gate.now = [] { return now_ms(); };
+    gate.sleep_until = [](double t) { sleep_until(t); };
+    return gate;
+}
+VkSwapchainKHR working_sc = VK_NULL_HANDLE;   // its swap chain (under m)
+std::atomic<bool> any{false};   // jobs or working (take's fast way out when both switches are off)
+std::unordered_map<VkSwapchainKHR, VkResult> results;      // a deferred present's result, given at the next call (under m)
+std::map<std::pair<VkSwapchainKHR, uint32_t>, VkSemaphore> sems;   // ours, one a swap-chain image (under m)
+std::vector<std::pair<VkDevice, VkFence>> fences;          // free (under m)
+std::map<VkDevice, int> covered;   // a device whose queue calls were made to take the lock: 2 all (under m)
+std::map<std::string, uint64_t> unpaced;                   // presents not taken, by reason (the 10 s line, under m)
+void note(const char* why) {   // (under m)
+    static std::set<std::string> said;
+    if (said.insert(why).second) log("[nr] Anti-Latency / even frame pacing: a present not taken: %s", why);
+    ++unpaced[why];
+}
+// waits until nothing of `sc` (null: of any) is held: its presents keep their order when one goes straight; before it is destroyed
+void drain(VkSwapchainKHR sc, std::unique_lock<std::mutex>& g) {
+    cv.wait(g, [&] {
+        if (working) return false;
+        for (const auto& j : jobs) if (!sc || j->sc == sc) return false;
+        return true;
+    });
+}
+void worker();
+void watcher();
+bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkResult* out) {
+    if (!p) return false;
+    // both switches off and nothing held: straight (no lock). Presents still held (the switches just went off, a swap chain
+    // remade): the following ones of that swap chain are taken too - shown when done - so their order holds and nothing waits
+    // (an earlier build deadlocked waiting under the queue's lock; another waited 2-3 s: a held present's completion can need later presents)
+    if (!on() && !any.load()) return false;
+    static std::once_flag once;
+    std::call_once(once, [] { std::thread(worker).detach(); std::thread(watcher).detach(); });
+    std::unique_lock<std::mutex> g(m);
+    const VkSwapchainKHR sc = p->swapchainCount == 1 ? p->pSwapchains[0] : VK_NULL_HANDLE;
+    // held: a swap chain this present names has presents held (several swap chains at once: any of them - then all held go first)
+    const auto named = [&](VkSwapchainKHR x) {
+        if (p->pSwapchains) for (uint32_t i = 0; i < p->swapchainCount; ++i) if (p->pSwapchains[i] == x) return true;
+        return false;
+    };
+    bool held = working && named(working_sc);
+    for (const auto& x : jobs) if (!held && named(x->sc)) held = true;
+    if (!on() && !held) return false;
+    VkDevice device = VK_NULL_HANDLE;
+    bool newest = false;
+    {
+        std::lock_guard<std::mutex> sg(g_swap_lock);
+        newest = sc && sc == g_swap_latest;
+        if (sc && (newest || held)) { const auto it = g_swaps.find(sc); if (it != g_swaps.end()) device = it->second.device; }
+    }
+    // a present not taken: straight - after its swap chain's held ones (rare: an unknown structure with presents held)
+    const auto straight = [&](const char* why) { note(why); if (held) drain(sc, g); return false; };
+    if (!device) return straight(!sc ? "several swap chains at once" : newest || held ? "a swap chain not seen made" : "not the game's newest swap chain");
+    {   // the present goes from our thread: every queue call of the device takes the queue's lock (once a device)
+        auto it = covered.find(device);
+        if (it == covered.end()) {
+            nr::pe::vkdevice::enable_queue_locks();
+            const int c = hook_queue_calls(device);
+            it = covered.emplace(device, c).first;
+            log("[nr] Anti-Latency / even frame pacing: the swap chain's device %p: %s", static_cast<void*>(device),
+                c == 2 ? "its queue calls take the lock" : c == 1 ? "not every queue call takes the lock: presents not taken"
+                                                                 : "its command buffers cannot be followed: presents not taken");
+        }
+        if (it->second != 2) return straight("not every queue call of the device takes the lock");
+    }
+    if (!p->pImageIndices) return straight("no image index");
+    Job j;
+    j.q = q; j.real = real; j.device = device; j.sc = sc; j.index = p->pImageIndices[0];
+    for (auto* b = static_cast<const VkBaseInStructure*>(p->pNext); b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+            const auto* x = reinterpret_cast<const VkPresentIdKHR*>(b);
+            if (x->swapchainCount == 1 && x->pPresentIds) { j.has_id = true; j.id = x->pPresentIds[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {   // (DXVK)
+            const auto* x = reinterpret_cast<const VkPresentId2KHR*>(b);
+            if (x->swapchainCount == 1 && x->pPresentIds) { j.has_id2 = true; j.id2 = x->pPresentIds[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
+            const auto* x = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(b);
+            if (x->swapchainCount == 1) { j.has_fi = true; j.fi = x->pFences[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
+            const auto* x = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(b);
+            if (x->swapchainCount == 1) { j.has_mode = true; j.mode = x->pPresentModes[0]; }
+        } else {
+            static std::set<int> said;
+            if (said.insert(int(b->sType)).second) log("[nr] Anti-Latency / even frame pacing: a present names structure %d: not taken", int(b->sType));
+            return straight("a present structure not known");
+        }
+    }
+    VkSemaphore& sem = sems[{sc, j.index}];
+    if (!sem) {
+        VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (vkCreateSemaphore(device, &ci, nullptr, &sem) != VK_SUCCESS) { sem = VK_NULL_HANDLE; return straight("no semaphore"); }
+        receipts::watch(device, sem);
+    }
+    j.wait = sem;
+    for (size_t i = 0; i < fences.size(); ++i)
+        if (fences[i].first == device) { j.fence = fences[i].second; fences.erase(fences.begin() + long(i)); break; }
+    if (!j.fence) {
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateFence(device, &fi, nullptr, &j.fence) != VK_SUCCESS) return straight("no fence");
+    } else if (vkResetFences(device, 1, &j.fence) != VK_SUCCESS) { fences.push_back({device, j.fence}); return straight("a fence could not be reset"); }
+    // the frame's completion: an empty submit waits the present's semaphores, signals ours (the present then waits it) + the fence
+    std::vector<VkPipelineStageFlags> stages(p->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = p->waitSemaphoreCount; si.pWaitSemaphores = p->pWaitSemaphores; si.pWaitDstStageMask = stages.data();
+    si.signalSemaphoreCount = 1; si.pSignalSemaphores = &j.wait;
+    VkResult sr;
+    { QueueHold hq(q); sr = vkQueueSubmit(q, 1, &si, j.fence); }   // (the queue's lock for this submit only)
+    if (sr != VK_SUCCESS) { fences.push_back({device, j.fence}); return straight("the submit failed"); }
+    {   // frame generation: k presents a game frame (the generated ones, then the real one) share its start
+        static uint64_t takes_total = 0, k_frames0 = 0, k_takes0 = 0, base = 0;
+        static uint32_t k = 1;
+        static uint64_t k_epoch = 0;
+        // the frames ended at each present since the window before began (its presents 1..60, this window's 61..120; none
+        // before - a fresh start, a switch, k just changed: this window's 1..60) and the starts waiting when each began;
+        // k_sure: k was measured by a window (not the start's 1, not from before a switch reset the window)
+        static uint32_t k_f[121] = {}, k_n0 = 0;
+        static size_t k_q0 = 0, k_q1 = 0;
+        static bool k_sure = false;
+        if (const uint64_t e = switch_epoch.load(); e != k_epoch) {
+            k_epoch = e; k_frames0 = frames_total.load(); k_takes0 = takes_total; k_q0 = k_q1 = starts.size(); k_n0 = 0;
+            k_sure = false;
+        }
+        static double grp_s = 0.0, grp_a = 0.0;
+        ++takes_total;
+        if (const uint64_t i = takes_total - k_takes0; i <= 60)
+            k_f[k_n0 + i] = (k_n0 ? k_f[k_n0] : 0u) + uint32_t(frames_total.load() - k_frames0);
+        if (takes_total - k_takes0 >= 60) {
+            const uint64_t ft = frames_total.load(), df = ft - k_frames0, dt = takes_total - k_takes0;
+            const uint32_t nk = df ? uint32_t(std::clamp<long>(std::lround(double(dt) / double(df)), 1, 4)) : k;
+            if (nk != k) {
+                // which presents began groups as k and which as nk: k measured - where k changed, in this window or the one
+                // before (a change late in a window leaves its rate at k): the frames ended at each present against k
+                // before that point and nk after it, the closest fit; k not measured - every present as nk (the frames
+                // ended while the game's queue fills are not a k)
+                const uint32_t n = k_n0 + 60;
+                uint32_t at = 0;
+                double best = 1e300;
+                for (uint32_t t = 0; k_sure && t <= n; ++t) {
+                    double err = 0.0;
+                    for (uint32_t i = 1; i <= n; ++i) {
+                        const double d = double(k_f[i]) - (double(std::min(i, t)) / k + double(i > t ? i - t : 0u) / nk);
+                        err += d < 0.0 ? -d : d;
+                    }
+                    if (err < best) { best = err; at = t; }
+                }
+                // the starts still waiting are set to what those groups leave (waiting when the first window began + the
+                // frames ended since - the groups) - the ones taken too early put back, the ones left over dropped; else
+                // the pairing stays off by them
+                const long groups = std::lround(double(at) / k + double(n - at) / nk);
+                const long want = std::clamp<long>(long(k_q0) + long((k_n0 ? k_f[k_n0] : 0u) + df) - groups, 0, 8);
+                const size_t had = starts.size();
+                while (long(starts.size()) > want) starts.pop_front();
+                while (long(starts.size()) < want && !taken.empty()) { starts.push_front(taken.back()); taken.pop_back(); }
+                log("[nr] even frame pacing: %u presents a game frame (was %u, from present %u of %u); game frames waiting for "
+                    "their present %u -> %u", nk, k, unsigned(at), unsigned(n), unsigned(had), unsigned(starts.size()));
+                k = nk; base = takes_total - 1;
+                k_n0 = 0; k_q0 = starts.size();
+            } else {   // this window is the window before for the next
+                if (k_n0) { for (uint32_t i = 1; i <= 60; ++i) k_f[i] = k_f[60 + i] - k_f[60]; k_q0 = k_q1; }
+                k_n0 = 60;
+            }
+            k_sure = true;
+            k_q1 = starts.size();
+            k_frames0 = ft; k_takes0 = takes_total;
+        }
+        const uint32_t jj = uint32_t((takes_total - 1 - base) % k);
+        if (jj == 0) {
+            grp_s = take_start();
+            grp_a = grp_s;
+            std::lock_guard<std::mutex> sg(sub_m);
+            const auto it = std::lower_bound(sub_times.begin(), sub_times.end(), grp_s);
+            if (paced_q.load() == q && it != sub_times.end()) grp_a = *it;
+            if (paced_q.load() != q) { sub_times.clear(); paced_q = q; }
+        }
+        j.s = grp_s; j.a = grp_a; j.gj = jj; j.gk = k;
+    }
+    { auto jp = std::make_shared<Job>(j); jobs.push_back(jp); watch.push_back(jp); any = true; }
+    if (hold_on()) held_at = now_ms();
+    VkResult r = VK_SUCCESS;
+    if (const auto it = results.find(sc); it != results.end()) { r = it->second; results.erase(it); }
+    *out = r;
+    if (p->pResults) p->pResults[0] = r;
+    cv.notify_all();
+    return true;
+}
+// (hk_destroy_swapchain, before the real destroy): its held presents go first; its semaphores come back to be retired after the
+// real destroy - its last present may still wait on one until then (the D3D12 route tracks no present's use of them)
+std::vector<VkSemaphore> forget(VkSwapchainKHR sc) {
+    std::vector<VkSemaphore> out;
+    std::unique_lock<std::mutex> g(m);
+    drain(sc, g);
+    for (auto it = sems.begin(); it != sems.end();)
+        if (it->first.first == sc) { out.push_back(it->second); it = sems.erase(it); }
+        else ++it;
+    results.erase(sc);
+    return out;
+}
+// a device destroyed: its pool's fences destroyed, its record of queue calls locked dropped (a later device may get its handle)
+void forget_device(VkDevice device) {
+    std::unique_lock<std::mutex> g(m);
+    drain(VK_NULL_HANDLE, g);
+    for (auto it = fences.begin(); it != fences.end();)
+        if (it->first == device) { vkDestroyFence(device, it->second, nullptr); it = fences.erase(it); }
+        else ++it;
+    covered.erase(device);
+}
+void watcher() {
+    for (;;) {
+        std::shared_ptr<Job> jp;
+        {
+            std::unique_lock<std::mutex> g(m);
+            cv.wait(g, [] { return !watch.empty(); });
+            jp = watch.front(); watch.pop_front();
+        }
+        const double from = now_ms();
+        VkResult w;
+        do w = vkWaitForFences(jp->device, 1, &jp->fence, VK_TRUE, 1000000000ull); while (w == VK_TIMEOUT && now_ms() - from < 5000.0);
+        const double c = now_ms();
+        { std::lock_guard<std::mutex> g(m); jp->c = c; jp->lost = w != VK_SUCCESS; }
+        cv.notify_all();
+    }
+}
+void worker() {
+    // NR_TEST_PACE_TRACE=1 (tests): one line a present into dlssnr-amd-pace.csv (the game's folder)
+    static const bool trace_on = [] { char b[8] = {}; return GetEnvironmentVariableA("NR_TEST_PACE_TRACE", b, 8) && b[0] == '1'; }();
+    FILE* trace = trace_on ? nr::u8::fopen((std::string(nr::pe::module_folder()) + "\\dlssnr-amd-pace.csv").c_str(), "w") : nullptr;
+    if (trace) std::fprintf(trace, "s,a,c,shown,T,D,call,target,j,k\n");
+    const size_t W = 16;
+    double D = 0.0, c_prev = 0.0, shown_prev = 0.0, window_from = now_ms(), status_from = now_ms(), s_prev = 0.0, s_per = 0.0;
+    uint64_t stalls = 0, capped = 0; size_t stall_run = 0;
+    std::deque<double> h_busy, h_lat, h_slack, h_per, h_wait;
+    std::deque<bool> h_end;   // (h_lat's presents: a game frame's last - its entry in h_busy)
+    double grid_prev = 0.0;   // the last present's time on the grid of Anti-Latency off
+    std::vector<double> iv, held, lat;
+    nr::pe::frame_latency::Lateness hlp;   // the presents' start -> done for the game's frame latency object
+    double st_lat = 0.0, st_hold = 0.0, st_holdx = 0.0; uint64_t st_n = 0;   // the status's window (0.5 s)
+    for (;;) {
+        Job j;
+        {
+            std::unique_lock<std::mutex> g(m);
+            cv.wait(g, [] { return !jobs.empty(); });
+            std::shared_ptr<Job> jp = jobs.front(); jobs.pop_front(); working = 1; working_sc = jp->sc;
+            cv.wait(g, [&] { return jp->c > 0.0; });
+            j = *jp;
+        }
+        const double c = j.c;
+        const bool pacing = hold_on();
+        // present j of k at s + off + D, off = (j - (k - 1)) Teff / k; Teff the game frames' measured period (== T where the
+        // limiter sets the rate); a stall (latency > 2 x the window's median + 5 ms) is not counted and shown at once, and
+        // more than half a window of them is a new level; D decays fast; a present is held at most D (Anti-Latency on), one game
+        // frame on the grid (off)
+        if (j.gj == 0) {   // the game frame's period: the median of the last 16 intervals (a stall's one does not move it)
+            if (s_prev > 0.0 && j.s > s_prev) {
+                h_per.push_back(j.s - s_prev); while (h_per.size() > 16) h_per.pop_front();
+                std::vector<double> x(h_per.begin(), h_per.end());
+                std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end());
+                const double med = x[x.size() / 2];
+                double sum = 0.0; int n = 0;
+                for (double v : h_per) if (!(v > 100.0 && v > 4.0 * med)) { sum += v; ++n; }
+                s_per = n ? sum / double(n) : med;   // (the mean: a cycle of heavy and light frames - its median is one of them)
+            }
+            s_prev = j.s;
+        }
+        double Tcur; { std::lock_guard<std::mutex> g(m); Tcur = T; }
+        const double Teff = s_per > 0.0 ? s_per : Tcur;
+        const double off = j.gk > 1 ? (double(j.gj) - double(j.gk - 1)) * Teff / double(j.gk) : 0.0;
+        const bool group_end = j.gj + 1 == j.gk;
+        const double L = c - (j.s + off), b = c - std::max(c_prev, j.a);
+        late_pacer = hlp.add(L);
+        const double wq = c_prev > 0.0 && j.a > j.s ? c_prev - j.a : -1.0;   // (its first submit seen: its wait behind the frame before)
+        if (group_end) c_prev = c;
+        double med = 0.0;
+        if (!h_lat.empty()) { std::vector<double> x(h_lat.begin(), h_lat.end()); std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end()); med = x[x.size() / 2]; }
+        const bool stall = h_lat.size() >= W / 2 && L > 2.0 * med + 5.0;
+        if (stall) { ++stalls; grid_prev = 0.0; if (++stall_run > W / 2) { h_lat.clear(); h_end.clear(); h_busy.clear(); h_wait.clear(); stall_run = 0; } }
+        else {
+            stall_run = 0;
+            if (group_end) { h_busy.push_back(b); while (h_busy.size() > W) h_busy.pop_front(); h_wait.push_back(wq); while (h_wait.size() > W) h_wait.pop_front(); }
+            h_lat.push_back(L); h_end.push_back(group_end); while (h_lat.size() > W * j.gk) { h_lat.pop_front(); h_end.pop_front(); }
+            if (h_lat.size() == W / 2) {
+                // (the presents that came while the window filled - a fresh start, after a run of stalls - judged by the stall
+                // rule now that it can: the first NR frames (its network built, its pipelines made) left in would set D, every
+                // present after them held as long, and their busy the period)
+                std::vector<double> x(h_lat.begin(), h_lat.end());
+                std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end());
+                const double lim = 2.0 * x[x.size() / 2] + 5.0;
+                size_t ib = 0;   // (h_busy's entry of the next game frame's last present)
+                for (size_t i = 0; i < h_lat.size();) {
+                    const bool e = h_end[i];
+                    if (h_lat[i] > lim) {
+                        ++stalls;
+                        if (e && ib < h_busy.size()) { h_busy.erase(h_busy.begin() + long(ib)); if (ib < h_wait.size()) h_wait.erase(h_wait.begin() + long(ib)); }
+                        h_lat.erase(h_lat.begin() + long(i)); h_end.erase(h_end.begin() + long(i));
+                    } else { if (e) ++ib; ++i; }
+                }
+            }
+        }
+        const bool ready = h_busy.size() >= W && !stall;
+        if (ready) {
+            double A = 0.0, Lx = 0.0;
+            for (double v : h_busy) A += v;
+            A /= double(h_busy.size());
+            for (double v : h_lat) Lx = std::max(Lx, v);
+            const double Dt = Lx + 0.3;
+            D = Dt > D ? Dt : std::max(Dt, D - 0.25 * (D - Dt));
+            std::lock_guard<std::mutex> g(m);
+            if (now_ms() - gf_seen.load() > 500.0) {   // (no game fence: Vulkan / D3D11 games - the presents' busy)
+                const double Tt = A * 1.015 + 0.03;
+                T = T <= 0.0 || Tt > T ? Tt : T + std::max(-0.01 * T, Tt - T);   // (a rise at once: the frames never start faster than the GPU ends them)
+                t_calm = std::abs(Tt - T) <= 0.03 * T ? std::min(t_calm.load() + 1, 1 << 20) : 0;
+                double wmin = 1e300; for (double v : h_wait) wmin = std::min(wmin, v);
+                q_drain = h_wait.size() >= 16 && wmin > 1.0 ? wmin / 8.0 : 0.0; q_drain_at = now_ms();
+            }
+        }
+        double target = c;
+        if (ready && pacing && limit_on()) {   // Anti-Latency on: the starts are even - start + D
+            target = j.s + off + D;
+            if (target > c + D) target = c + D;   // (every frame as late as the NR frame: more than one game frame at times)
+            if (Teff > 0.0 && target > c + Teff) ++capped;
+        } else if (ready && pacing && Teff > 0.0) {
+            // Anti-Latency off: the starts follow the GPU's queue (measured: start + D as uneven as the frames) - an even grid of
+            // the presents themselves: the one before + the period / k, never before its frame is done (late: the grid moves),
+            // pulled earlier while every present of the window waited, at most one game frame
+            const double per = Teff / double(j.gk);
+            double t = grid_prev > 0.0 ? grid_prev + per : c;
+            if (t < c) t = c;
+            h_slack.push_back(t - c); while (h_slack.size() > W * j.gk) h_slack.pop_front();
+            if (h_slack.size() >= W) {
+                double mn = h_slack.front(); for (double v : h_slack) mn = std::min(mn, v);
+                if (mn > 0.5) t = std::max(c, t - std::min(0.1 * per, mn - 0.3));
+            }
+            if (t > c + Teff) { t = c + Teff; ++capped; }
+            target = t;
+        }
+        grid_prev = target;
+        {
+            std::lock_guard<std::mutex> g(m);
+            cur_target = target;
+            cur_period = Teff;
+        }
+        hold_cv.notify_all();
+        if (target > now_ms()) sleep_until(target);
+        VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        VkPresentIdKHR pid{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+        VkSwapchainPresentFenceInfoEXT pfi{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
+        VkSwapchainPresentModeInfoEXT pmi{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT};
+        VkPresentId2KHR pid2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR};
+        const void* chain = nullptr;
+        if (j.has_id) { pid.pNext = chain; pid.swapchainCount = 1; pid.pPresentIds = &j.id; chain = &pid; }
+        if (j.has_fi) { pfi.pNext = chain; pfi.swapchainCount = 1; pfi.pFences = &j.fi; chain = &pfi; }
+        if (j.has_mode) { pmi.pNext = chain; pmi.swapchainCount = 1; pmi.pPresentModes = &j.mode; chain = &pmi; }
+        if (j.has_id2) { pid2.pNext = chain; pid2.swapchainCount = 1; pid2.pPresentIds = &j.id2; chain = &pid2; }
+        info.pNext = chain;
+        info.waitSemaphoreCount = 1; info.pWaitSemaphores = &j.wait;
+        info.swapchainCount = 1; info.pSwapchains = &j.sc; info.pImageIndices = &j.index;
+        VkResult r;
+        const double call_from = now_ms();
+        { QueueHold hq(j.q); r = present_receipt(j.real, j.q, &info); }
+        const double shown = now_ms();
+        {
+            std::lock_guard<std::mutex> g(m);
+            ++pres_seq;
+            pres_at = shown;
+            cur_target = 0.0;
+        }
+        hold_cv.notify_all();
+        if (trace) std::fprintf(trace, "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%u\n", j.s, j.a, c, call_from, T, D, shown - call_from, target, j.gj, j.gk);
+        if (shown_prev > 0.0 && call_from - shown_prev < 1000.0) iv.push_back(call_from - shown_prev);
+        shown_prev = call_from;
+        held.push_back(call_from - c); lat.push_back(call_from - j.s);
+        st_lat += call_from - j.s; st_hold = std::max(st_hold, call_from - c); st_holdx = std::max(st_holdx, Teff > 0.0 ? (call_from - c) / Teff : 0.0); ++st_n;
+        std::map<std::string, uint64_t> un;
+        double lms = 0.0, Tnow = 0.0; uint64_t ln = 0;
+        bool status = false;
+        {
+            std::lock_guard<std::mutex> g(m);
+            if (r != VK_SUCCESS) results[j.sc] = r;
+            if (!j.lost) fences.push_back({j.device, j.fence});   // (a fence maybe still pending: left, never reset)
+            working = 0;
+            any = !jobs.empty();
+            if (shown - window_from >= 10000.0) un.swap(unpaced);
+            if (shown - status_from >= 500.0) { status = true; lms = lim_ms; ln = lim_n; lim_ms = 0.0; lim_n = 0; Tnow = T; }
+        }
+        cv.notify_all();
+        if (status && st_n) {   // NR Control: Anti-Latency runs where it waits (else the CPU or a frame cap sets the rate)
+            const bool binds = ln && lms / double(ln) > 0.05;
+            nr::pe::control::latency_facts(limit_on() ? (binds ? 1u : 2u) : 0u, float(Teff > 0.0 ? Teff : Tnow),
+                                           float(st_lat / double(st_n)), pacing ? 1u : 0u, float(st_hold), float(st_holdx), j.gk);
+            st_lat = st_hold = st_holdx = 0.0; st_n = 0; status_from = shown;
+        }
+        if (shown - window_from >= 10000.0 && !iv.empty()) {
+            std::vector<double> a = iv;
+            std::sort(a.begin(), a.end());
+            const auto pct = [&](double q) { return a[std::min(a.size() - 1, size_t(q * double(a.size())))]; };
+            double mi = 0.0; for (double v : a) mi += v; mi /= double(a.size());
+            double hm = 0.0, hx = 0.0, lm = 0.0, lx = 0.0;
+            for (double v : held) { hm += v; hx = std::max(hx, v); }
+            for (double v : lat) { lm += v; lx = std::max(lx, v); }
+            hm /= double(held.size()); lm /= double(lat.size());
+            std::string u;
+            for (const auto& [k, v] : un) { char one[120]; std::snprintf(one, sizeof one, "%s%s %llu", u.empty() ? "" : ", ", k.c_str(), (unsigned long long)v); u += one; }
+            if (trace) std::fflush(trace);
+            log("[nr] Anti-Latency %s, even frame pacing %s (10 s): %zu presents, %.1f /s, %u a game frame; apart p1 %.2f / p50 %.2f / "
+                "p99 %.2f / max %.2f ms; held after the GPU mean %.2f / max %.2f ms; start -> screen mean %.2f / max %.2f ms; "
+                "period %.2f ms; stalls %llu, held over one frame %llu%s%s", limit_on() ? "on" : "off", pacing ? "on" : "off",
+                held.size(), 1000.0 / mi, j.gk, a.front(), pct(0.5), pct(0.99), a.back(), hm, hx, lm, lx, Teff,
+                (unsigned long long)stalls, (unsigned long long)capped, u.empty() ? "" : "; not taken: ", u.c_str());
+            stalls = capped = 0;
+            iv.clear(); held.clear(); lat.clear();
+            window_from = shown;
+        }
+    }
+}
+}  // namespace pace
+
 VKAPI_ATTR VkResult VKAPI_CALL hk_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR* ci,
                                                    const VkAllocationCallbacks* a, VkSwapchainKHR* out) {
     VkSwapchainCreateInfoKHR c = *ci;
@@ -7853,8 +8920,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_create_swapchain(VkDevice device, const VkSwap
     if (physical && surface_caps && surface_caps(physical, ci->surface, &caps) == VK_SUCCESS)
         c.imageUsage |= caps.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    // a held present keeps its image up to a frame: two more (Anti-Latency or even frame pacing on when the chain is made)
+    if (pace::on() && physical && surface_caps) {
+        c.minImageCount += 2;
+        if (caps.maxImageCount && c.minImageCount > caps.maxImageCount) c.minImageCount = caps.maxImageCount;
+    }
     VkResult r = real_create_swapchain(device, &c, a, out);
-    if (r != VK_SUCCESS && c.imageUsage != ci->imageUsage) {   // as the game asked, rather than none
+    if (r != VK_SUCCESS && (c.imageUsage != ci->imageUsage || c.minImageCount != ci->minImageCount)) {   // as the game asked, rather than none
         c = *ci;
         r = real_create_swapchain(device, &c, a, out);
     }
@@ -7873,6 +8945,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_create_swapchain(VkDevice device, const VkSwap
 }
 void retire_present_path(VkPresentPath& P);
 VKAPI_ATTR void VKAPI_CALL hk_destroy_swapchain(VkDevice device, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
+    const std::vector<VkSemaphore> paced = pace::forget(sc);   // (its held presents first)
     {
         std::lock_guard<std::mutex> route_guard(g_lock);
         std::lock_guard<std::mutex> guard(g_swap_lock);
@@ -7886,6 +8959,7 @@ VKAPI_ATTR void VKAPI_CALL hk_destroy_swapchain(VkDevice device, VkSwapchainKHR 
     }
     nr::pe::menu::vulkan_forget(device, sc);
     real_destroy_swapchain(device, sc, a);
+    for (VkSemaphore sem : paced) receipts::retire(device, sem);   // (after the swap chain: no present of it waits any more)
 }
 void hook_swapchains(HMODULE m) {
     void* create = reinterpret_cast<void*>(GetProcAddress(m, "vkCreateSwapchainKHR"));
@@ -7993,6 +9067,10 @@ struct VkPresentRing {
     VkCommandBuffer cmd[kSlots] = {};
     VkFence fence[kSlots] = {};
     uint64_t ticket[kSlots] = {};   // the submission number each slot's fence stands for (0: none)
+    // an unsplit frame reuse network run's further parts (nr::pe::PresentPieces): command buffers of the slot's own, made
+    // when first wanted, submitted after cmd[slot] (vk_submit_parts; the slot's fence is on the last)
+    std::vector<VkCommandBuffer> pieces[kSlots];
+    std::vector<VkFence> marks[kSlots];   // the staged submission's (nr::pe::vk_submit_parts_staged), made when first wanted
     uint64_t submits = 0;
     int slot = 0;
     bool said_wait = false;
@@ -8040,6 +9118,7 @@ void vk_ring_destroy(bool device_going = false) {
     }
     for (int i = 0; i < VkPresentRing::kSlots; ++i) {
         if (R.fence[i]) vkDestroyFence(R.device, R.fence[i], nullptr);
+        for (VkFence f : R.marks[i]) vkDestroyFence(R.device, f, nullptr);   // (each before its slot's fence)
     }
     if (R.pool) vkDestroyCommandPool(R.device, R.pool, nullptr);   // frees its command buffers
     const uint64_t submits = R.submits;   // the next ring numbers on from here (retired images compare against them)
@@ -8532,7 +9611,8 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     const VkImageLayout pic_rest = copy_bridge ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    const VkCommandBuffer cmd = R.cmd[s];
+    const VkCommandBuffer first = R.cmd[s];
+    VkCommandBuffer cmd = first;   // (where the recording goes on: a network run in parts ends in its last part)
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return nullptr;
     nr::gpu::reset(cmd);
     nr::gpu::Scope recording(nr::gpu::recording(cmd));
@@ -8583,7 +9663,20 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     if (hud_captured) {
         hudless.image = w2_of(P.hudless);
     }
-    const bool changed = vk_present_run(cmd, P, chain, runs, P.frame.image, ff, w, h, hudless);
+    // An unsplit frame reuse network run's parts (nr::pe::PresentPieces): further command buffers of this slot, submitted
+    // after this one, each alone - its own GPU job (a compositor's work waits for one part, not the whole network); what
+    // follows the run goes into the last one handed out. `parts`: those handed out this Present.
+    std::vector<VkCommandBuffer> parts;
+    nr::pe::PresentPieces pieces;
+    pieces.next_vk = [&parts, &R, s] { return nr::pe::vk_piece_begin(R.device, R.pool, R.pieces[s], parts, "Present layers (Vulkan)"); };
+    // (staged: a present held on this queue goes in between the parts - NR's work on another queue does not hold it back)
+    pieces.staged = work_queue == queue && pace::parts_possible();
+    bool changed = false;
+    {
+        const nr::pe::PiecesOn on(&pieces);
+        changed = vk_present_run(cmd, P, chain, runs, P.frame.image, ff, w, h, hudless);
+    }
+    if (pieces.last_vk) cmd = pieces.last_vk;
     if (changed) {
         vk_barrier(cmd, P.frame.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vk_barrier(cmd, pic, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -8614,7 +9707,7 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
         vk_barrier(cmd, pic, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pic_rest);
     }
     if (bridge && !copy_bridge) ownership(cmd, image, nr_family, present_family, false);
-    if (vkEndCommandBuffer(cmd) != VK_SUCCESS || vkResetFences(R.device, 1, &R.fence[s]) != VK_SUCCESS) {
+    if (vkEndCommandBuffer(first) != VK_SUCCESS || !nr::pe::vk_end_parts(parts) || vkResetFences(R.device, 1, &R.fence[s]) != VK_SUCCESS) {
         unsubmitted();
         return nullptr;
     }
@@ -8623,7 +9716,7 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     si.waitSemaphoreCount = info->waitSemaphoreCount;
     si.pWaitSemaphores = info->pWaitSemaphores;
     si.pWaitDstStageMask = stages.data();
-    si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    si.commandBufferCount = 1; si.pCommandBuffers = &first;
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &done;
     R.ticket[s] = ++R.submits;   // under g_lock (a failed submit re-makes the fence signalled: then done at once)
     guard.unlock();   // our submit takes the queue's lock (hk_queue_submit), as the game's do
@@ -8641,14 +9734,30 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
         si.waitSemaphoreCount = 1; si.pWaitSemaphores = &bridge->to_nr; si.pWaitDstStageMask = &all;
         si.pSignalSemaphores = &bridge->from_nr;
     }
-    if (r == VK_SUCCESS) {
-        r = test_fault("present_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit(work_queue, 1, &si, R.fence[s]);
-        work_submitted = r == VK_SUCCESS;
-        if (!work_submitted && bridge && !copy_bridge) {   // the exclusive image's ownership went to NR's family with the
-            // release: only NR's work gives it back - once more (a failed submit leaves everything it names as it was)
-            r = test_fault("present_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit(work_queue, 1, &si, R.fence[s]);
-            work_submitted = r == VK_SUCCESS;
+    // our work: its command buffer - or, a network run in parts, the first one with the waits, then each part alone, the
+    // last with the signals and the fence (vk_submit_parts). `went`: the first went (its waits are taken).
+    const auto submit_work = [&](bool& went) -> VkResult {
+        VkSubmitInfo head = si;
+        if (!parts.empty()) { head.signalSemaphoreCount = 0; head.pSignalSemaphores = nullptr; }
+        if (!parts.empty()) {   // (staged: the gate asked here, g_lock open)
+            const nr::pe::PartsGate gate = pace::parts_gate();
+            VkResult staged = VK_SUCCESS;
+            if (gate.active && nr::pe::vk_submit_parts_staged(R.device, work_queue, head, si, parts, R.fence[s], R.marks[s],
+                                                              gate, {}, {}, staged, went, "present_submit",
+                                                              "Present layers (Vulkan)"))
+                return staged;
+            if (!gate.active) nr::pe::staged_count(nr::pe::StagedOutcome::closed, pace::now_ms());
         }
+        const VkResult e = test_fault("present_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                           : vkQueueSubmit(work_queue, 1, &head, parts.empty() ? R.fence[s] : VK_NULL_HANDLE);
+        went = e == VK_SUCCESS;
+        return !went || parts.empty() ? e : nr::pe::vk_submit_parts(work_queue, si, parts, R.fence[s], "Present layers (Vulkan)");
+    };
+    if (r == VK_SUCCESS) {
+        r = submit_work(work_submitted);
+        if (!work_submitted && bridge && !copy_bridge)   // the exclusive image's ownership went to NR's family with the
+            // release: only NR's work gives it back - once more (a failed submit leaves everything it names as it was)
+            r = submit_work(work_submitted);
     }
     if (r == VK_SUCCESS && bridge) {
         VkSubmitInfo acquire{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -9017,6 +10126,7 @@ void* nr_vk_front_present(VkQueue queue, const VkPresentInfoKHR* info, void* cal
     const VkPresentInfoKHR* mine = (g_vk_present.wanted.load() || vk_present_due(g_vk_present)) ? vk_present_layers(queue, info) : nullptr;
     if (t_present_failure < 0) return reinterpret_cast<void*>(intptr_t(t_present_failure));
     if (const VkPresentInfoKHR* menu = vk_present_menu(queue, mine ? mine : info)) mine = menu;
+    t_front_game = true;   // (hk_queue_present: the frame ends there, past OptiScaler's detour)
     return const_cast<VkPresentInfoKHR*>(mine ? mine : info);
 }
 namespace {
@@ -9101,9 +10211,25 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_evaluate(VkCommandBuffer cmd, const NVSDK_NG
         const uint32_t rx = before_renodx ? f.color_x : 0u, ry = before_renodx ? f.color_y : 0u;
         const uint32_t rw = before_renodx ? f.render_w : w2_aw, rh = before_renodx ? f.render_h : w2_ah;
         // the colour as its view gives it (a transfer copy where the image allows one, else our copy program: 0.0.7's)
-        if (!copy_in(cmd, f.color, f.color_layout, f.color_usage, rx, ry, rw, rh, t.copy, VK_IMAGE_LAYOUT_GENERAL)) {
+        // (a dynamic resolution) at the region's size until that size moves, then at the colour's extent (as the D3D12 route)
+        const auto& cvi = f.color->Resource.ImageViewInfo;
+        if (t.copy_w && (t.copy_w != rw || t.copy_h != rh) && !t.copy_drs) {
+            t.copy_drs = true;
+            log("[nr] Vulkan route: the render size moves (a dynamic resolution): the colour's copy before the upscaler made for "
+                "sizes up to %ux%u", std::max(rw, uint32_t(cvi.Width)), std::max(rh, uint32_t(cvi.Height)));
+        }
+        t.copy_w = rw; t.copy_h = rh;
+        const uint32_t copy_aw = t.copy_drs ? std::max(rw, uint32_t(cvi.Width)) : rw;
+        const uint32_t copy_ah = t.copy_drs ? std::max(rh, uint32_t(cvi.Height)) : rh;
+        if (!copy_in(cmd, f.color, f.color_layout, f.color_usage, rx, ry, rw, rh, t.copy, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                     copy_aw, copy_ah)) {
             // the layers before the upscaler cannot run this frame (said by copy_in's caller once): the upscaler and the
             // layers after it still do (0.0.7 ran its after-SR NR on its own)
+            const auto& ci = f.color->Resource.ImageViewInfo;
+            skip_before_layers(before, nr_on,
+                               rect_fits(rx, ry, rw, rh, ci.Width, ci.Height)
+                                   ? "the colour could not be copied (see the log)"
+                                   : "the game's colour region lies outside its texture");
             static bool said = false;
             if (!said) { said = true; log("[nr] Vulkan route: the colour could not be read for the layers before the upscaler; they skip such frames, the layers after it run"); }
             guard.unlock();
@@ -9168,6 +10294,11 @@ struct D11Route {
     // the D3D11 objects a slot's command buffer reads or writes, a reference each until its fence is waited for: DXVK
     // keeps them for its own work only, and a game may let a guide go right after the evaluate
     std::vector<IUnknown*> held[kRing];
+    // an unsplit frame reuse network run's further parts (nr::pe::PresentPieces, d11_pieces): command buffers of the slot's
+    // own (made when first wanted), and those the recording begun last handed out - submitted after cmd[slot], each alone
+    std::vector<VkCommandBuffer> pieces[kRing];
+    std::vector<VkFence> marks[kRing];   // the staged submission's (nr::pe::vk_submit_parts_staged), made when first wanted
+    std::vector<VkCommandBuffer> parts;
     int slot = 0;
     bool said_wait = false;
     VkResult last_error = VK_SUCCESS;   // our last command buffer's failure (d11_route_failed)
@@ -9181,6 +10312,14 @@ void d11_hold(IUnknown* r) {
     if (!r) return;
     r->AddRef();
     g_d11.held[g_d11.slot].push_back(r);
+}
+// nr::pe::PresentPieces for a recording of ours (d11_begin's): its parts in the slot's further command buffers, submitted by
+// d11_submit after the first, each alone (where the recording goes on: nr::pe::present_tail)
+nr::pe::PresentPieces d11_pieces() {
+    nr::pe::PresentPieces p;
+    p.next_vk = [] { return nr::pe::vk_piece_begin(g_vk.dev.device, g_d11.pool, g_d11.pieces[g_d11.slot], g_d11.parts, "D3D11 route"); };
+    p.staged = pace::parts_possible();   // (d11_submit: a present held on DXVK's queue goes in between the parts)
+    return p;
 }
 
 // Our textures (the colour's copy), released as the D3D12 ones: 64 more D3D11 evaluates AND 2 s.
@@ -9204,6 +10343,9 @@ void tick_d11_retired() {
 struct D11Tracked {
     VkTracked vk;                         // the layers' states (the Vulkan route's)
     ID3D11Texture2D* copy = nullptr;      // the colour's region, before the upscaler
+    // (a dynamic resolution) the region size last used and whether it has moved: then the copy (and the mirror) at the colour's size
+    uint32_t copy_w = 0, copy_h = 0;
+    bool copy_drs = false;
     ID3D11Texture2D* mirror = nullptr;    // _SRGB twin back for the upscaler when colour is _SRGB
 };
 std::unordered_map<uint32_t, D11Tracked> g_d11_features;   // g_lock
@@ -9309,6 +10451,7 @@ void d11_route_failed(bool at_once = false);
 VkCommandBuffer d11_begin() {
     if (g_d11.recording) discard_session_timing();   // the last one was begun and never submitted
     g_d11.recording = false;
+    g_d11.parts.clear();
     const int s = g_d11.slot;
     if (!g_d11.fence[s]) {   // a failed submit's fence that could not be made again (d11_submit): made here; else this
         // frame goes on without NR's work and the next tries again (a failure like a failed submit: 30 in a row stop NR
@@ -9364,6 +10507,10 @@ VkCommandBuffer d11_begin() {
 bool d11_submit(VkCommandBuffer cmd) {
     const int s = g_d11.slot;
     g_d11.recording = false;
+    // (a network run in parts - d11_pieces: the recording went on in its last part; the parts go after the first, each alone)
+    std::vector<VkCommandBuffer> parts;
+    parts.swap(g_d11.parts);
+    if (!parts.empty()) cmd = parts.back();
     {   // DXVK's later work on what we read or wrote (guide copies, its own images) waits for ours: it does not know of it
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -9371,15 +10518,36 @@ bool d11_submit(VkCommandBuffer cmd) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
     }
-    VkResult r = vkEndCommandBuffer(cmd);
+    const VkCommandBuffer first = g_d11.cmd[s];
+    VkResult r = vkEndCommandBuffer(first);
+    if (r == VK_SUCCESS && !nr::pe::vk_end_parts(parts)) r = VK_ERROR_UNKNOWN;
     const char* step = "end";
-    if (r == VK_SUCCESS) {
+    nr::pe::PartsGate gate;   // (staged: the network's parts with a present held - d11_pieces)
+    if (r == VK_SUCCESS && !parts.empty() && g_d11.fence[s]) {
+        gate = pace::parts_gate();
+        if (!gate.active) nr::pe::staged_count(nr::pe::StagedOutcome::closed, pace::now_ms());
+    }
+    if (r == VK_SUCCESS && gate.active) {
+        g_d11.interop->FlushRenderingCommands();
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1; si.pCommandBuffers = &first;
+        bool went = false;
+        IDXGIVkInteropDevice* const ix = g_d11.interop;
+        if (!nr::pe::vk_submit_parts_staged(g_vk.dev.device, g_d11.queue, si, VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO},
+                                            parts, g_d11.fence[s], g_d11.marks[s], gate, [ix] { ix->LockSubmissionQueue(); },
+                                            [ix] { ix->ReleaseSubmissionQueue(); }, r, went, "d11_submit", "D3D11 route"))
+            gate.active = false;   // (its fences could not be made: as without staging, below)
+        step = "submit on DXVK's queue";
+    }
+    if (r == VK_SUCCESS && !gate.active) {
         g_d11.interop->FlushRenderingCommands();
         g_d11.interop->LockSubmissionQueue();
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        si.commandBufferCount = 1; si.pCommandBuffers = &first;
         r = !g_d11.fence[s] ? VK_ERROR_INITIALIZATION_FAILED : test_fault("d11_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY
-                                                                                     : vkQueueSubmit(g_d11.queue, 1, &si, g_d11.fence[s]);
+            : vkQueueSubmit(g_d11.queue, 1, &si, parts.empty() ? g_d11.fence[s] : VK_NULL_HANDLE);
+        if (r == VK_SUCCESS && !parts.empty())
+            r = nr::pe::vk_submit_parts(g_d11.queue, VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO}, parts, g_d11.fence[s], "D3D11 route");
         step = "submit on DXVK's queue";
         g_d11.interop->ReleaseSubmissionQueue();
     }
@@ -9518,6 +10686,7 @@ bool d11_route_release(const char* why) {
     }
     // Session teardown also joins pending builders. No record is reusable after its pool is destroyed.
     for (auto cmd : g_d11.cmd) if (cmd) nr::gpu::reset(cmd);
+    for (const auto& ring : g_d11.pieces) for (auto cmd : ring) nr::gpu::reset(cmd);
     for (auto& [id, t] : g_d11_features) d11_forget(t);
     retire_present_path(g_d11_present);
     g_d11_present.chain_version = 0;
@@ -9535,6 +10704,7 @@ bool d11_route_release(const char* why) {
     for (int i = 0; i < D11Route::kRing; ++i) {
         for (IUnknown* r : g_d11.held[i]) r->Release();
         if (g_d11.fence[i]) vkDestroyFence(g_vk.dev.device, g_d11.fence[i], nullptr);
+        for (VkFence f : g_d11.marks[i]) vkDestroyFence(g_vk.dev.device, f, nullptr);   // (each before its slot's fence)
     }
     if (g_d11.pool) vkDestroyCommandPool(g_vk.dev.device, g_d11.pool, nullptr);
     if (g_d11.interop) g_d11.interop->Release();
@@ -9657,7 +10827,7 @@ void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device) {
     nr::dlssnr::VkImageRef back_ref;
     if (read_back) back_ref = vk_ref(&back_img.ngx, back_img.layout, false, back_img.usage);
     else ctx->CopyResource(g_d11_target, back);
-    const VkCommandBuffer cmd = d11_begin();
+    VkCommandBuffer cmd = d11_begin();
     if (!cmd) return;
     nr::gpu::Scope recording(nr::gpu::recording(cmd));
     g_native_uses.touch();
@@ -9675,8 +10845,13 @@ void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device) {
     }
     // Captured with no copy this frame: the layers' answer as it is
     bool filled = true;
-    const bool changed = vk_present_run(cmd, P, chain, runs, ti, tf, w, h, hudless, read_back ? &back_ref : nullptr,
-                                        &filled);
+    bool changed = false;
+    {   // (an unsplit frame reuse network run in parts: d11_pieces)
+        nr::pe::PresentPieces pieces = d11_pieces();
+        const nr::pe::PiecesOn on(&pieces);
+        changed = vk_present_run(cmd, P, chain, runs, ti, tf, w, h, hudless, read_back ? &back_ref : nullptr, &filled);
+        cmd = nr::pe::present_tail(cmd);
+    }
     if (target.layout != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, ti, VK_IMAGE_LAYOUT_GENERAL, target.layout);
     if (!d11_submit(cmd)) {   // (as the Windows route: frame reuse's rows say why; the frames are on time again)
         const std::string why = "Cannot run: D3D11: Vulkan command submission returned " + std::to_string(int(g_d11.last_error));
@@ -9809,7 +10984,11 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
         int flags = 0;
         if (p->Get("DLSS.Feature.Create.Flags", &flags) == NVSDK_NGX_Result_Success) { f.flags = uint32_t(flags); f.flags_known = true; }
     }
-    read_frame_dims(p, f, t.vk.create);
+    if (!read_frame_dims(p, f, t.vk.create)) {
+        cut_reuse_guides(g_d11_present.sets, h->Id);
+        guard.unlock();
+        return real_d11_evaluate(ctx, h, p, callback);
+    }
     const bool nr_on = nr::dlssnr::frame_keys();
     VkPlan plan;
     plan_layers_vk(t.vk, f, nr_on, "D3D11 games", plan, g_d11_present);
@@ -9830,28 +11009,40 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
             src->GetDesc(&cd);
             src->Release();
         }
-        D3D11_TEXTURE2D_DESC have{};
-        if (t.copy) t.copy->GetDesc(&have);
         const DXGI_FORMAT copy_fmt = writable(cd.Format);
-        if (!t.copy || have.Format != copy_fmt || have.Width != rw || have.Height != rh) {
-            retire_texture(t.copy);
-            D3D11_TEXTURE2D_DESC d{};
-            d.Width = rw; d.Height = rh; d.MipLevels = 1; d.ArraySize = 1; d.Format = copy_fmt;
-            d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
-            d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-            if (!copy_fmt || FAILED(g_d11.device->CreateTexture2D(&d, nullptr, &t.copy))) {
-                t.copy = nullptr;
-                static bool said = false;
-                if (!said) { said = true; log("[nr] D3D11 route: the colour's copy (DXGI format %d) could not be made; NR "
-                                              "before the upscaler does not run", int(copy_fmt)); }
-            }
-        }
         D11Image copy;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
-        if (t.copy && d11_image(t.copy, copy)) {
-            const D3D11_BOX box{rx, ry, 0, rx + rw, ry + rh, 1};
-            ctx->CopySubresourceRegion(t.copy, 0, 0, 0, 0, colour.res, 0, &box);
-            cmd = d11_begin();
+        const bool copy_fits = rect_fits(rx, ry, rw, rh, cd.Width, cd.Height);
+        // (a dynamic resolution) at the region's size until that size moves, then at the colour's (as the D3D12 route)
+        if (t.copy_w && (t.copy_w != rw || t.copy_h != rh) && !t.copy_drs) {
+            t.copy_drs = true;
+            log("[nr] D3D11 route: the render size moves (a dynamic resolution): the colour's copy before the upscaler made for "
+                "sizes up to %ux%u", std::max<uint32_t>(rw, cd.Width), std::max<uint32_t>(rh, cd.Height));
+        }
+        t.copy_w = rw; t.copy_h = rh;
+        const uint32_t copy_aw = t.copy_drs ? std::max<uint32_t>(rw, cd.Width) : rw;
+        const uint32_t copy_ah = t.copy_drs ? std::max<uint32_t>(rh, cd.Height) : rh;
+        if (copy_fits) {
+            D3D11_TEXTURE2D_DESC have{};
+            if (t.copy) t.copy->GetDesc(&have);
+            if (!t.copy || have.Format != copy_fmt || have.Width != copy_aw || have.Height != copy_ah) {
+                retire_texture(t.copy);
+                D3D11_TEXTURE2D_DESC d{};
+                d.Width = copy_aw; d.Height = copy_ah; d.MipLevels = 1; d.ArraySize = 1; d.Format = copy_fmt;
+                d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+                d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+                if (!copy_fmt || FAILED(g_d11.device->CreateTexture2D(&d, nullptr, &t.copy))) {
+                    t.copy = nullptr;
+                    static bool said = false;
+                    if (!said) { said = true; log("[nr] D3D11 route: the colour's copy (DXGI format %d) could not be made; NR "
+                                                  "before the upscaler does not run", int(copy_fmt)); }
+                }
+            }
+            if (t.copy && d11_image(t.copy, copy)) {
+                const D3D11_BOX box{rx, ry, 0, rx + rw, ry + rh, 1};
+                ctx->CopySubresourceRegion(t.copy, 0, 0, 0, 0, colour.res, 0, &box);
+                cmd = d11_begin();
+            }
         }
         if (cmd) {
             nr::gpu::Scope recording(nr::gpu::recording(cmd));
@@ -9863,11 +11054,16 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
             if (copy.layout != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, ci, copy.layout, VK_IMAGE_LAYOUT_GENERAL);
             nr::dlssnr::VkImageRef ref;
             ref.image = uint64_t(reinterpret_cast<uintptr_t>(ci));
-            ref.format = copy.ngx.Resource.ImageViewInfo.Format; ref.width = rw; ref.height = rh;
+            ref.format = copy.ngx.Resource.ImageViewInfo.Format; ref.width = copy_aw; ref.height = copy_ah;   // (its own extent)
             ref.layout = uint32_t(VK_IMAGE_LAYOUT_GENERAL);
             ref.usage = copy.usage;
-            run_before_vk(cmd, t.vk, plan.before, f, wf, nr_on, ref, rw, rh, plan.chain->inspect,
-                          plan.after.empty() && !plan.present_takes);
+            {   // (an unsplit frame reuse network run in parts: d11_pieces)
+                nr::pe::PresentPieces pieces = d11_pieces();
+                const nr::pe::PiecesOn on(&pieces);
+                run_before_vk(cmd, t.vk, plan.before, f, wf, nr_on, ref, rw, rh, plan.chain->inspect,
+                              plan.after.empty() && !plan.present_takes);
+                cmd = nr::pe::present_tail(cmd);
+            }
             if (copy.layout != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, ci, VK_IMAGE_LAYOUT_GENERAL, copy.layout);
             if (!d11_submit(cmd)) d11_route_failed();   // the copy holds the colour as it came
             ID3D11Texture2D* mine = t.copy;
@@ -9877,10 +11073,10 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
             if (copy_fmt != cd.Format) {
                 D3D11_TEXTURE2D_DESC mh{};
                 if (t.mirror) t.mirror->GetDesc(&mh);
-                if (!t.mirror || mh.Format != cd.Format || mh.Width != rw || mh.Height != rh) {
+                if (!t.mirror || mh.Format != cd.Format || mh.Width != copy_aw || mh.Height != copy_ah) {
                     retire_texture(t.mirror);
                     D3D11_TEXTURE2D_DESC md{};
-                    md.Width = rw; md.Height = rh; md.MipLevels = 1; md.ArraySize = 1; md.Format = cd.Format;
+                    md.Width = copy_aw; md.Height = copy_ah; md.MipLevels = 1; md.ArraySize = 1; md.Format = cd.Format;
                     md.SampleDesc.Count = 1; md.Usage = D3D11_USAGE_DEFAULT;
                     md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                     if (FAILED(g_d11.device->CreateTexture2D(&md, nullptr, &t.mirror))) t.mirror = nullptr;
@@ -9906,6 +11102,10 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
             if (colour.as_resource) p->Set(f.color_key, colour.res); else p->Set(f.color_key, static_cast<void*>(colour.res));
             if (moved) { p->Set("DLSS.Input.Color.Subrect.Base.X", f.color_x); p->Set("DLSS.Input.Color.Subrect.Base.Y", f.color_y); }
         } else {
+            skip_before_layers(plan.before, nr_on,
+                               copy_fits
+                                   ? "the colour could not be copied (see the log)"
+                                   : "the game's colour region lies outside its texture");
             guard.unlock();
             r = real_d11_evaluate(ctx, h, p, callback);
         }
@@ -9921,7 +11121,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
     const auto it = g_d11_features.find(h->Id);
     if (it == g_d11_features.end()) return r;
     D11Tracked& t2 = it->second;
-    const VkCommandBuffer cmd = d11_begin();
+    VkCommandBuffer cmd = d11_begin();
     if (!cmd) return r;
     nr::gpu::Scope recording(nr::gpu::recording(cmd));
     g_native_uses.touch();
@@ -9932,7 +11132,12 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
     const VkImageLayout kept = f.output_layout;
     if (kept != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, oi, kept, VK_IMAGE_LAYOUT_GENERAL);
     f.output_layout = VK_IMAGE_LAYOUT_GENERAL;
-    run_after_vk(cmd, t2.vk, plan.after, f, wf, nr_on, plan.chain->inspect, !plan.present_takes);
+    {   // (an unsplit frame reuse network run in parts: d11_pieces)
+        nr::pe::PresentPieces pieces = d11_pieces();
+        const nr::pe::PiecesOn on(&pieces);
+        run_after_vk(cmd, t2.vk, plan.after, f, wf, nr_on, plan.chain->inspect, !plan.present_takes);
+        cmd = nr::pe::present_tail(cmd);
+    }
     if (kept != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, oi, VK_IMAGE_LAYOUT_GENERAL, kept);
     if (!d11_submit(cmd)) d11_route_failed();
     return r;

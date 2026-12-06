@@ -27,10 +27,10 @@ inline bool has_network(GpuArch a) {
     }
     return false;
 }
-// The folder of an architecture's ACO network inside dlssnr-amd\aco (RDNA4's is the bundle itself); null: none.
+// The folder of an architecture's ACO network inside dlssnr-amd\aco; null: none.
 inline const char* aco_folder(GpuArch a) {
     switch (a) {
-    case GpuArch::rdna4: return "";
+    case GpuArch::rdna4: return "rdna4";
     case GpuArch::rdna3: return "rdna3";
     case GpuArch::unknown: case GpuArch::rdna1: case GpuArch::rdna2: break;
     }

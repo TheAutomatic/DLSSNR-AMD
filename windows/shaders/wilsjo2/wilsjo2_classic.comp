@@ -8,7 +8,7 @@
 // halo the network never drew. (The ReShade route's former runtime_upscale.comp, which this replaced, the same way.)
 #include "wilsjo2_common.glsl"
 
-ivec2 model_size() { return textureSize(t0, 0); }
+ivec2 model_size() { return tsize0(); }
 vec3 fetch(ivec2 p) { return texelFetch(t0, clamp(p, ivec2(0), model_size() - 1), 0).rgb; }
 
 // ---- FSR 1 EASU ----------------------------------------------------------------------------------

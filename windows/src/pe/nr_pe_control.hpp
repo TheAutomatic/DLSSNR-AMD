@@ -35,6 +35,7 @@ struct Status {
     float fast_passes = 0.f;
     bool motion = false, fast_fallback = false;
     uint8_t il_missing = 0;                // Passes (fast) Interleaved chosen and not run: why (nr::control::il_missing_note)
+    bool spatial_missing = false;          // a wilsjo2 layer's peripheral compression could not run (kSpatialMissingNote)
     bool fast_fallback_spatial = false;    // Feedback / Hybrid not run because of peripheral compression
     uint32_t reuse = 0;                    // frame reuse: as nr::control::LayerStatus::reuse
     float reuse_share = -1.f;
@@ -75,5 +76,8 @@ void asi_facts(const char* build, const char* frame_gen);
 // HUD FIX's line for NR Control: what it does now (null: unchanged) and why Mode 2 / 3 / 4 cannot run (null: unchanged,
 // "" it can).
 void hud_facts(const char* now, const char* why_game, const char* why_captured, const char* why_estimated);
+// Anti-Latency and even frame pacing for NR Control (nr::control::Shared al_state ... pace_presents)
+void latency_facts(uint32_t al_state, float period_ms, float latency_ms, uint32_t pace_state, float hold_ms, float hold_frames,
+                   uint32_t presents_per_frame);
 
 }  // namespace nr::pe::control

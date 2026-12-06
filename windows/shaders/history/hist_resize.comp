@@ -1,0 +1,39 @@
+#version 460
+// DLSSNR-AMD (the D3D12 passthrough, [Network] Resize History): a feature's network history from the extent it was written at
+// into the extent of the network it runs on now - the Vulkan runtime's carry_history blit (linear: texel centres, edges
+// clamped) on the D3D12 route's history buffers (rows of `pitch` texels; RGBA16F as two packed words, RGBA32F as four floats)
+layout(local_size_x = 16, local_size_y = 16) in;
+#if defined(HIST_32F)
+layout(binding = 0, std430) readonly buffer Src { vec4 s[]; };
+layout(binding = 1, std430) writeonly buffer Dst { vec4 d[]; };
+#else
+layout(binding = 0, std430) readonly buffer Src { uvec2 s[]; };
+layout(binding = 1, std430) writeonly buffer Dst { uvec2 d[]; };
+#endif
+layout(push_constant) uniform Push { uvec2 src_size, dst_size; uint src_pitch, dst_pitch, pad0, pad1; } pc;
+vec4 fetch(ivec2 q) {
+    const uint i = uint(q.y) * pc.src_pitch + uint(q.x);
+#if defined(HIST_32F)
+    return s[i];
+#else
+    const uvec2 v = s[i];
+    return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+#endif
+}
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pc.dst_size)))) return;
+    const vec2 q = (vec2(p) + 0.5) * vec2(pc.src_size) / vec2(pc.dst_size) - 0.5;
+    const ivec2 hi = ivec2(pc.src_size) - 1;
+    const ivec2 i0 = ivec2(floor(q));
+    const vec2 w = q - vec2(i0);
+    const vec4 a = fetch(clamp(i0, ivec2(0), hi)), b = fetch(clamp(i0 + ivec2(1, 0), ivec2(0), hi));
+    const vec4 c = fetch(clamp(i0 + ivec2(0, 1), ivec2(0), hi)), e = fetch(clamp(i0 + ivec2(1, 1), ivec2(0), hi));
+    const vec4 v = mix(mix(a, b, w.x), mix(c, e, w.x), w.y);
+    const uint o = uint(p.y) * pc.dst_pitch + uint(p.x);
+#if defined(HIST_32F)
+    d[o] = v;
+#else
+    d[o] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+#endif
+}

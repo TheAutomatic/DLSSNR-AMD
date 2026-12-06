@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <string>
 
 namespace nr {
@@ -246,6 +249,11 @@ struct RuntimeConfig {
     // beyond this build's need, for other networks to fit.
     std::shared_ptr<ActArenaRef> act_arena;
     double act_slack = 1.0;
+    // With `share`: the network's weights and plan in an activation arena of this runtime's own - made here, zero filled
+    // by its first recording - with images of its own (never the memory's image heap): a run in parts kept from one frame
+    // to the next (unidirectional frame reuse's first pass of a stack) while the same network runs whole in its own arena
+    // between the parts. A share that does not fit throws.
+    bool own_act = false;
 };
 
 // SDR encoded RGB, source-sized and upright. Accepts RGBA32F and 8-bit RGBA/BGRA
@@ -267,6 +275,9 @@ struct ColourFrame {
     // With VK_IMAGE_USAGE_SAMPLED_BIT the engine path samples the colour and
     // depth in place instead of copying them (same values, no copy).
     VkImageUsageFlags usage = 0;
+    // The image's own extent when it is larger than the frame (the frame at its origin: a stage's image made at a dynamic
+    // resolution's capacity); 0: width / height. Such a frame is copied, never sampled in place.
+    uint32_t image_width = 0, image_height = 0;
 };
 
 // Explicit engine/integration-provided mask. Linear RGBA32F, TRANSFER_SRC,
@@ -296,6 +307,17 @@ struct ControlMaskFrame {
 // game that exposes engine motion vectors must use those instead, and when that
 // path exists it fills the same motion texture rather than replacing any of
 // this. An estimate never reports itself as engine data.
+class Runtime;
+// The runtimes of one session (TemporalConfig::owners): which runtime last recorded each feature. A feature recorded by a
+// runtime after ANOTHER one recorded it (another network extent - a dynamic resolution - or another network) never reads
+// the history it left in this runtime before: Runtime::record carries the other runtime's history into it (resize_history:
+// [Network] Resize History on) or starts the feature afresh, as NVIDIA's DLL does at a new extent.
+struct FeatureOwners {
+    std::mutex m;
+    std::unordered_map<uint64_t, Runtime*> owner;
+    std::atomic<bool> resize_history{false};
+    std::atomic<uint64_t> switches{0}, carried{0};
+};
 struct TemporalConfig {
     bool enable = false;
     // The original's post block blends the reprojected previous output into the
@@ -308,6 +330,9 @@ struct TemporalConfig {
     // These are variants, not production binaries: the temporal build
     // verifies the shipping pre/post SPIR-V are unchanged when it builds them.
     std::string shaders;
+    // The session's registry of who recorded each feature last (null: this runtime alone - its features' histories are
+    // its own, as before)
+    std::shared_ptr<FeatureOwners> owners;
 };
 
 // Per-frame temporal state. `reset` is `DLSSNR.Reset`, one of the three terms
@@ -411,10 +436,13 @@ struct EngineResult {
 // recorded together and executed in that order on the same queue; the runtime's whole scratch arena stays this
 // evaluation's until `second` has run (nothing else may record this runtime in between), and every image either part
 // reads is the caller's own (no game resource borrowed across the two).
+// `next`: further cuts after this one, in order (unidirectional frame reuse: the network in N parts over N frames, each
+// part's recording run at its own frame - the same rules hold for every part); null: two parts.
 struct NetworkSplit {
     VkCommandBuffer second = VK_NULL_HANDLE;
     uint32_t before_step = 0;
     uint32_t actual_before_step = 0;
+    NetworkSplit* next = nullptr;
 };
 
 // Diagnostics, off by default: every ~600 recordings of an engine frame, read back what the

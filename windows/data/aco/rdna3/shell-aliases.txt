@@ -1,4 +1,5 @@
 g_attn4.spv g_attn.spv
+g_fswin256x.spv g_fswin256.spv
 g_fswin32d.spv g_fswin32.spv
 g_fswin32e.spv g_fswin32.spv
 g_fswin32nhd.spv g_fswin32nh.spv

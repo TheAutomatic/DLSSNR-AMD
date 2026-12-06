@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <exception>
 #include <mutex>
 #include "nr_ini_network.hpp"
 #include "nr_ini_int4.hpp"   // [CC_SILVER_AARDWOLD_OPTIMIZED] / [CC_SMALL_FP8_OPTIMIZED] Layers
@@ -372,6 +373,7 @@ struct Temporal {
 };
 
 struct Runtime::Impl {
+    uint64_t abandoned_seen = 0;   // nr::gpu::split_runs_abandoned as this runtime last saw it (record_all)
     NetworkModel network = NetworkModel::SilverAardwold;
     float post_blend_scale = kPostBlendScale;   // this network's blend_scale
     NrSession session;
@@ -630,6 +632,7 @@ struct Runtime::Impl {
         int slot{-1};          // the history image holding its last frame (Temporal::hist), -1 none yet
     };
     std::map<uint64_t, FeatureState> features;
+    std::shared_ptr<FeatureOwners> owners;   // the session's registry (TemporalConfig::owners)
     // A feature's own history image is made when it first has to leave the bound history (another feature binds
     // over it) - never while it is the only one, which is every single-layer caller: there it would only hold the
     // zeros its first frame starts from (4K: a whole RGBA16F image). A feature without one has never been
@@ -1532,7 +1535,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     s.ctx.registry_only = config.deferred;
     // Built inside a recording in another runtime's network memory: the images from that memory's heap, in the region
     // the runtime built there before this one did not use (nrvk::ImageHeap). Made, or made again bigger, here.
-    if (config.deferred && config.share && config.share->slot) {
+    if (config.deferred && config.share && config.share->slot && !config.own_act) {   // (own_act: images of its own)
         // Never allocated here (a big allocation is a long stall on this thread): the heap is made in the background
         // (Runtime::image_heap_wanted, allocate_image_heap); until it is there, or when it is too small for this size,
         // the images take memory of their own.
@@ -1818,8 +1821,9 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                 mh <= c.source_h) {
                 s.share = c.graph;
                 s.share_slot = c.slot;
+                s.want_own_act = config.own_act;
             }
-            else if (config.deferred)   // inside a recording: no whole build here (the caller builds in the background)
+            else if (config.deferred || config.own_act)   // inside a recording: no whole build here (the caller builds in the background)
                 throw std::runtime_error("the network cannot be shared at this extent or format");
             else
                 nr::logf("[nr] the %ux%u network cannot be shared at %ux%u; building one", c.source_w, c.source_h, mw, mh);
@@ -1915,6 +1919,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                                            {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle},
                                            impl_->graph_post->push_range, {&s.surf0, &s.surf1, &s.tex_in});
     }
+    impl_->owners = temporal_config.owners;
     if (temporal_config.enable) {
         auto& t = impl_->temporal;
         auto shaders = std::filesystem::canonical(temporal_config.shaders.empty()
@@ -2178,7 +2183,13 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
              timer.text().c_str());
 }
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+    if (impl_ && impl_->owners) {   // (the features it recorded last are nobody's now: their next runtime starts them)
+        std::lock_guard<std::mutex> l(impl_->owners->m);
+        for (auto it = impl_->owners->owner.begin(); it != impl_->owners->owner.end();)
+            if (it->second == this) it = impl_->owners->owner.erase(it); else ++it;
+    }
+}
 
 std::shared_ptr<const RuntimeCore> Runtime::share_for(uint32_t width, uint32_t height) const {
     const auto& s = impl_->session;
@@ -2242,11 +2253,13 @@ const void* Runtime::network_id() const { return impl_->session.arenas.get(); }
 
 std::shared_ptr<ActArenaRef> Runtime::act_arena() const {
     const auto& s = impl_->session;
+    if (s.own_act) return std::make_shared<ActArenaRef>(ActArenaRef{s.own_act});   // (RuntimeConfig::own_act)
     if (!s.arenas || !s.arenas->act) return nullptr;
     return std::make_shared<ActArenaRef>(ActArenaRef{s.arenas->act});
 }
 const void* Runtime::act_id() const {
     const auto& s = impl_->session;
+    if (s.own_act) return s.own_act.get();
     return s.arenas ? static_cast<const void*>(s.arenas->act.get()) : nullptr;
 }
 uint64_t act_arena_bytes(const ActArenaRef& a) { return a.act ? a.act->cap : 0; }
@@ -2550,6 +2563,11 @@ void Runtime::set_history_strength(float v) {
 
 void Runtime::release_feature(uint64_t feature) {
     if (!feature) return;
+    if (impl_->owners) {
+        std::lock_guard<std::mutex> l(impl_->owners->m);
+        const auto o = impl_->owners->owner.find(feature);
+        if (o != impl_->owners->owner.end() && o->second == this) impl_->owners->owner.erase(o);
+    }
     impl_->plain_seeds.erase(feature);
     auto it = impl_->features.find(feature);
     if (it == impl_->features.end()) return;
@@ -2676,16 +2694,22 @@ EngineResult Runtime::record_engine_split(VkCommandBuffer cmd, const EngineFrame
     if (!split.second || split.second == cmd || !c.enabled || !c.apply_model)
         throw std::invalid_argument("invalid split NR command buffers or controls");
     const auto& s = impl_->session;
-    const size_t wanted = std::min<size_t>(split.before_step, s.steps.size());
-    // Tile-counter chains are indivisible. A persistent run is already one step.
-    size_t best = 0, distance = s.steps.size() + 1;
-    for (size_t i = 0; i <= s.steps.size(); ++i) {
-        if (i && i < s.steps.size() && i - 1 < s.runner.no_barrier_after.size() && s.runner.no_barrier_after[i - 1])
-            continue;
-        const size_t d = i > wanted ? i - wanted : wanted - i;
-        if (d < distance) { best = i; distance = d; }
+    uint32_t floor = 0;   // (each further cut at or after the one before)
+    for (NetworkSplit* cut = &split; cut; cut = cut->next) {
+        if (cut != &split && (!cut->second || cut->second == cmd))
+            throw std::invalid_argument("invalid split NR command buffers or controls");
+        const size_t wanted = std::min<size_t>(std::max(cut->before_step, floor), s.steps.size());
+        // Tile-counter chains are indivisible. A persistent run is already one step.
+        size_t best = 0, distance = s.steps.size() + 1;
+        for (size_t i = 0; i <= s.steps.size(); ++i) {
+            if (i && i < s.steps.size() && i - 1 < s.runner.no_barrier_after.size() && s.runner.no_barrier_after[i - 1])
+                continue;
+            if (i < floor) continue;
+            const size_t d = i > wanted ? i - wanted : wanted - i;
+            if (d < distance) { best = i; distance = d; }
+        }
+        cut->actual_before_step = uint32_t(best); floor = uint32_t(best);
     }
-    split.actual_before_step = uint32_t(best);
     EngineResult result{};
     TemporalFrame temporal{frame.reset, frame.feature};
     result.frame = record_all(cmd, frame.colour, c, nullptr, &temporal, &result.history_consumed, &frame, &split).frame;
@@ -2734,6 +2758,18 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     // the one fallible allocation of a recording - a new feature's
     // history image - before anything is recorded, so a failure leaves the caller's
     // images in the layouts it gave and its fallback (seed copy, in place) sound.
+    // (a record that fails - throws - after it took its feature from another runtime: the feature is nobody's then, so its
+    // next runtime neither carries from this one nor restarts its history on this one's account)
+    struct OwnerRollback {
+        FeatureOwners* fo = nullptr; uint64_t feature = 0; const Runtime* self = nullptr;
+        const int at = std::uncaught_exceptions();
+        ~OwnerRollback() {
+            if (!fo || std::uncaught_exceptions() <= at) return;
+            std::lock_guard<std::mutex> l(fo->m);
+            const auto it = fo->owner.find(feature);
+            if (it != fo->owner.end() && it->second == self) fo->owner.erase(it);
+        }
+    } owner_rollback;
     if (c.enabled && temporal && impl_->temporal.enabled) {
         // Every caller of a shared runtime should name its layer's feature; a caller without one still runs (its history
         // may restart while named callers share the runtime) rather than failing the frame.
@@ -2742,6 +2778,34 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             if (!said) { said = true; nr::logf("[nr] a shared runtime has a caller without a layer feature: its history may restart"); }
         }
         if (temporal->feature) {
+            // The feature recorded last by another runtime of the session (another network extent - a dynamic resolution -
+            // or another network): what it left here earlier is not the frame before's. Carried from that runtime
+            // ([Network] Resize History), else it starts afresh (as a Reset: NVIDIA's DLL at a new extent).
+            if (impl_->owners) {
+                // (the lock held through the carry: a runtime going away takes it before it leaves the registry)
+                std::lock_guard<std::mutex> l(impl_->owners->m);
+                Runtime*& o = impl_->owners->owner[temporal->feature];
+                Runtime* const last = o;
+                o = this;
+                if (last != this) { owner_rollback.fo = impl_->owners.get(); owner_rollback.feature = temporal->feature; owner_rollback.self = this; }
+                if (last && last != this) {
+                    // (only the same network's history: another network's - a switch - is a cut, as before)
+                    const bool carried = impl_->owners->resize_history.load(std::memory_order_relaxed) &&
+                                         last->network_id() == network_id() && carry_history(cmd, *last, temporal->feature);
+                    if (!carried) {
+                        auto was = impl_->features.find(temporal->feature);
+                        if (was != impl_->features.end()) was->second.latch = false;
+                    }
+                    const uint64_t n = impl_->owners->switches.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (carried) impl_->owners->carried.fetch_add(1, std::memory_order_relaxed);
+                    if (n <= 8)
+                        nr::logf("[nr] feature #%llu: now on the network at %ux%u (it ran at %ux%u): its history %s%s",
+                                 (unsigned long long)temporal->feature, impl_->mw, impl_->mh, last->impl_->mw,
+                                 last->impl_->mh, carried ? "carried over, scaled (Resize History = 1)"
+                                                          : "starts afresh (as NVIDIA's at a new extent)",
+                                 n == 8 ? "; not logged again" : "");
+                }
+            }
             auto it = impl_->features.find(temporal->feature);
             if (it == impl_->features.end())
                 it = impl_->features.emplace(temporal->feature, impl_->make_feature()).first;
@@ -2827,6 +2891,12 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         s.ctx.pending.clear();
     }
     // The resize path: the network memory made ready for this runtime's plan when another one used it last.
+    // A run in parts left unfinished somewhere (nr::gpu::split_runs_abandoned): this network's arena made afresh too
+    if (const uint64_t a = nr::gpu::split_runs_abandoned.load(std::memory_order_acquire); a != impl_->abandoned_seen) {
+        impl_->abandoned_seen = a;
+        if (s.own_act) s.own_act->loaded = 0;   // (retarget zero-fills it)
+        else if (s.arenas && s.arenas->act) s.arenas->act->loaded = 0;
+    }
     s.retarget(cmd);
     impl_->controls(effective);
     impl_->check_read();
@@ -2852,7 +2922,8 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         NR_DIRECT_SAMPLE && !impl_->direct_src_failed && impl_->post_alpha && engine &&
         temporal && !mask && passes == 1 &&
         impl_->temporal.pingpong && impl_->transfer != Transfer::Encoded &&
-        (frame.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && frame.width == nw && frame.height == nh;
+        (frame.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && frame.width == nw && frame.height == nh &&
+        (!frame.image_width || frame.image_width == frame.width) && (!frame.image_height || frame.image_height == frame.height);
     // the depth in place is a separate question. A depth that still needs its blit or
     // conversion (render-resolution guides after SR, a subrect, depth/stencil) goes through
     // t.depth as before, and the colour is sampled in place (and the answer stored) anyway.
@@ -2886,7 +2957,8 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     const bool plain_direct = plain_env && !temporal && !engine && !mask && passes == 1 && impl_->plain_pre &&
         impl_->plain_post && !impl_->direct_src_failed && impl_->post_alpha &&
         impl_->transfer != Transfer::Encoded && (frame.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-        frame.width == nw && frame.height == nh;
+        frame.width == nw && frame.height == nh &&
+        (!frame.image_width || frame.image_width == frame.width) && (!frame.image_height || frame.image_height == frame.height);
     const bool plain_store = plain_direct && impl_->direct_out && c.apply_model && frame.format == s.surf0.format &&
         direct_store_env != 0 && (direct_store_env == 1 || wide) &&
         (frame.usage & VK_IMAGE_USAGE_STORAGE_BIT);
@@ -3296,6 +3368,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     }
     // The pass (one: a caller stacks passes as runs of its own).
+    NetworkSplit* cut = split;   // (the next cut to reach)
     for (uint32_t pass = 0; pass < passes; ++pass) {
         ColourFrame shot_in{}, shot_out{};
         const bool snapshot = c.model_capture && pass + 1 == passes;
@@ -3314,10 +3387,10 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         if (c.network_timestamp) c.network_timestamp(cmd, true);
         if (time_net) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing, net_query);
         for (size_t i = 0; i < s.steps.size(); ++i) {
-            if (split && i == split->actual_before_step) {   // (a network timestamp: the first part ends, the second begins)
+            while (cut && i == cut->actual_before_step) {   // (a network timestamp: the part ends, the next begins)
                 compute_barrier(cmd);
                 if (c.network_timestamp) c.network_timestamp(cmd, false);
-                cmd = split->second;
+                cmd = cut->second; cut = cut->next;
                 compute_barrier(cmd);
                 if (c.network_timestamp) c.network_timestamp(cmd, true);
             }
@@ -3382,16 +3455,16 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             // stays full, because the passes that follow it are not part of
             // either contract - they were not built with device-scoped loads
             // and the arena is not the only thing they read.
-            const bool last = i + 1 >= s.steps.size() || (split && i + 1 == split->actual_before_step);
+            const bool last = i + 1 >= s.steps.size() || (cut && i + 1 == cut->actual_before_step);
             // C=512 dispatches joined by tile counters (nr_graph.cpp NR_TCHAIN) have no barrier.
             if (!last && i < s.runner.no_barrier_after.size() && s.runner.no_barrier_after[i]) continue;
             compute_barrier(cmd, s.runner.exec_barrier && !last,
                             s.runner.inv_barrier && !last);
         }
-        if (split && split->actual_before_step == s.steps.size()) {
+        while (cut && cut->actual_before_step == s.steps.size()) {
             compute_barrier(cmd);
             if (c.network_timestamp) c.network_timestamp(cmd, false);
-            cmd = split->second;
+            cmd = cut->second; cut = cut->next;
             compute_barrier(cmd);
             if (c.network_timestamp) c.network_timestamp(cmd, true);
         }

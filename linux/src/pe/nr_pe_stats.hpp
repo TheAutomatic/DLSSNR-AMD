@@ -68,6 +68,9 @@ struct Layer {
     uint64_t longest_ms = 0, longest_end_ms = 0;
     std::string longest_why;
     uint64_t first_ms = 0;
+    // the last run's state before it cut a stretch without NR (reclassify puts it back)
+    uint64_t undo_streak_ms = 0, undo_longest_ms = 0, undo_longest_end_ms = 0;
+    std::string undo_streak_why, undo_longest_why;
 };
 constexpr int kLayers = 9;   // 0: outside an NR chain, 1..8 the chain's layers
 constexpr size_t kReasons = 64;
@@ -81,6 +84,7 @@ struct Store {
 };
 inline Store& store() { static Store s; return s; }
 
+inline void count_pass(Layer& l, const std::string& why, uint64_t now);
 // One evaluation of layer `layer` (0 outside an NR chain): whether the network ran, and if not, why.
 inline void evaluate(int layer, bool ran, const std::string& why) {
     Store& s = store();
@@ -91,6 +95,8 @@ inline void evaluate(int layer, bool ran, const std::string& why) {
     ++l.asked;
     if (ran) {
         ++l.ran;
+        l.undo_streak_ms = l.streak_ms; l.undo_streak_why = l.streak_why;
+        l.undo_longest_ms = l.longest_ms; l.undo_longest_end_ms = l.longest_end_ms; l.undo_longest_why = l.longest_why;
         if (l.streak_ms) {
             if (now - l.streak_ms > l.longest_ms) {
                 l.longest_ms = now - l.streak_ms;
@@ -101,6 +107,23 @@ inline void evaluate(int layer, bool ran, const std::string& why) {
         }
         return;
     }
+    count_pass(l, why, now);
+}
+// The evaluation of `layer` counted last as run went through without NR after all (frame reuse chosen and unable to run on
+// it): counted as passed with `why`, the stretch without NR as if that run had never cut it.
+inline void reclassify(int layer, const std::string& why) {
+    Store& s = store();
+    const uint64_t now = GetTickCount64();
+    std::lock_guard<std::mutex> g(s.m);
+    Layer& l = s.layers[std::clamp(layer, 0, kLayers - 1)];
+    if (!l.ran) return;
+    --l.ran;
+    l.streak_ms = l.undo_streak_ms; l.streak_why = l.undo_streak_why;
+    l.longest_ms = l.undo_longest_ms; l.longest_end_ms = l.undo_longest_end_ms; l.longest_why = l.undo_longest_why;
+    count_pass(l, why, now);
+}
+// (a pass of `l`: the count, the stretch without NR, its reason)
+inline void count_pass(Layer& l, const std::string& why, uint64_t now) {
     ++l.passed;
     const std::string text = why.empty() ? std::string("no reason recorded") : why;
     if (!l.streak_ms) { l.streak_ms = now; l.streak_why = text; }

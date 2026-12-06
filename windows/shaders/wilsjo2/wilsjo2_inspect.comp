@@ -35,7 +35,7 @@ void main() {
     vec4 v;
     if (divider) v = vec4(1.0);
     else if (outside) v = vec4(0.0, 0.0, 0.0, 1.0);
-    else if (cb.CompareMode == 1u) v = off_side ? textureLod(t0, at, 0.0) : textureLod(t1, at, 0.0);
+    else if (cb.CompareMode == 1u) v = off_side ? textureLod(t0, tuv0(at), 0.0) : textureLod(t1, tuv1(at), 0.0);
     else v = off_side ? texelFetch(t0, p, 0) : texelFetch(t1, p, 0);
     imageStore(u0, p, v);
 }

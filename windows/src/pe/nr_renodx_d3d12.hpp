@@ -76,11 +76,17 @@ public:
         std::wstring shaders;        // the folder holding the RenoDX .cs_5_1.hlsl sources
         uint32_t width = 0, height = 0;
         uint32_t nr_width = 0, nr_height = 0;
+        // The most the frame and the network's extent may be (a dynamic resolution's range; 0: width / height ...): the
+        // stage's images are made at these, and resize() moves the extents inside them without a new stage
+        uint32_t cap_width = 0, cap_height = 0, cap_nr_width = 0, cap_nr_height = 0;
         DXGI_FORMAT frame_format = DXGI_FORMAT_UNKNOWN;   // the colour's view format
         bool hdr_flag = false;
         uint32_t present = 0;         // nr_renodx.hpp StageConfig::present
         Settings settings{};
         uint64_t feature = 0;         // the feature this stage serves (its histories' owner)
+        // NRSpatialCompression: the packed grid (nr_width x nr_height its model extent; nr_renodx.hpp spatial_layout);
+        // inactive: the ordinary one
+        nr::renodx::SpatialLayout spatial{};
     };
     // False: `why` (the programs, the resources). A stage that fails is not used again.
     static std::unique_ptr<Stage> make(const Config& c, std::string* why);
@@ -88,6 +94,10 @@ public:
 
     // False: a change between relative and absolute units needs a new stage (the caller retires this one).
     bool set(const Settings& s);   // nr_renodx.cpp Stage::set (the history / recreate setting rules)
+    // A dynamic resolution: the frame's and the network's extents for the next frames, inside the capacity the stage was made
+    // for (Config::cap_*) - its images and histories stay (the look's history read through the size it was written at).
+    // False: outside it, or the packed grid (NRSpatialCompression) - a new stage.
+    bool resize(uint32_t width, uint32_t height, uint32_t nr_width, uint32_t nr_height);
     uint8_t hdr_mode() const;
 
     // The frame through the stack (nr_renodx.cpp Stage::record: the SDR legacy codec and the HDR v6 one). Returns
@@ -111,6 +121,9 @@ public:
         bool motion = false, fast_fallback = false;
         bool interleaved = false;    // Passes (fast) Interleaved ran
         uint8_t il_missing = 0;      // Interleaved chosen and not run: 1 no motion vectors, 3 its programs missing
+        // the look's images (Adjust NR's look, Detail stability, the transport below the frame's extent) could not be
+        // made: NR did not run on the frame (passed through as it is) - NR Control says so
+        bool look_unmade = false;
         uint8_t hdr_mode = 0;
         bool absolute = false;
         bool prep_exposure = false;

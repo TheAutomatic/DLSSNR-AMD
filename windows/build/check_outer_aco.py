@@ -9,9 +9,9 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-MANIFEST = ROOT / 'windows' / 'data' / 'aco' / 'd3d12_outer.manifest.json'
+MANIFEST = ROOT / 'windows' / 'build' / 'outer_aco' / 'd3d12_outer.manifest.json'
 ARCHIVES = (
-    ('rdna4', ROOT / 'windows' / 'data' / 'aco' / 'd3d12_outer.nra', False),
+    ('rdna4', ROOT / 'windows' / 'data' / 'aco' / 'rdna4' / 'd3d12_outer.nra', False),
     ('rdna3', ROOT / 'windows' / 'data' / 'aco' / 'rdna3' / 'd3d12_outer.nra', True),
 )
 INPUT_DIRS = (
@@ -23,6 +23,7 @@ INPUT_DIRS = (
     'windows/shaders/passes/include',
     'windows/shaders/hudfix',
     'windows/shaders/frame-reuse',
+    'windows/shaders/history',
 )
 INPUT_FILES = (
     'windows/build/build_d3d12_outer_aco.py',
@@ -70,7 +71,7 @@ def validate_archive(label: str, path: pathlib.Path, expect_rdna3: bool,
     if len(raw) < 24 or raw[:8] != b'NRD12OUT':
         raise ValueError(f'{label}: bad NRD12OUT header')
     version, mach, count, reserved = struct.unpack_from('<4I', raw, 8)
-    if version != 1 or count != 113 or reserved != 0:
+    if version != 1 or count != 144 or reserved != 0:
         raise ValueError(f'{label}: unexpected header version={version} count={count} reserved={reserved}')
     if not expect_rdna3 and mach != 0x4E:
         raise ValueError(f'{label}: expected gfx1201 (0x4E), got 0x{mach:X}')
@@ -219,7 +220,7 @@ def main(argv: list[str]) -> int:
         print('Run windows/build/build_d3d12_outer_aco.py (with ACO capture tools) and --write-manifest to rebuild.',
               file=sys.stderr)
         return 1
-    print('check_outer_aco: ok (rdna4 + rdna3 113 kernels in sync with shader sources)')
+    print('check_outer_aco: ok (rdna4 + rdna3 144 kernels in sync with shader sources)')
     return 0
 
 

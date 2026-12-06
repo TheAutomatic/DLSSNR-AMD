@@ -70,6 +70,28 @@ layout(push_constant, std430) uniform Constants {
     uint Padding[4];              // 240
 } cb;
 
+// DLSSNR-AMD (a dynamic resolution): a read image t0 / t1 / t2 larger than the picture it holds (made at the range's
+// capacity; the picture at its origin): Padding[k] = that picture's size (w | h << 16; 0: the image's own - the
+// arithmetic as it was). Its size, and a uv of the picture as the image's (clamped to the picture's edge).
+ivec2 tsize0() { return cb.Padding[0] == 0u ? textureSize(t0, 0) : ivec2(int(cb.Padding[0] & 0xFFFFu), int(cb.Padding[0] >> 16)); }
+vec2 tuv0(vec2 uv) {
+    if (cb.Padding[0] == 0u) return uv;
+    const vec2 l = vec2(tsize0());
+    return clamp(uv * l, vec2(0.5), l - 0.5) / vec2(textureSize(t0, 0));
+}
+ivec2 tsize1() { return cb.Padding[1] == 0u ? textureSize(t1, 0) : ivec2(int(cb.Padding[1] & 0xFFFFu), int(cb.Padding[1] >> 16)); }
+vec2 tuv1(vec2 uv) {
+    if (cb.Padding[1] == 0u) return uv;
+    const vec2 l = vec2(tsize1());
+    return clamp(uv * l, vec2(0.5), l - 0.5) / vec2(textureSize(t1, 0));
+}
+ivec2 tsize2() { return cb.Padding[2] == 0u ? textureSize(t2, 0) : ivec2(int(cb.Padding[2] & 0xFFFFu), int(cb.Padding[2] >> 16)); }
+vec2 tuv2(vec2 uv) {
+    if (cb.Padding[2] == 0u) return uv;
+    const vec2 l = vec2(tsize2());
+    return clamp(uv * l, vec2(0.5), l - 0.5) / vec2(textureSize(t2, 0));
+}
+
 // ---- numeric rules ---------------------------------------------------------------------------------------------
 // Three-term sums of products (luma, the 3x3 matrices) in the order the forked OptiScaler's resolve is evaluated in on
 // this hardware and driver: measured against its output byte for byte (the compiler
@@ -333,7 +355,7 @@ vec3 paired_field(ivec2 p, ivec2 size) {
     return sanitize3(vec3((mY - sY) / max(sY, 1.0 / 1024.0), cm.x - cs.x, cm.y - cs.y), vec3(0.0));
 }
 vec3 sample_field(vec2 uv, bool encoded) {
-    const ivec2 wh = textureSize(t0, 0);
+    const ivec2 wh = tsize0();
     const vec2 q = uv * vec2(wh) - 0.5;
     const vec2 b = floor(q), f = q - floor(q);
     vec3 field = vec3(0.0);
@@ -352,7 +374,7 @@ vec3 restore_field(vec3 base, vec3 field) {
     return vec3(r, (y - 0.2126 * r - 0.0722 * b) / 0.7152, b);
 }
 vec3 bound_carrier(vec2 uv, vec3 cand) {
-    const ivec2 wh = textureSize(t0, 0);
+    const ivec2 wh = tsize0();
     const ivec2 b = ivec2(floor(uv * vec2(wh) - 0.5));
     vec3 lo = vec3(1.0), hi = vec3(0.0);
     for (int ty = 0; ty <= 1; ++ty)
@@ -361,7 +383,7 @@ vec3 bound_carrier(vec2 uv, vec3 cand) {
             lo = min(lo, tap);
             hi = max(hi, tap);
         }
-    const vec3 ref = clamp(sanitize3(textureLod(t0, uv, 0.0).rgb, vec3(0.5)), lo, hi);
+    const vec3 ref = clamp(sanitize3(textureLod(t0, tuv0(uv), 0.0).rgb, vec3(0.5)), lo, hi);
     const vec3 d = sanitize3(cand, ref) - ref;
     float a = 1.0;
     for (int c = 0; c < 3; ++c) {
@@ -379,7 +401,7 @@ vec3 bound_carrier(vec2 uv, vec3 cand) {
 const float kLightingEps = 1.0 / 256.0;
 vec3 model_value(vec3 v) { return cb.Passthrough != 0u ? v : srgb_decode(v); }
 vec3 lighting(uvec2 xy, vec3 P) {
-    const ivec2 wh = textureSize(t0, 0);
+    const ivec2 wh = tsize0();
     const vec2 p = (vec2(xy) + 0.5) * (vec2(wh) / vec2(float(cb.Width), float(cb.Height))) - 0.5;
     const ivec2 base = ivec2(floor(p));
     const vec2 f = p - vec2(base);

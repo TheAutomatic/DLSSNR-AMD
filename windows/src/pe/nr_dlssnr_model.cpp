@@ -1,3 +1,4 @@
+#include "nr_frame_reuse_policy.hpp"
 #include "nr_frame_pair.hpp"
 // The DLSS-NR model behind both doors; see nr_dlssnr_model.hpp for which two and why.
 //
@@ -122,8 +123,12 @@ void count_passthrough(int what) {   // 0 ran, 1 copy-through, 2 waiting for its
     const ULONGLONG now = GetTickCount64();
     if (what != 1) g_pt_last = now;
     if (!g_pt_count.since) g_pt_count.since = now;
+    // frame reuse chosen and unable to run on it: the frame went through without NR (its reason; log_evaluate takes it after)
+    const bool blocked = what == 0 && nr::frame_reuse::last_blocked[0];
+    if (blocked) what = 1;
     (what == 0 ? g_pt_count.ran : what == 1 ? g_pt_count.copied : g_pt_count.waited)++;
-    if (what != 0) g_pt_count.why = nr::pe::d3d12_passthrough::status().backend;
+    if (what != 0) g_pt_count.why = blocked ? std::string("frame reuse: ") + nr::frame_reuse::last_blocked
+                                            : nr::pe::d3d12_passthrough::status().backend;
     // the session's run statistics (NR Control's Diagnostics, the report): these frames never reach Session::evaluate,
     // which counts the bridge's - without this the report said "no layer was asked to run" while NR ran every frame
     nr::pe::stats::evaluate(nr::pe::renodx_route::call_layer(), what == 0, what == 0 ? std::string() : g_pt_count.why);
@@ -450,7 +455,7 @@ void report_control(nr::pe::Session& session, const Feature* f, uint32_t route, 
             st.passes = w->passes;
             if (w->reuse) { st.reuse = w->reuse; st.reuse_share = w->reuse_share; st.reuse_note = w->reuse_note ? w->reuse_note : ""; }
             if (ran && w->fast_passes > 0.f) { st.fast_passes = w->fast_passes; st.fast_fallback = w->fast_fallback; st.fast_fallback_spatial = w->fast_fallback_spatial; }
-            if (ran) st.il_missing = w->il_missing;
+            if (ran) { st.il_missing = w->il_missing; st.spatial_missing = w->spatial_missing; }
             // the layer's whole run, timed around all its passes (Session::outer_begin); until that reading is there,
             // nothing (a one-pass runtime average times the passes would mix two layers' and two configurations' times)
             if (!session.network_ms_whole_run()) st.network_ms = st.gpu_ms = 0.f;
@@ -498,6 +503,9 @@ void report_control(nr::pe::Session& session, const Feature* f, uint32_t route, 
         if (rs) { st.reuse = as.reuse; st.reuse_share = as.reuse_share; st.reuse_note = as.reuse_note; }
         if (st.waiting) st.waiting_why = "building the network in the background; frames pass through until it is ready";
         else st.waiting_why.clear();
+        // (the RenoDX stage did not run: the look's images could not be made - renodx12::Stage::Facts::look_unmade)
+        if (st.waiting && rs && as.look_unmade && !as.building)   // (not while a network builds: that frame never reached the stage)
+            st.waiting_why = nr::control::kLookUnmadeNote;
         st.building = as.building;
         st.building_net = as.building_net;
         st.net_want = as.want_net >= 0 ? as.want_net : ss.want_net;
@@ -558,6 +566,13 @@ void note_renodx_extent(const nr::pe::renodx_route::Encode& encode, unsigned int
 // without a debugger, and a user reporting that a control does nothing is asking exactly that.
 void log_evaluate(Feature* f, const char* api, unsigned int w, unsigned int h, const void* in,
                   const void* out, bool reset, bool ran, const char* why, float gpu_ms, float network_ms) {
+    // frame reuse chosen and unable to run: the frame went through without NR (nr::frame_reuse::last_blocked, taken here)
+    std::string blocked;
+    if (nr::frame_reuse::last_blocked[0]) {
+        blocked = std::string("frame reuse: ") + nr::frame_reuse::last_blocked;
+        nr::frame_reuse::last_blocked[0] = 0;
+        ran = false; why = blocked.c_str();
+    }
     const uint64_t n = ++f->evaluates;
     if (n > 3 && n % 300 != 0) return;
     // owner is always 1 now: every feature owns its own temporal history.
@@ -592,7 +607,7 @@ nr::pe::renodx_route::Wilsjo2Facts w2_present_facts(const nr::pe::Session& sessi
         x.history = ss.wilsjo2_history; x.mode = ss.wilsjo2_mode; x.passes = std::max(1u, ss.wilsjo2_passes);
         x.prep_outside = ss.wilsjo2_prep_outside; x.prep_missing = ss.wilsjo2_prep_missing;
         x.fast_passes = ss.wilsjo2_fast_passes; x.fast_fallback = ss.wilsjo2_fast_fallback;
-        x.fast_fallback_spatial = ss.wilsjo2_fast_fallback_spatial; x.il_missing = ss.wilsjo2_il_missing;
+        x.fast_fallback_spatial = ss.wilsjo2_fast_fallback_spatial; x.il_missing = ss.wilsjo2_il_missing; x.spatial_missing = ss.wilsjo2_spatial_missing;
     }
     f->prep_by_layer = x.prep_outside && f->controls.preprocess.active() && !x.prep_missing;
     if (x.prep_outside) f->controls.preprocess = nr::Preprocess{};
@@ -1507,9 +1522,13 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
         if (w2) frame.history_strength = w2->history;
         if (w2) { frame.pre_history_off = w2->pre_history ? 0 : 1; frame.seed_fixed = w2->noise_every_frame ? 0 : 1; }
         frame.layer = nr::pe::renodx_route::call_layer();
+        frame.net_arena = nr::pe::renodx_route::call_arena();   // (stacked passes' pass 1 under unidirectional frame reuse)
         if (const auto* sp = nr::pe::renodx_route::call_net_split()) {   // frame reuse's even frames (the wilsjo2 flow's)
             frame.split_tail = sp->tail;
             frame.split_cut = sp->cut;
+            for (uint32_t k = 0; k < sp->more_count && k < 7u; ++k) { frame.split_more_tail[k] = sp->more_tail[k]; frame.split_more_cut[k] = sp->more_cut[k]; }
+            frame.split_more_count = std::min(sp->more_count, 7u);
+            frame.split_now = sp->now ? 1 : 0;
         }
         const bool prep_outside = w2 && w2->prep_outside;
         const nr::Preprocess pp = prep_outside ? nr::Preprocess{} : preprocess_now();
@@ -1554,8 +1573,9 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
                 const double net_ms = ns.gpu_ms;
                 const double tot_ms = ns.stage_ms > 0.0 ? ns.stage_ms : net_ms;
                 const bool produced = nr::pe::d3d12_passthrough::backend_produced();
+                const bool nr_off = produced && frame.renodx_settings && !frame.renodx_settings->nr_enabled;   // (a copy)
                 log_evaluate(f, "D3D12", width, height, static_cast<const void*>(color), static_cast<const void*>(output),
-                             reset != 0, produced, produced ? nullptr : "declined", tot_ms, net_ms);
+                             reset != 0, produced && !nr_off, produced ? (nr_off ? "NR is off" : nullptr) : "declined", tot_ms, net_ms);
             }
             {   // NR Control's state from this frame, every frame as the bridge's evaluate reports its runs
                 {
@@ -1673,6 +1693,10 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
     resources.reset = reset != 0;
     // a wilsjo2 layer's Passes (fast) Interleaved pass: the history it made for this call
     resources.history = static_cast<ID3D12Resource*>(nr::pe::renodx_route::call_history().d3d12);
+    // (the .asi, a dynamic resolution) its textures made for a range of sizes: the picture's extent in them
+    if (const auto cf = nr::pe::renodx_route::current_frame(); cf.known && cf.picture_width && cf.picture_height) {
+        resources.picture_width = cf.picture_width; resources.picture_height = cf.picture_height;
+    }
     if (debug_always_reset()) resources.reset = true;
     {
         const D3D12_RESOURCE_DESC md = motion ? motion->GetDesc() : D3D12_RESOURCE_DESC{};
@@ -1722,6 +1746,8 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
         wf.preprocess = f->controls.preprocess;
         wf.asi = true;
         wf.at_present = wp->at_present; wf.before_upscale = wp->before_upscale; wf.pre_exposure = wp->pre_exposure;
+        wf.exposure = static_cast<ID3D12Resource*>(wp->exposure);
+        wf.exposure_state = static_cast<D3D12_RESOURCE_STATES>(wp->exposure_state);
         resources.wilsjo2 = &wf;
         D3D12_RESOURCE_BARRIER uav{};   // (as run_after's other callers below: vkd3d-proton's batched transfers first)
         uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1759,11 +1785,14 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
         } else {
             if (!skipped && encode.count)
                 ran = session.run_renodx(device, cmd, output, kOutputState, resources, f->controls, color, kColorState, rf);
+            // (an unsplit frame reuse run in the Present host's lists - PresentPieces: what follows goes into its last)
+            cmd = nr::pe::present_tail(cmd);
             if (!ran) seed();
         }
+        const bool nr_ran = ran && rf.settings.nr_enabled;   // (NR off: the stage copied the colour - not NR run)
         log_evaluate(f, "D3D12", width, height, static_cast<const void*>(color), static_cast<const void*>(output),
-                     resources.reset, ran, ran ? nullptr : session.failed() ? "failed" : session.building() ? "building"
-                     : "declined", session.gpu_ms(), session.network_ms());
+                     resources.reset, nr_ran, nr_ran ? nullptr : ran ? "NR is off" : session.failed() ? "failed"
+                     : session.building() ? "building" : "declined", session.gpu_ms(), session.network_ms());
         report_control(session, f, 1, width, height, &rf.settings, g_live_d3d12.size(), render_w, render_h,
                        panel_guides_d3d12(color, motion, depth, motion_rect, resources.reset, mv_scale_x, mv_scale_y), ran);
         device->Release();
@@ -2114,13 +2143,14 @@ int evaluate_vk(void* cmd_buffer, Feature* f, void* params, const void* color, c
     }
     // As the D3D12 path: building is not failing, and a frame that carries the input unchanged is a
     // complete frame. See the note there.
-    const char* why = ran ? nullptr
+    const bool nr_off = ran && frame.renodx && !frame.renodx->settings.nr_enabled;   // (the stage copied the colour)
+    const char* why = ran ? (nr_off ? "NR is off" : nullptr)
                       : session.failed() ? "failed"
                       : session.building() ? "building" : "declined";
     // A C-style cast through uintptr_t: VkImage is a pointer on x86_64 and a
     // uint64_t on i686, and static_cast is legal for only one of them.
     log_evaluate(f, "Vulkan", frame.width, frame.height, (const void*)(uintptr_t)(frame.colour),
-                 (const void*)(uintptr_t)(out_image), frame.reset, ran, why, session.gpu_ms(), session.network_ms());
+                 (const void*)(uintptr_t)(out_image), frame.reset, ran && !nr_off, why, session.gpu_ms(), session.network_ms());
     {
         PanelGuides g;
         g.format = nr::pe::panel::vk_format_name(uint32_t(frame.colour_format));
@@ -2197,6 +2227,9 @@ int evaluate_vk_on(nr::pe::Session& session, const nr::pe::DeviceHandles& handle
     frame.colour_format = VkFormat(colour.format);
     frame.width = width ? width : colour.width;
     frame.height = height ? height : colour.height;
+    // (the .asi, a dynamic resolution) its images made for a range of sizes: their own extent (the refs'), larger than the picture
+    if (colour.width > frame.width || colour.height > frame.height) { frame.colour_image_width = colour.width; frame.colour_image_height = colour.height; }
+    if (output.width > frame.width || output.height > frame.height) { frame.output_image_width = output.width; frame.output_image_height = output.height; }
     frame.colour_layout = VkImageLayout(colour.layout);
     frame.colour_usage = colour.usage;
     frame.in_place = in_place;
@@ -2229,6 +2262,10 @@ int evaluate_vk_on(nr::pe::Session& session, const nr::pe::DeviceHandles& handle
         frame.history = (VkImage)(uintptr_t)h.vk_image;
         frame.history_format = VkFormat(h.vk_format);
         frame.history_width = h.width; frame.history_height = h.height;
+        if (h.width > frame.width || h.height > frame.height) {   // (a dynamic resolution: the network's size is the picture's)
+            frame.history_image_width = h.width; frame.history_image_height = h.height;
+            frame.history_width = frame.width; frame.history_height = frame.height;
+        }
     }
     frame.motion_scale_x = normalized_mv_scale(
         mv_scale_x, motion_rect.width ? motion_rect.width : frame.motion_width ? frame.motion_width : frame.width);
@@ -2267,6 +2304,13 @@ int evaluate_vk_on(nr::pe::Session& session, const nr::pe::DeviceHandles& handle
         w2f.preprocess = f->controls.preprocess;
         w2f.asi = true;
         w2f.at_present = wp->at_present; w2f.before_upscale = wp->before_upscale; w2f.pre_exposure = wp->pre_exposure;
+        if (wp->vk_exposure) {   // (the game's exposure image, as the .asi's own flow reads it)
+            w2f.exposure_frame.image = (VkImage)(uintptr_t)wp->vk_exposure;
+            w2f.exposure_frame.format = VkFormat(wp->vk_exposure_format);
+            w2f.exposure_frame.width = wp->vk_exposure_width; w2f.exposure_frame.height = wp->vk_exposure_height;
+            w2f.exposure_frame.before = w2f.exposure_frame.after = VkImageLayout(wp->vk_exposure_layout);
+            w2f.exposure_frame.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        }
         frame.wilsjo2 = &w2f;
     }
     const bool renodx = !wp && nr::pe::renodx_route::installed();
@@ -2300,6 +2344,7 @@ int evaluate_vk_on(nr::pe::Session& session, const nr::pe::DeviceHandles& handle
         frame.renodx = &rf;
     }
     const VkImage answer = session.run_vulkan(handles, cmd, frame, f->controls);
+    cmd = nr::pe::present_tail(cmd);   // (an unsplit frame reuse run in the Present host's parts: what follows, in its last)
     const bool ran = answer != VK_NULL_HANDLE;
     if (ran_out) *ran_out = ran;
     if (wp) wp->ran = ran;

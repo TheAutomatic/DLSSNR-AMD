@@ -152,6 +152,14 @@ struct DlssgHanded {
 void fg_delay_present(ID3D12GraphicsCommandList* list);
 void set_opti_caller(bool (*opti)(void* caller));
 void xefg_delay_forget(void* context);
+void ffx_delay_forget(void* context);
+// A FidelityFX export OptiScaler hooked itself (Detours) before ours: its hook's trampoline - OptiScaler's own way past its
+// hook, callable as the original - or null; and a hook of such code (nr_asi_main's ffxCreateContext / ffxDestroyContext)
+void* ffx_own_entry(void* export_function);
+bool hook_own_entry(void* code, void* detour, void** real);
+// The frame-generation libraries hooked now (a frame generation swap chain about to be made: its owner's configure calls
+// right after it - its frame pacing tuning - are seen); otherwise at the Presents
+void fg_hook_libraries_now();
 void xefg_proxy_observed(void* context,bool observed);
 bool xefg_any_pending();
 bool xefg_pending(void* context);

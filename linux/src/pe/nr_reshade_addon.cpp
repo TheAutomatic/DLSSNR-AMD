@@ -33,9 +33,13 @@
 #include "nr_reshade_layer_keys.hpp"
 #include "nr_pe_interop.hpp"
 #include "nr_pe_log.hpp"
+#include "nr_frame_latency.hpp"
 #include "nr_pe_watchdog.hpp"
 #include "nr_pe_session.hpp"
 #include "nr_hud_capture.hpp"
+#include "nr_frame_reuse_policy.hpp"
+#include "nr_ffx_pacing.hpp"
+#include "nr_frame_pair.hpp"
 #include "nr_engine_panel.hpp"
 #include "nr_pe_vkdevice.hpp"
 #include "nr_vram_ledger.hpp"
@@ -44,6 +48,11 @@
 #include <MinHook.h>
 #include <d3dcommon.h>
 #include <dxgi1_6.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <tlhelp32.h>
 
 // ReShade's overlay draws through its own ImGui function table; the header
@@ -67,6 +76,7 @@
 #include <cstring>
 #include <cwctype>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -246,6 +256,13 @@ struct AddonLayer {
     uint64_t feature() const { return uint64_t(number) * 2u + (renodx ? 1u : 0u); }
 };
 nr::pe::ChainFile chain_file{};
+void al_switch(bool on);   // Anti-Latency's switch (below: namespace al)
+namespace al { void forget(device* dev, bool destroy); void status(nr::control_ui::LatencyMenu* out); void latency_forget(swapchain* sc); }
+void pace_status(nr::control_ui::LatencyMenu* out);   // Even frame pacing's line (below: namespace pace)
+namespace pace { void install(); }                       // its hooks, from the game's first device (below)
+uint64_t frame_tag_now(); uint64_t frame_tag_shown();     // the stage's tags of the pictures (below, with the rings)
+void reuse_rings_forget(device* dev);   // frame reuse's rings of a device being destroyed (below run_layers' helpers)
+std::atomic<bool> al_main_presented{false};   // the bound effect runtime's reshade_present ran since the last finish_present
 // HUD FIX's capture events registered at the add-on's load (HUD FIX Auto / Captured then); never added later (ReShade's
 // event lists are not safe to change while the game records): off at the start, the capture needs a restart.
 bool cap_registered = false;
@@ -256,8 +273,11 @@ bool layered{};                 // the file has [LayerN] sections
 void view_layers(const std::vector<int>& numbers);
 nr::control::LayerStatus* view_row(int number, bool make);
 
+void pace_switch();   // Even frame pacing's switch from the chain (below: namespace pace)
 void chain_poll() {
     if (config_path.empty() || !chain_file.poll(config_path, chain)) return;
+    al_switch(chain.anti_latency.enabled);
+    struct PaceAfter { ~PaceAfter() { pace_switch(); } } pace_after;   // (the layers read below first)
     const std::vector<AddonLayer> was = std::move(layers_now);
     layers_now.clear();
     if (!layered && chain.layered && session) {
@@ -276,7 +296,7 @@ void chain_poll() {
             a.network = nr::network_choice(l.network);
             if (a.network < 0) log("[nr] dlssnr-amd.ini [Layer%d] Network = %s not known; [Network] Model", l.number, l.network.c_str());
         }
-        if (l.placement != nr::pe::Placement::kPresent && l.placement != nr::pe::Placement::kAfter)
+        if (l.placement != nr::pe::Placement::kPresent)
             log("[nr] dlssnr-amd.ini [Layer%d]: this route runs every layer at Present", l.number);
         if (a.renodx) a.rdx = l.renodx;
         else a.cfg = nr::pe::layer_config(l);
@@ -425,6 +445,12 @@ bool back_buffer_d3d10{};   // the swap chain's device is D3D10's (ReShade repor
 // The RenoDX-style option at RenoDX's Present hook point (present_path.hpp), which is where this route runs: the
 // back buffer's encoding from the colour space - 1 SDR, 2 HDR10 (PQ over BT.2020), 3 scRGB - with NRPresentEncoding
 // able to force one the back buffer can carry; 0 = not served (HLG, unknown).
+// A Vulkan swap chain's A2R10G10B10 (ReShade's b10g10r10a2: no DXGI number - it travels here as ReShade's value): read as
+// R10G10B10A2 wherever a format decides, A2R10G10B10 where a VkFormat is asked
+constexpr DXGI_FORMAT kBgr10 = static_cast<DXGI_FORMAT>(format::b10g10r10a2_unorm);
+bool ten_bit(DXGI_FORMAT f) { return f == DXGI_FORMAT_R10G10B10A2_UNORM || f == kBgr10; }
+VkFormat vk_colour_of(DXGI_FORMAT f) { return f == kBgr10 ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : nr::pe::vulkan_colour_format_of(f); }
+VkFormat vk_format_of(DXGI_FORMAT f) { return f == kBgr10 ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : nr::pe::vulkan_format_of(f); }
 uint32_t present_encoding(const nr::renodx::Settings& s, DXGI_FORMAT f) {
     const bool float_format = f == DXGI_FORMAT_R16G16B16A16_FLOAT;
     // A D3D10 swap chain (ReShade 6.8 reports no colour space for D3D10) in an 8-bit or 10-bit format is SDR, as the
@@ -433,16 +459,16 @@ uint32_t present_encoding(const nr::renodx::Settings& s, DXGI_FORMAT f) {
                              (f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
                               f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                               f == DXGI_FORMAT_B8G8R8X8_UNORM || f == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
-                              f == DXGI_FORMAT_R10G10B10A2_UNORM);
+                              ten_bit(f));
     const uint32_t automatic = back_buffer_space == color_space::srgb_nonlinear || unknown_sdr ? 1u
                                : back_buffer_space == color_space::hdr10_st2084 ? 2u
                                : back_buffer_space == color_space::extended_srgb_linear ? 3u : 0u;
     uint32_t e = s.present_encoding;
     if (e != 0 && automatic != 0 &&
-        ((e == 2 && f != DXGI_FORMAT_R10G10B10A2_UNORM && !float_format) || (e == 3 && !float_format)))
+        ((e == 2 && !ten_bit(f) && !float_format) || (e == 3 && !float_format)))
         e = automatic;
     if (e == 0) e = automatic;
-    if (e == 2 && f != DXGI_FORMAT_R10G10B10A2_UNORM && !float_format) return 0;
+    if (e == 2 && !ten_bit(f) && !float_format) return 0;
     if (e == 3 && !float_format) return 0;
     return e;
 }
@@ -571,7 +597,8 @@ bool on_create_swapchain(device_api api, swapchain_desc& desc, void*) {
 }
 
 void cap_swapchain(swapchain* sc, bool add);   // HUD FIX's capture (below)
-void on_init_swapchain(swapchain* sc, bool) {
+void on_init_swapchain(swapchain* sc, bool resize) {
+    if (!resize) al::latency_forget(sc);   // (a new swap chain, maybe at an old one's address)
     cap_swapchain(sc, true);   // HUD FIX's capture looks for its back buffers
     // **Called directly, NOT through rs::call.** That shim exists for MSVC's
     // hidden-pointer struct return and takes that path for any return type it
@@ -636,6 +663,7 @@ unsigned dump_bpp(format f) {
         case format::b8g8r8a8_unorm: case format::b8g8r8a8_unorm_srgb: case format::b8g8r8a8_typeless:
         case format::b8g8r8x8_unorm: case format::b8g8r8x8_unorm_srgb: case format::b8g8r8x8_typeless:
         case format::r10g10b10a2_unorm: case format::r10g10b10a2_typeless: case format::r11g11b10_float: return 4;
+        case format::b10g10r10a2_unorm: case format::b10g10r10a2_typeless: return 4;
         case format::r16g16b16a16_float: case format::r16g16b16a16_typeless: return 8;
         default: return 0;
     }
@@ -663,6 +691,11 @@ void dump_decode(const uint8_t* p, format f, float out[3]) {
             uint32_t v; std::memcpy(&v, p, 4);
             out[0] = (v & 0x3FFu) / 1023.0f; out[1] = ((v >> 10) & 0x3FFu) / 1023.0f;
             out[2] = ((v >> 20) & 0x3FFu) / 1023.0f; break;
+        }
+        case format::b10g10r10a2_unorm: case format::b10g10r10a2_typeless: {   // (A2R10G10B10: B in the low bits)
+            uint32_t v; std::memcpy(&v, p, 4);
+            out[2] = (v & 0x3FFu) / 1023.0f; out[1] = ((v >> 10) & 0x3FFu) / 1023.0f;
+            out[0] = ((v >> 20) & 0x3FFu) / 1023.0f; break;
         }
         case format::r11g11b10_float: {
             uint32_t v; std::memcpy(&v, p, 4);
@@ -780,7 +813,11 @@ struct EffectRecording {
         effect_uses.touch(); reap_effect_resources();
     }
     ~EffectRecording() {
-        if (!immediate) { ticket->submitted({}); return; } // No after-submit callback for application-owned lists.
+        if (!immediate) {   // No after-submit callback for application-owned lists.
+            ticket->submitted({});
+            { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] ReShade route: NR recorded into a command list the game submits itself: its recordings there are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
+            return;
+        }
         queue->flush_immediate_command_list();
         auto& f = effect_fences[queue];
         if (!f) {
@@ -1018,8 +1055,24 @@ struct HudFixState {
     std::string why_captured;
     ULONGLONG cap_watched = 0, cap_seen = 0;
     std::string cap_why;
+    // frame reuse showing frames late (a Bidirectional layer: the answer of the frame one or two Presents back): the last three
+    // Presents' frame as drawn and HUD-less copy, the composition takes the shown frame's (made while such a layer runs)
+    resource ring_back[4]{}, ring_hudless[4]{};   // (four: a stage that missed a record shows a picture three tags back)
+    uint64_t ring_frame[4] = {}, frame = 0;
+    bool ring_captured[4] = {};
+    device* ring_dev = nullptr;
 };
 HudFixState hudfix{};
+void hudfix_ring_release() {
+    HudFixState& H = hudfix;
+    for (int i = 0; i < 4; ++i) {
+        for (resource* r : {&H.ring_back[i], &H.ring_hudless[i]})
+            if (r->handle && H.ring_dev) retire_effect_resource(H.ring_dev, *r);
+        H.ring_back[i] = H.ring_hudless[i] = {};
+        H.ring_frame[i] = 0; H.ring_captured[i] = false;
+    }
+    H.ring_dev = nullptr;
+}
 
 // What HUD FIX does this frame.
 struct HudPlan {
@@ -1471,6 +1524,7 @@ CapVerdict cap_verdict(uint64_t colour, std::string& why) {
 // capture image is kept until the device goes (`final`): a list the game recorded may still copy into it.
 void hudfix_release(bool keep_stage, bool final = false) {
     HudFixState& H = hudfix;
+    hudfix_ring_release();
     const bool any = H.back.handle || H.out.handle || H.stats.handle ||
                      H.hudless.handle || (!keep_stage && H.stage);
     if (any && session && !session->wait_idle()) {
@@ -1531,6 +1585,16 @@ bool hudfix_ensure(device* dev, unsigned w, unsigned h, format f) {
     H.failed = false;
     cap.hudless.store(H.hudless.handle, std::memory_order_release);
     return true;
+}
+
+// A layer that shows its frames late: frame reuse, Bidirectional (either kind)
+bool layers_reuse_late() {
+    const auto late = [](bool on, uint32_t mode) { return on && !nr::frame_reuse::mode_uni(mode); };
+    if (!layered) return renodx_on ? late(config.renodx.values.frame_reuse, config.renodx.values.frame_reuse_mode)
+                                   : late(config.frame_reuse, config.frame_reuse_mode);
+    return std::any_of(layers_now.begin(), layers_now.end(), [&](const AddonLayer& l) {
+        return l.renodx ? late(l.rdx.values.frame_reuse, l.rdx.values.frame_reuse_mode) : late(l.cfg.frame_reuse, l.cfg.frame_reuse_mode);
+    });
 }
 
 // This frame's plan from [HudFix] Mode and the capture (`api` the device's; the capture is armed for the next frame).
@@ -1600,9 +1664,34 @@ bool hudfix_begin(device* dev, command_list* cl, resource colour, unsigned w, un
     }
     if (!hudfix_ensure(dev, w, h, f)) return false;
     HudFixState& H = hudfix;
-    if (!p.run) return false;
     const resource_usage rt = resource_usage::render_target, ua = resource_usage::unordered_access;
+    // (frame reuse shows frames late: every Present's frame as drawn and HUD-less copy kept for the Presents that show it, by
+    // the Present - one without a capture marked so: its picture keeps the HUD it was drawn with)
+    const bool ring = layers_reuse_late();
+    if (ring && (!H.ring_dev || H.ring_dev != dev)) {
+        hudfix_ring_release();
+        const resource_desc bd = rs::call(dev, &device::get_resource_desc, H.back);
+        bool made = true;
+        for (int i = 0; i < 4 && made; ++i)
+            for (resource* r : {&H.ring_back[i], &H.ring_hudless[i]})
+                made = made && make_resource(dev, bd, nullptr, resource_usage::unordered_access, r);
+        if (made) H.ring_dev = dev;
+        else { H.ring_dev = dev; hudfix_ring_release(); hudfix_say("the copies of the frames frame reuse shows late could not be made"); }
+    } else if (!ring && H.ring_dev) hudfix_ring_release();
+    const uint64_t tag = frame_tag_now();   // (this Present's picture: the stage's tag; 0 none)
+    const uint32_t sl = uint32_t(tag % 4);
+    if (ring && H.ring_dev && tag) { H.ring_frame[sl] = tag; H.ring_captured[sl] = false; }
+    if (!p.run) return false;
+    if (ring && !H.ring_dev) {   // (no ring: a late picture could not be composed with its own frame - the HUD stays drawn in)
+        hudfix_now("nothing this frame: the copies of the frames frame reuse shows late could not be made");
+        return false;
+    }
     hudfix_copy(cl, colour, rt, H.back, ua);
+    if (ring && H.ring_dev && tag) {
+        hudfix_copy(cl, H.back, ua, H.ring_back[sl], ua);
+        if (p.captured) hudfix_copy(cl, H.hudless, ua, H.ring_hudless[sl], ua);
+        H.ring_captured[sl] = p.captured;
+    }
     if (p.captured) hudfix_copy(cl, H.hudless, ua, colour, rt);
     return true;
 }
@@ -1657,10 +1746,49 @@ bool hudfix_record(VkCommandBuffer vk, const nr::HostDevice& host, const ImageOf
     return true;
 }
 
+// The game's queue for the session's own submits (the builds' weight uploads too, on their thread). They go through ReShade's
+// Vulkan layer, whose queue calls hold ReShade's queue lock while they call down; with Even frame pacing on, the call down
+// takes ours (pace::hk_submit). Ours taken around them first (set_vulkan_queue does once the queue locks are on, as the .asi
+// route needs) takes the two the other way round from the game's submits: a build and the game's submit then wait for each
+// other for ever. So none of ours around them: ReShade's lock serialises them, ours is taken below it.
+void vk_session_queue(nr::pe::Session& s, VkQueue queue, uint32_t family) {
+    s.set_vulkan_queue(queue, family);
+    s.set_queue_lock(nullptr, nullptr);
+}
+
+// The session's word on the game's Vulkan device before a raw recording of ours (HUD FIX's, the HDR10 conversion's, the
+// comparison's): a run tells it too (run_one), but such a recording can come first - a wilsjo2 layer on an HDR10 swap chain
+// converts its frame before its first run. False: the game's device or a queue of it was not seen.
+bool vk_session_device(device* dev) {
+    auto h = nr::pe::vkdevice::handles();
+    h.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(dev->get_native()));
+    VkQueue queue{}; uint32_t family{};
+    if (!session || !h.valid() || !nr::pe::vkdevice::queue_for(h.device, &queue, &family)) return false;
+    vk_session_queue(*session, queue, family);
+    session->set_vulkan_handles(h);
+    return true;
+}
+
 // After the layers: their answer (the back buffer) composed over the kept frame and put back.
-void hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p) {
+void hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p_now) {
     HudFixState& H = hudfix;
     if (!H.back.handle || !session) return;
+    // frame reuse showed the frame `lag` Presents back: composed with that frame's pair (its own HUD, its own HUD-less copy)
+    HudPlan p = p_now;
+    struct RingSwap {
+        HudFixState& H; int slot = -1;
+        ~RingSwap() { if (slot >= 0) { std::swap(H.back, H.ring_back[slot]); std::swap(H.hudless, H.ring_hudless[slot]); } }
+    } swap{H};
+    if (const uint64_t shown = H.ring_dev ? frame_tag_shown() : 0; shown && shown != frame_tag_now()) {   // (a late picture: its tag)
+        const uint32_t sl = uint32_t(shown % 4);
+        if (H.ring_frame[sl] != shown || !H.ring_back[sl].handle) {
+            hudfix_now("nothing this frame: the frame frame reuse shows was not kept");
+            return;
+        }
+        if (!H.ring_captured[sl]) return;   // (that frame ran with the HUD it was drawn with: its picture has it)
+        std::swap(H.back, H.ring_back[sl]); std::swap(H.hudless, H.ring_hudless[sl]); swap.slot = int(sl);
+        p.captured = true;
+    } else if (!p_now.run) return;   // (a picture on time: nothing of this Present's to compose)
     const resource_usage rt = resource_usage::render_target, ua = resource_usage::unordered_access;
     hudfix_copy(cl, colour, rt, H.out, ua);
     bool recorded = false;
@@ -1691,13 +1819,13 @@ void hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p
             });
         break;
     case device_api::vulkan:
-        recorded = session->record_raw_vk(reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cl->get_native())),
+        recorded = vk_session_device(dev) && session->record_raw_vk(reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cl->get_native())),
             [&](VkCommandBuffer vk, const nr::HostDevice& host) {
                 return hudfix_record(vk, host, [&](resource r) {
                     const resource_desc d = rs::call(dev, &device::get_resource_desc, r);
                     nr::wilsjo2::Image o;
                     o.image = (VkImage)r.handle;
-                    o.format = nr::pe::vulkan_format_of(static_cast<DXGI_FORMAT>(d.texture.format));
+                    o.format = vk_format_of(static_cast<DXGI_FORMAT>(d.texture.format));
                     o.width = d.texture.width; o.height = d.texture.height;
                     o.layout = VK_IMAGE_LAYOUT_GENERAL;   // unordered_access, as ReShade's barriers leave it
                     return o;
@@ -1749,13 +1877,13 @@ bool raw_pass(device* dev, command_list* cl, Rec&& rec) {
                 });
             });
     case device_api::vulkan:
-        return session->record_raw_vk(reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cl->get_native())),
+        return vk_session_device(dev) && session->record_raw_vk(reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cl->get_native())),
             [&](VkCommandBuffer vk, const nr::HostDevice& host) {
                 return rec(vk, host, [&](resource r) {
                     const resource_desc d = rs::call(dev, &device::get_resource_desc, r);
                     w2::Image o;
                     o.image = (VkImage)r.handle;
-                    o.format = nr::pe::vulkan_format_of(static_cast<DXGI_FORMAT>(d.texture.format));
+                    o.format = vk_format_of(static_cast<DXGI_FORMAT>(d.texture.format));
                     o.width = d.texture.width; o.height = d.texture.height;
                     o.layout = VK_IMAGE_LAYOUT_GENERAL;   // unordered_access, as ReShade's barriers leave it
                     return o;
@@ -2495,7 +2623,7 @@ void vulkan_selftest(VkDevice rs_device) {
     }
     log("[nr] selftest: queue %p family %u", static_cast<void*>(queue), family);
     auto& s = the_session();
-    s.set_vulkan_queue(queue, family);
+    vk_session_queue(s, queue, family);
     const uint32_t w = 640, hh = 480;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_B8G8R8A8_UNORM; ci.extent = {w, hh, 1};
@@ -2555,6 +2683,7 @@ void vulkan_selftest(VkDevice rs_device) {
 }
 
 void on_init_device(device* dev) {
+    pace::install();   // (Even frame pacing: winevulkan.dll's presents, once - inert while it is off)
     // On Vulkan this fires from inside the game's vkCreateDevice, after
     // ReShade has wrapped the device's queues (its vkQueueSubmit hook needs
     // that) and before the game has asked for any: the self-test asks itself.
@@ -2571,6 +2700,7 @@ void on_vulkan_device_created(VkDevice device) { vulkan_selftest(device); }
 
 void on_destroy_device(device* dev) {
     nr::pe::watchdog::Phase phase("a device is destroyed");
+    al::forget(dev, false);   // (Anti-Latency's fences: let go of; a Vulkan device's freed below through the driver's own functions)
     // Everything the session made lives on this device's VkDevice.
     std::lock_guard<std::mutex> guard(lock);
     const bool sessions_device = !session_device || dev == session_device;
@@ -2582,10 +2712,12 @@ void on_destroy_device(device* dev) {
     const int direct = dev->get_api() == device_api::vulkan && sessions_device
                            ? nr_vk_device_direct(reinterpret_cast<void*>(uintptr_t(dev->get_native())), 1) : 0;
     if (direct > 0) log("[nr] NR's Vulkan objects of the device being destroyed freed through the driver's own functions");
+    if (direct > 0) al::forget(dev, true);
     if (direct < 0)
         log("[nr] the Vulkan driver's own functions were not found: NR's objects of the device being destroyed are left "
             "to it, not freed");
     motion_release(dev);
+    reuse_rings_forget(dev);   // (frame reuse's kept guides / F5 and Compare inputs of this device)
     if (inspect_copies.dev == dev) inspect_release();
     if (inspect_input.dev == dev) inspect_hold_release();
     // the fitted comparison's and the HDR10 conversion's images are this device's, their programs the session's
@@ -2703,7 +2835,7 @@ struct SpatialRun { uint64_t frame; nr::wilsjo2::SpatialLayout layout; };
 std::unordered_map<int, SpatialRun> spatial_at{};
 std::unordered_map<int, uint64_t> layer_at{};
 void note_layer(int number, bool wilsjo2, uint32_t state, const char* note, unsigned w, unsigned h, uint32_t passes,
-                float white_point) {
+                float white_point, bool after_run = false) {
     layer_at[number] = presents;
     if (wilsjo2 && state == 1 && session && session->spatial_active()) spatial_at[number] = {presents, session->spatial_layout()};
     else spatial_at.erase(number);
@@ -2725,7 +2857,8 @@ void note_layer(int number, bool wilsjo2, uint32_t state, const char* note, unsi
             else if (st.renodx.fast_fallback) std::snprintf(r->note, sizeof r->note, "%s", nr::control::fast_fallback_note(false));
         } else if (wilsjo2) {
             r->fast_passes = st.wilsjo2_fast_passes; r->motion = st.wilsjo2_motion ? 1u : 0u;
-            if (st.wilsjo2_il_missing) std::snprintf(r->note, sizeof r->note, "%s", nr::control::il_missing_note(st.wilsjo2_il_missing));
+            if (st.wilsjo2_spatial_missing) std::snprintf(r->note, sizeof r->note, "%s", nr::control::kSpatialMissingNote);
+            else if (st.wilsjo2_il_missing) std::snprintf(r->note, sizeof r->note, "%s", nr::control::il_missing_note(st.wilsjo2_il_missing));
             else if (st.wilsjo2_fast_fallback)
                 std::snprintf(r->note, sizeof r->note, "%s", nr::control::fast_fallback_note(st.wilsjo2_fast_fallback_spatial));
         }
@@ -2735,6 +2868,18 @@ void note_layer(int number, bool wilsjo2, uint32_t state, const char* note, unsi
     } else {
         r->state = state;
         r->gpu_ms = r->network_ms = 0.f;
+    }
+    // frame reuse (every mode, as the .asi's rows - nr_pe_control.cpp): its share of frames with NR, or why it cannot run
+    // (the layer's frame then passes through: not running, the reason its note)
+    r->reuse = 0u; r->reuse_share = -1.f; r->reuse_note[0] = 0;
+    if (after_run && session) {
+        const nr::pe::Session::State rs = session->state();
+        r->reuse = rs.reuse; r->reuse_share = rs.reuse_share;
+        std::snprintf(r->reuse_note, sizeof r->reuse_note, "%s", rs.reuse_note.c_str());
+        if (rs.reuse == 2u) {
+            r->state = 3u; r->passes = 0; r->network_ms = 0.f;
+            std::snprintf(r->note, sizeof r->note, "%s", rs.reuse_note.c_str());
+        }
     }
     r->updated = uint32_t(now);
     nr::pe::events::layer_state(number, r->state, r->note);
@@ -2798,6 +2943,10 @@ nr::wilsjo2::Settings w2_settings(const nr::Controls& c, const nr::pe::Config& c
         s.fast_passes[m] = cfg.fast_passes[m]; s.fast_halo_limit[m] = cfg.fast_halo_limit[m]; s.fast_fine[m] = cfg.fast_fine[m];
     }
     s.fast_edit_strength = cfg.fast_edit_strength;
+    // Frame reuse: at the Present, every mode, as the .asi's Present layers (its flow wrapped by the session's frame reuse)
+    s.frame_reuse = cfg.frame_reuse;
+    s.frame_reuse_mode = std::min(cfg.frame_reuse_mode, 3u);
+    s.frame_reuse_frames = std::clamp(cfg.frame_reuse_frames, 1u, 7u);
     s.scaling_downscaler = uint32_t(std::clamp(c.scaling_downscaler, 0, 7));
     s.spatial = cfg.spatial.on;
     for (int i = 0; i < 2; ++i) {
@@ -2812,18 +2961,159 @@ nr::wilsjo2::Settings w2_settings(const nr::Controls& c, const nr::pe::Config& c
     return s;
 }
 
-// Frame reuse is not run on this route (user 11-25): a layer with it on is left out and says why (never NR on every
-// frame in its place - no fallback)
-bool layer_refused(const AddonLayer& layer) { return layer.renodx ? layer.rdx.values.frame_reuse : layer.cfg.frame_reuse; }
-
-void skip_reshade_reuse(int number, bool renodx, unsigned w, unsigned h, float white_point) {
-    const char* reason = nr::control_ui::reshade_reuse_reason();
-    const auto* last = view_row(number, false);
-    if (!last || last->state != 3u || std::strcmp(last->note, reason) != 0) {
-        log("[nr] Layer %d is off: %s", number, reason);
-        if (session) session->release_feature(uint64_t(number) * 2u + (renodx ? 1u : 0u));
+// ---- Frame reuse with several layers (as the .asi's Present chains, nr_asi_main.cpp) --------------------------------
+// A layer that shows its frames late (frame reuse, Bidirectional: either kind) and one with Interleaved fast passes
+bool addon_delayed(const AddonLayer& l) {
+    return l.renodx ? l.rdx.values.frame_reuse && !nr::frame_reuse::mode_uni(l.rdx.values.frame_reuse_mode)
+                    : l.cfg.frame_reuse && !nr::frame_reuse::mode_uni(l.cfg.frame_reuse_mode);
+}
+bool addon_interleaved(const AddonLayer& l) {
+    return l.renodx ? l.rdx.values.passes_mode == 1 && l.rdx.values.fast_method == 0
+                    : l.cfg.passes_mode == 1 && l.cfg.fast_method == 0;
+}
+// A layer after a delayed one works on the picture of the frame one or two Presents back: it reads that frame's
+// DLSS5_Feed vectors and depth (the .asi's shown_guides) - the last three Presents' kept here while a delayed layer has a
+// layer after it; each layer's picture age at its last run (a change: its history afresh, the .asi's age_changed)
+struct GuideRing {
+    resource motion[4]{}, depth[4]{};   // (four slots, as HUD FIX's ring)
+    uint64_t at[4] = {};
+    resource_desc md{}, dd{};
+    device* dev = nullptr;
+    bool failed = false;
+};
+GuideRing guide_ring;
+std::map<uint64_t, uint8_t> input_age;   // by the layer's feature
+// the tag of the picture a layer or HUD FIX works on (nr::frame_pair::Observation: this Present's input, or the input
+// of the frame a stage shows late) - 0 without an observation
+uint64_t frame_tag_now() { const auto* o = nr::frame_pair::Observation::current; return o ? o->input : 0; }
+uint64_t frame_tag_shown() { const auto* o = nr::frame_pair::Observation::current; return o ? o->output : 0; }
+void guide_ring_release() {
+    GuideRing& g = guide_ring;
+    for (int i = 0; i < 4; ++i) {
+        for (resource* r : {&g.motion[i], &g.depth[i]})
+            if (r->handle && g.dev) retire_effect_resource(g.dev, *r);
+        g.motion[i] = g.depth[i] = {};
+        g.at[i] = 0;
     }
-    note_layer(number, !renodx, 3u, reason, w, h, 0, white_point);
+    g.dev = nullptr;
+}
+bool guides_wanted() {   // a delayed layer with a layer after it
+    if (!layered || layers_now.size() < 2) return false;
+    for (size_t i = 0; i + 1 < layers_now.size(); ++i) if (addon_delayed(layers_now[i])) return true;
+    return false;
+}
+// this Present's guides into the ring (their states: as the layers - and the hold - read them, shader_resource)
+void guide_ring_keep(device* dev, command_list* cl, resource motion, resource depth) {
+    GuideRing& g = guide_ring;
+    if (!guides_wanted()) { if (g.dev) guide_ring_release(); g.failed = false; return; }
+    const resource_desc md = motion.handle ? rs::call(dev, &device::get_resource_desc, motion) : resource_desc{};
+    const resource_desc dd = depth.handle ? rs::call(dev, &device::get_resource_desc, depth) : resource_desc{};
+    const auto same = [](const resource_desc& a, const resource_desc& b) {
+        return a.texture.width == b.texture.width && a.texture.height == b.texture.height && a.texture.format == b.texture.format &&
+               a.usage == b.usage;
+    };
+    if (g.dev && (g.dev != dev || !same(g.md, md) || !same(g.dd, dd))) { guide_ring_release(); g.failed = false; }
+    if (!g.dev) {
+        if (g.failed) return;
+        const resource_usage sr = resource_usage::shader_resource;
+        resource_desc mc = md, dc = dd;   // (copies of them: the same images, copied into)
+        mc.usage = mc.usage | resource_usage::copy_dest | resource_usage::copy_source;
+        dc.usage = dc.usage | resource_usage::copy_dest | resource_usage::copy_source;
+        bool made = true;
+        for (int i = 0; i < 4 && made; ++i) {
+            if (motion.handle) made = make_resource(dev, mc, nullptr, sr, &g.motion[i]);
+            if (made && depth.handle) made = make_resource(dev, dc, nullptr, sr, &g.depth[i]);
+        }
+        g.dev = dev; g.md = md; g.dd = dd;
+        if (!made) {
+            guide_ring_release(); g.failed = true;
+            report("frame reuse: the copies of the vectors and depth a layer after a late picture reads could not be made; "
+                   "that layer runs without them (its history afresh)");
+            return;
+        }
+    }
+    const uint64_t tag = frame_tag_now();   // (this Present's picture: the stage's tag)
+    if (!tag) return;
+    const uint32_t sl = uint32_t(tag % 4);
+    const resource_usage sr = resource_usage::shader_resource;
+    // (an image that cannot be copied from - a Vulkan game's own depth without TRANSFER_SRC: not kept, read as none)
+    const auto copyable = [](const resource_desc& d) { return (d.usage & resource_usage::copy_source) == resource_usage::copy_source; };
+    bool copied = false;
+    if (motion.handle && copyable(md)) { hudfix_copy(cl, motion, sr, g.motion[sl], sr); copied = true; }
+    if (depth.handle && copyable(dd)) { hudfix_copy(cl, depth, sr, g.depth[sl], sr); copied = true; }
+    g.at[sl] = copied ? tag : 0;   // (nothing copied: not kept - the layer after reads none)
+}
+// the guides kept for the picture tagged `tag`, or false
+bool guide_ring_of(uint64_t tag, resource* motion, resource* depth) {
+    const GuideRing& g = guide_ring;
+    if (!g.dev || !tag) return false;
+    const uint32_t sl = uint32_t(tag % 4);
+    if (g.at[sl] != tag) return false;
+    *motion = (g.md.usage & resource_usage::copy_source) == resource_usage::copy_source ? g.motion[sl] : resource{};
+    *depth = (g.dd.usage & resource_usage::copy_source) == resource_usage::copy_source ? g.depth[sl] : resource{};
+    return true;
+}
+
+// F5 / Compare with a layer that shows its frames late (the .asi's pair_tools): what the NR picture is set against is the
+// input of the frame it shows - the inputs kept by tag (frame_pair::Observation: the stage names the shown frame's input;
+// frame_pair::History: the slots - a screenshot's one waiting for its picture, a comparison's rolling three). F5's ring has
+// a scratch image too (the shot's first half taken from the back buffer: the picture moved aside meanwhile).
+struct ToolRing {
+    device* dev = nullptr;
+    resource img[3]{}, scratch{};   // copy_dest between uses
+    unsigned w = 0, h = 0;
+    format fmt{};
+    nr::frame_pair::History history;
+};
+ToolRing tool_shot{}, tool_compare{};
+void tool_ring_release(ToolRing& t) {
+    if (t.dev) for (resource* r : {&t.img[0], &t.img[1], &t.img[2], &t.scratch}) if (r->handle) retire_effect_resource(t.dev, *r);
+    t = ToolRing{};
+}
+bool tool_ring_ensure(ToolRing& t, device* dev, unsigned w, unsigned h, format f, bool shot) {
+    if (t.dev == dev && t.img[0].handle && t.w == w && t.h == h && t.fmt == f) return true;
+    tool_ring_release(t);
+    const resource_desc d(w, h, 1, 1, f, 1, memory_heap::gpu_only, resource_usage::copy_source | resource_usage::copy_dest);
+    bool made = true;
+    for (resource* r : {&t.img[0], &t.img[1], &t.img[2], &t.scratch})
+        if (made && (!shot || r == &t.img[0] || r == &t.scratch))
+            made = make_resource(dev, d, nullptr, resource_usage::copy_dest, r);
+    if (!made) {
+        static bool said = false;
+        if (!said) { said = true; log("[nr] F5 / comparison with frame reuse: the copies of the frames shown late could not be made (format %u)", unsigned(f)); }
+        t.dev = dev; tool_ring_release(t);
+        return false;
+    }
+    t.dev = dev; t.w = w; t.h = h; t.fmt = f;
+    return true;
+}
+// the back buffer (render_target) kept as the input named `tag`
+void tool_take(ToolRing& t, device* dev, command_list* cl, resource colour, unsigned w, unsigned h, format f, bool shot, uint64_t tag) {
+    if (!tool_ring_ensure(t, dev, w, h, f, shot)) return;
+    const int slot = t.history.begin(w, h, uint32_t(f), !shot);
+    if (slot < 0) return;   // (a screenshot's input waits for its picture)
+    inspect_take(cl, colour, t.img[slot]);
+    t.history.tags[slot] = tag;
+}
+// the kept input of the picture shown now (its tag), or none
+resource tool_input(const ToolRing& t, uint64_t tag) {
+    const int slot = t.history.find(tag);
+    return slot >= 0 ? t.img[slot] : resource{};
+}
+// `from` (copy_dest) into `to` (copy_dest) / into the back buffer (render_target)
+void tool_copy(command_list* cl, resource from, resource to, bool to_back_buffer) {
+    const resource_usage cs = resource_usage::copy_source, cd = resource_usage::copy_dest, rt = resource_usage::render_target;
+    cl->barrier(1, &from, &cd, &cs);
+    if (to_back_buffer) cl->barrier(1, &to, &rt, &cd);
+    cl->copy_texture_region(from, 0, nullptr, to, 0, nullptr);
+    if (to_back_buffer) cl->barrier(1, &to, &cd, &rt);
+    cl->barrier(1, &from, &cs, &cd);
+}
+
+void reuse_rings_forget(device* dev) {
+    if (guide_ring.dev == dev) guide_ring_release();
+    if (tool_shot.dev == dev) tool_ring_release(tool_shot);
+    if (tool_compare.dev == dev) tool_ring_release(tool_compare);
 }
 
 template <class RunOne, class Around, class RunPq>
@@ -2846,11 +3136,47 @@ bool run_layers(effect_runtime* rt, nr::pe::Session& s, const nr::pe::Session::R
                               std::any_of(layers_now.begin(), layers_now.end(),
                                           [](const AddonLayer& a) { return a.number == chain.inspect.layer; })
                           ? chain.inspect.layer : 0;
+    // One PresentAge for this Present's layers (as the .asi's Present chains, nr_asi_main.cpp: terminal_chain, group_reuse):
+    // the layers that run now (those this swap chain or the debug view leaves out do not), several delayed layers in a row
+    // one group (their anchors shared; an ordinary layer between them paired), a delayed layer last runs its rest at the
+    // next Present, one among others isolated
+    std::vector<const AddonLayer*> runs;
     for (const AddonLayer& l : layers_now) {
-        if (layer_refused(l)) {
-            skip_reshade_reuse(l.number, l.renodx, w, h, l.renodx ? 1.f : l.cfg.white_point);
-            continue;
+        if (shown && l.number > shown) continue;
+        if (l.renodx) {
+            nr::renodx::Settings st = l.rdx.values;
+            st.nr_enabled = true;
+            if (!present_encoding(st, format) || (!have_motion && st.present_guides == 1u)) continue;
+        } else if (back_buffer_space == color_space::hdr10_hlg) continue;
+        runs.push_back(&l);
+    }
+    nr::frame_pair::PresentAge age; age.publish = &nr::pe::Session::publish_delay;
+    age.multiple = layers_now.size() > 1;
+    age.interleaved_conflict = std::any_of(layers_now.begin(), layers_now.end(), addon_interleaved);
+    age.terminal_chain = runs.size() > 1 && addon_delayed(*runs.back()) &&
+                         std::none_of(runs.begin(), runs.end() - 1, [](const AddonLayer* l) { return addon_delayed(*l); });
+    const unsigned delayed_runs = age.interleaved_conflict ? 0u : unsigned(std::count_if(layers_now.begin(), layers_now.end(), addon_delayed));
+    age.isolate_chain = age.multiple && !age.terminal_chain && delayed_runs == 1;
+    if (!age.interleaved_conflict) {
+        unsigned first = unsigned(runs.size()), last = 0, count = 0;
+        for (unsigned i = 0; i < runs.size(); ++i) if (addon_delayed(*runs[i])) { first = std::min(first, i); last = i; ++count; }
+        if (count >= 2) {
+            age.group_first = first; age.group_size = last - first + 1; age.paired = count != age.group_size;
+            const AddonLayer& tail = *runs[last];   // (the group's kind: the last delayed layer's - its scheduler's)
+            age.group_whole = (tail.renodx ? tail.rdx.values.frame_reuse_mode : tail.cfg.frame_reuse_mode) == 3u;
+            age.group_followed = last + 1 < runs.size();
+            age.isolate_chain = true;
         }
+    }
+    for (const AddonLayer& l : layers_now) {
+        const auto at = std::find(runs.begin(), runs.end(), &l);
+        if (at != runs.end()) {
+            const unsigned k = unsigned(at - runs.begin());
+            age.in_group = k >= age.group_first && k < age.group_first + age.group_size;
+            age.group_index = age.in_group ? k - age.group_first : 0u;
+            age.before_terminal = k + 1 < runs.size();
+            age.isolated_layer = age.isolate_chain && (age.in_group || addon_delayed(l));
+        } else { age.in_group = false; age.group_index = 0; age.isolated_layer = false; }
         if (shown && l.number > shown) {
             note_layer(l.number, !l.renodx, 3, ("not run while Layer " + std::to_string(shown) + "'s debug view is shown").c_str(),
                        w, h, 0, l.renodx ? 1.f : l.cfg.white_point);
@@ -2862,7 +3188,6 @@ bool run_layers(effect_runtime* rt, nr::pe::Session& s, const nr::pe::Session::R
         if (l.renodx) {
             nr::pe::Session::RenoDXFrame f = base;
             f.settings = l.rdx.values;
-            f.settings.frame_reuse = false;   // (not on the ReShade route: user 11-25; NR Control greys it)
             f.settings.nr_enabled = true;
             f.present = present_encoding(f.settings, format);
             if (!f.present) {
@@ -2881,7 +3206,7 @@ bool run_layers(effect_runtime* rt, nr::pe::Session& s, const nr::pe::Session::R
             around(l.number, false);
             one = run_one(controls, &f, l.feature());
             around(l.number, true);
-            note_layer(l.number, false, run_state(one), run_note(one), w, h, nr::renodx::stack_passes(f.settings), 1.f);
+            note_layer(l.number, false, run_state(one), run_note(one), w, h, nr::renodx::stack_passes(f.settings), 1.f, true);
         } else {
             if (back_buffer_space == color_space::hdr10_hlg) {
                 report("Layer " + std::to_string(l.number) + ": the swapchain is HLG, which the wilsjo2 "
@@ -2898,14 +3223,33 @@ bool run_layers(effect_runtime* rt, nr::pe::Session& s, const nr::pe::Session::R
             wf.preprocess = controls.preprocess;
             s.set_history_strength(l.cfg.history);
             around(l.number, false);
-            one = hdr10 ? run_pq(c, l.feature(), &wf) : run_one(c, nullptr, l.feature(), &wf);
+            // (a member of a Bidirectional group on HDR10: the PQ frame itself, wf.hdr - its anchor converts it inside the
+            // group's run (Session record_wilsjo2_flow, as the .asi's): one format for every member, RenoDX's too)
+            const bool group_pq = hdr10 && age.gathering();
+            wf.hdr = group_pq; wf.pq = group_pq;
+            one = hdr10 && !group_pq ? run_pq(c, l.feature(), &wf) : run_one(c, nullptr, l.feature(), &wf);
             around(l.number, true);
             if (one == -2) {   // HDR10, its conversion could not run (said by pq_say): left out, the chain goes on
                 note_layer(l.number, true, 3, "HDR10 swap chain: its PQ conversion could not run", w, h, 0, l.cfg.white_point);
                 continue;
             }
-            note_layer(l.number, true, run_state(one), run_note(one), w, h, uint32_t(c.passes), l.cfg.white_point);
+            note_layer(l.number, true, run_state(one), run_note(one), w, h, uint32_t(c.passes), l.cfg.white_point, true);
         }
+        // a group's state on each delayed member's row, after its last member (the .asi's layer_reuse_group)
+        if (age.gathering() && age.group_index + 1 == age.group_size)
+            for (unsigned i = 0; i < age.group_size; ++i) {
+                const AddonLayer& m = *runs[age.group_first + i];
+                // (a member of the other Bidirectional kind keeps its own reason: it was refused inside the group)
+                const bool kind = ((m.renodx ? m.rdx.values.frame_reuse_mode : m.cfg.frame_reuse_mode) == 3u) == age.group_whole;
+                nr::control::LayerStatus* r = addon_delayed(m) && kind ? view_row(m.number, false) : nullptr;
+                if (!r) continue;
+                const bool ready = age.group_written;
+                if (!ready && age.group_reason.empty() && r->reuse == 2u && r->reuse_note[0]) continue;
+                r->state = ready ? 1u : 3u; r->reuse = ready ? 1u : 2u; r->reuse_share = ready ? age.group_share : -1.f;
+                std::snprintf(r->reuse_note, sizeof r->reuse_note, "%s", ready ? "" : !age.group_reason.empty() ? age.group_reason.c_str()
+                              : NR_N("Waiting for the other frame reuse layers"));
+                std::snprintf(r->note, sizeof r->note, "%s", r->reuse_note);
+            }
         if (one < 0) break;
         ran |= one > 0;
     }
@@ -2982,17 +3326,6 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
     view.nr_on = nr_on ? 1u : 0u;
     // Refuse the layer before HDR conversion, HUD composition, Inspect, or any network work.
     // A mixed chain handles each blocked layer in run_layers and runs the others normally.
-    if (!layered && (renodx_on ? config.renodx.values.frame_reuse : config.frame_reuse)) {
-        skip_reshade_reuse(1, renodx_on, w, h_, renodx_on ? 1.f : config.white_point);
-        ++frames_declined;
-        return;
-    }
-    if (layered && !layers_now.empty() && std::all_of(layers_now.begin(), layers_now.end(), layer_refused)) {
-        for (const AddonLayer& l : layers_now)
-            skip_reshade_reuse(l.number, l.renodx, w, h_, l.renodx ? 1.f : l.cfg.white_point);
-        ++frames_declined;
-        return;
-    }
     // HDR10 (PQ) is decoded for the wilsjo2 processing around its run (run_pq); HLG is not.
     if (!layered && !renodx_on && back_buffer_space == color_space::hdr10_hlg) {
         report("the swapchain is HLG; this pass has no decode for it, so the frame is left alone - switch the game to "
@@ -3027,7 +3360,6 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
         ? provider_technique.handle && rt->get_technique_state(provider_technique) : provider != 0);
     renodx_frame.after_upscale = true;
     renodx_frame.settings = config.renodx.values;
-    renodx_frame.settings.frame_reuse = false;   // (not on the ReShade route: user 11-25; NR Control greys it)
     if (!layered && chain.inspect.layer == 1) renodx_frame.settings.debug_view = chain.inspect.debug_view;
     renodx_frame.settings.nr_enabled = nr_on;
     {   // RenoDX's NR screenshot (nr_screenshot.hpp), taken by a RenoDX layer: this route's final picture is the presented frame
@@ -3104,6 +3436,36 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
     bool hold_running = false;
     auto run_one = [&](const nr::Controls& controls, const nr::pe::Session::RenoDXFrame* renodx, uint64_t feature,
                        const nr::pe::Session::Wilsjo2Frame* w2f = nullptr) -> int {
+        // A layer after one that shows its frames late (run_layers' PresentAge): its picture is the frame `frames` Presents
+        // back - that frame's vectors and depth (guide_ring; not kept: none, its history afresh), and its history afresh
+        // when that age changes (as the .asi's shown_guides / age_changed). Put back after this run.
+        struct LateGuides {
+            resource& m; resource& d; bool& r;
+            const resource sm, sd; const bool sr;
+            bool on;
+            ~LateGuides() { if (on) { m = sm; d = sd; r = sr; } }
+        } late{motion_image, depth, reset, motion_image, depth, reset, false};
+        if (const nr::frame_pair::PresentAge* age = nr::frame_pair::PresentAge::active; age && !hold_running) {   // (a hold: its own inputs)
+            uint8_t& seen = input_age[feature];
+            const bool changed = seen != uint8_t(age->frames);
+            seen = uint8_t(age->frames);
+            if (age->frames || changed) {
+                late.on = true;
+                const bool kept = !age->frames || guide_ring_of(frame_tag_shown(), &motion_image, &depth);   // (the stage's tag)
+                if (!kept) {
+                    motion_image = depth = resource{};
+                    reset = true;
+                }
+                if (changed) reset = true;
+                static std::map<uint64_t, int> said;
+                if (changed) said[feature] = 0;
+                if (said[feature]++ < 4)
+                    log("[nr] layer feature #%llu: its picture %u frame(s) late (tag %llu): that frame's guides %s%s",
+                        (unsigned long long)feature, unsigned(age->frames), (unsigned long long)frame_tag_shown(),
+                        !age->frames ? "not needed" : kept ? "kept" : "not kept (none read, its history afresh)",
+                        changed ? " - the age changed: its history afresh" : "");
+            }
+        }
         auto& held_input = inspect_input;
         nr::pe::Session::RenoDXFrame held_frame;
         const bool use_hold = hold_running && held_input.held;
@@ -3124,7 +3486,8 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
         }
         // a wilsjo2 layer: its flow, on linear light when the target is (scRGB, a decoded HDR10 frame)
         nr::pe::Session::Wilsjo2Frame w2frame;
-        if (w2f) { w2frame = *w2f; w2frame.present_id = presents; w2frame.hdr = tgt.linear; w2frame.fast_motion = renodx_frame.fast_motion_available; }
+        if (w2f) { w2frame = *w2f; w2frame.present_id = presents; w2frame.hdr = tgt.linear || w2f->hdr; w2frame.fast_motion = renodx_frame.fast_motion_available;
+                   w2frame.reuse_host = true; }   // (its FrameReuse: around the flow, as the .asi's Present layers)
         const nr::pe::Session::Wilsjo2Frame* const w2run = w2f ? &w2frame : nullptr;
         bool ran = false;
         switch (dev->get_api()) {
@@ -3172,6 +3535,11 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
             // for all three now.
             r.colour_encoded = !tgt.linear;
             r.wilsjo2 = w2run;
+            // an unsplit frame reuse network run in parts: the first in ReShade's list, the others in the session's,
+            // each alone on ReShade's queue right after the run (ReShade's list flushed first) - its own list only
+            if (recording.immediate)
+                s.pieces_on_queue(VK_NULL_HANDLE, 0, reinterpret_cast<ID3D12CommandQueue*>(rt->get_command_queue()->get_native()),
+                                  [q = rt->get_command_queue()] { q->flush_immediate_command_list(); });
             ran = renodx ? s.run_renodx(device, list, reinterpret_cast<ID3D12Resource*>(tgt.colour.handle),
                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, r, controls,
                                         reinterpret_cast<ID3D12Resource*>(tgt.colour.handle),
@@ -3200,14 +3568,22 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
                 report("no graphics+compute queue of the game's was seen; nothing to upload the weights on");
                 return -1;
             }
-            s.set_vulkan_queue(queue, family);
-            const auto cmd = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cl->get_native()));
+            vk_session_queue(s, queue, family);
+            // frame reuse's parts waiting from the Present before run first, each in a list of the session's on ReShade's
+            // queue: ReShade's own list cannot take a secondary list (its vkCmdExecuteCommands hook hands its depth add-on a
+            // null command list for it - a crash). Before `cmd` is read: the submit may flush ReShade's list.
+            command_queue* const rs_queue = rt->get_command_queue();
+            const VkQueue rq = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(rs_queue->get_native()));
+            uint32_t rf = UINT32_MAX;
+            if (rq == queue) rf = family; else (void)nr::pe::vkdevice::family_of(rq, &rf);
+            s.run_waiting_parts(presents, rq, rf);
+            auto cmd = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cl->get_native()));
             nr::pe::Session::VulkanFrame f{};
             // VkImage is a 64-bit non-dispatchable handle on both bitnesses; the
             // C-style cast is the one spelling valid for a pointer (x64) and an
             // integer (x86) alike.
             f.colour = (VkImage)tgt.colour.handle;
-            f.colour_format = nr::pe::vulkan_colour_format_of(static_cast<DXGI_FORMAT>(tgt.cd.texture.format));
+            f.colour_format = vk_colour_of(static_cast<DXGI_FORMAT>(tgt.cd.texture.format));
             f.width = w; f.height = h_;
             // ReShade's word on the image's usage, in Vulkan's terms (the runtime reads and writes a
             // sampled + storage back buffer in place).
@@ -3257,7 +3633,12 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
             f.renodx = renodx;
             f.wilsjo2 = w2run;
             f.feature = feature;
+            // an unsplit frame reuse network run in parts: the first in ReShade's list, the others in the session's,
+            // each alone on ReShade's queue right after the run (ReShade's list flushed first) - its own list only
+            if (recording.immediate && rf != UINT32_MAX)
+                s.pieces_on_queue(rq, rf, nullptr, [rs_queue] { rs_queue->flush_immediate_command_list(); });
             const VkImage out = s.run_vulkan(h, cmd, f, controls);
+            cmd = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cl->get_native()));   // (a flush begins another)
             if (out == f.colour) {
                 cl->barrier(1, &tgt.colour, &src, &rt);
                 ran = true;
@@ -3304,7 +3685,16 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
     inspect_input.layer = ic.layer;
     const bool inspecting = ensured && (ic.compare || !ic.apply_model);
     const bool whole = inspecting && ic.layer == 0;
-    if (whole) inspect_take(cl, colour, inspect_copies.off);
+    // F5 / Compare with a layer that shows its frames late: set against the input of the frame shown (ToolRing)
+    const bool reuse_late = layers_reuse_late();
+    const bool want_shot = nr::pe::screenshot::wants_final();
+    const bool late_shot = reuse_late && want_shot, late_compare = reuse_late && inspecting;
+    if (!late_shot && tool_shot.dev) tool_ring_release(tool_shot);
+    if (!late_compare && tool_compare.dev) tool_ring_release(tool_compare);
+    nr::frame_pair::Observation pair(reuse_late);   // (the frame's tag: the rings, HUD FIX, the pair tools)
+    if (late_shot) tool_take(tool_shot, dev, cl, colour, w, h_, cd.texture.format, true, pair.output);
+    if (whole && late_compare) tool_take(tool_compare, dev, cl, colour, w, h_, cd.texture.format, false, pair.output);
+    else if (whole) inspect_take(cl, colour, inspect_copies.off);
     bool shot_chain = false;
     const auto shot_frame = [&](bool after) {
         const resource_usage rt_state = resource_usage::render_target, ua = resource_usage::unordered_access;
@@ -3319,7 +3709,7 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
         });
         cl->barrier(1, &colour, &ua, &rt_state);
     };
-    if (nr::pe::screenshot::wants_final()) shot_frame(false);
+    if (want_shot && !late_shot) shot_frame(false);
     struct ShotGuard { nr::pe::Session& s; bool& active; ~ShotGuard() { if (active) s.capture_abort(); } } shot_guard{s, shot_chain};
     // HUD FIX around every layer (composed before a final-picture comparison shows it)
     const HudPlan hud_plan = hudfix_plan(dev, cl, colour.handle);
@@ -3350,8 +3740,20 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
             sx = live_sx; sy = live_sy; reset = live_reset;
         }
         if (!inspecting) return;
-        if (!after) inspect_take(cl, colour, inspect_copies.off);
-        else inspect_show(cl, colour, rtv, ic, w, h_);
+        // (a frame reuse group's member: its work runs inside the group's run, at the last member's - no before / after of its
+        // own to set against each other (the last member's "before" is the group's input); the whole picture's Compare is)
+        if (const auto* ga = nr::frame_pair::PresentAge::active; ga && ga->gathering()) return;
+        if (!after) {
+            if (late_compare) tool_take(tool_compare, dev, cl, colour, w, h_, cd.texture.format, false, pair.output);
+            else inspect_take(cl, colour, inspect_copies.off);
+            return;
+        }
+        if (late_compare) {   // (the layer's input of the picture shown; none kept: not drawn this frame)
+            const resource before = tool_input(tool_compare, pair.output);
+            if (!before.handle) return;
+            tool_copy(cl, before, inspect_copies.off, false);
+        }
+        inspect_show(cl, colour, rtv, ic, w, h_);
     };
     if (!layered) {
         around(1, false);
@@ -3378,17 +3780,36 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
             note_layer(1, false, 3, "NR is off (toggle key)", w, h_, 0, 1.f);
         else
             note_layer(1, !renodx, run_state(one), run_note(one), w, h_,
-                       renodx ? nr::renodx::stack_passes(renodx_frame.settings) : uint32_t(controls.passes), config.white_point);
+                       renodx ? nr::renodx::stack_passes(renodx_frame.settings) : uint32_t(controls.passes), config.white_point, true);
         if (one < 0) return;
         ran = one > 0;
     } else {
+        guide_ring_keep(dev, cl, motion_image, depth);   // (a delayed layer with a layer after it: this frame's guides kept)
         ran = run_layers(rt, s, renodx_frame, controls, motion_image.handle != 0, static_cast<DXGI_FORMAT>(cd.texture.format), w, h_,
                          run_one, around, run_pq);
     }
-    if (hud_on) hudfix_end(dev, cl, colour, hud_plan);
+    // (a late picture: composed with its own frame's pair, whether this Present captured or not)
+    if (hud_on || (hudfix.ring_dev && frame_tag_shown() != frame_tag_now())) hudfix_end(dev, cl, colour, hud_plan);
     hud_restore.active = false;
+    if (late_shot && ran && !shot_chain) {   // the input of the picture shown (none kept: the request waits for a frame that has it)
+        const resource before = tool_input(tool_shot, pair.output);
+        if (before.handle && tool_shot.scratch.handle) {
+            const resource_usage rt_state = resource_usage::render_target, cs = resource_usage::copy_source,
+                                 cdst = resource_usage::copy_dest;
+            cl->barrier(1, &colour, &rt_state, &cs);   // the picture aside, that input into the back buffer for the shot's first half
+            cl->copy_texture_region(colour, 0, nullptr, tool_shot.scratch, 0, nullptr);
+            cl->barrier(1, &colour, &cs, &rt_state);
+            tool_copy(cl, before, colour, true);
+            shot_frame(false);
+            tool_copy(cl, tool_shot.scratch, colour, true);
+            (void)cdst;
+        }
+    }
     if (shot_chain && ran) { shot_frame(true); shot_chain = false; }
-    if (whole) inspect_show(cl, colour, rtv, ic, w, h_);
+    if (whole && late_compare) {   // (the input of the picture shown; none kept: not drawn this frame)
+        const resource before = tool_input(tool_compare, pair.output);
+        if (before.handle) { tool_copy(cl, before, inspect_copies.off, false); inspect_show(cl, colour, rtv, ic, w, h_); }
+    } else if (whole) inspect_show(cl, colour, rtv, ic, w, h_);
     if (sampling) {
         const resource_usage rt_usage = resource_usage::render_target, cs = resource_usage::copy_source;
         cl->barrier(1, &colour, &rt_usage, &cs);
@@ -3573,10 +3994,10 @@ void fill_view() {
 
 // The page's parts, in a sidebar as NR Control's (nr_pe_menu.cpp). NR_ADDON_PAGE=<name> (tests) opens one;
 // NR_ADDON_PAGES=<name,name,...> with NR_ADDON_PAGE_SHOTS: shot i shows the i-th.
-enum AddonPage { kPgChain, kPgLayer, kPgNetwork, kPgPreprocess, kPgHudFix, kPgMotion, kPgHotkeys, kPgScreenshot, kPgCompare,
+enum AddonPage { kPgChain, kPgLayer, kPgNetwork, kPgPreprocess, kPgHudFix, kPgAntiLatency, kPgMotion, kPgHotkeys, kPgScreenshot, kPgCompare,
                  kPgDiagnostics, kPgLanguage, kPgStatus, kAddonPages };
 int addon_page_named(const char* name) {
-    static const char* const names[] = {"chain", "layer", "network", "preprocess", "hudfix", "motion", "hotkeys",
+    static const char* const names[] = {"chain", "layer", "network", "preprocess", "hudfix", "antilatency", "motion", "hotkeys",
                                         "screenshot", "compare", "diagnostics", "language", "status"};
     for (int i = 0; name && i < kAddonPages; ++i) if (!std::strcmp(name, names[i])) return i;
     return -1;
@@ -3653,7 +4074,8 @@ void draw_page() {
     }
     {   // NR on / off for this run: the same as NRToggleKey ([RenoDX] NeuralUplift: on or off at the start)
         bool on = view.nr_on != 0;
-        if (ImGui::Checkbox(tr("Neural Rendering"), &on)) nr::pe::request_nr_toggle();
+        if (ImGui::Checkbox(tr("Neural Rendering"), &on))
+            nr::pe::request_nr_toggle(!(ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)));
         ImGui::SameLine();
         const std::string key = page_ini->get("RenoDX", "NRToggleKey", "F6");
         ImGui::TextDisabled(tr("on / off for this run%s%s%s"), key.empty() ? "" : " (", key.c_str(), key.empty() ? "" : ")");
@@ -3673,7 +4095,7 @@ void draw_page() {
         const std::vector<nr::control_ui::ChainRow> layer_rows = chain_editor->legacy() ? std::vector<nr::control_ui::ChainRow>{chain_editor->legacy_row()}
                                                                                         : chain_editor->layers();
         const char* const labels[kAddonPages] = {NR_N("NR chain"), NR_N("Layer settings"), NR_N("Network"), NR_N("Preprocess"),
-                                                 NR_N("HUD FIX"), NR_N("Motion vectors"), NR_N("Hotkeys"),
+                                                 NR_N("HUD FIX"), NR_N("Anti-Latency"), NR_N("Motion vectors"), NR_N("Hotkeys"),
                                                  NR_N("Screenshot"), NR_N("Compare"), NR_N("Diagnostics"), NR_N("Language"),
                                                  NR_N("Status")};
         // [NRControl] Layers off: no NR chain page; the one layer's page is "NR settings" (its choices and settings)
@@ -3781,6 +4203,13 @@ void draw_page() {
             ImGui::Separator();
             nr::control_ui::draw_layers_switch(*page_ini);   // the page's foot
             page_trace("network");
+            break;
+        }
+        case kPgAntiLatency: {   // ([AntiLatency]: the limiter at the game's present - nr_reshade_addon.cpp namespace al)
+            nr::control_ui::LatencyMenu& lm = nr::control_ui::latency_now();
+            al::status(&lm);
+            nr::control_ui::draw_anti_latency(*page_ini, lm);
+            page_trace("Anti-Latency");
             break;
         }
         case kPgMotion:   // the ReShade effect that makes the motion vectors ([DlssNr] MotionVectors), applied at the next present
@@ -3983,11 +4412,1094 @@ void page_test_present(effect_runtime* rt) {
 
 // Two seconds of "Preprocess: ON/OFF" in the corner after it switches, menu open or not. Drawn by
 // ReShade on the finished picture, so nothing processes it.
+// ---- Anti-Latency ([AntiLatency] Enabled) on this route --------------------------------------------------------------
+// The .asi's limiter (nr_asi_main.cpp namespace pace, the same rule) at ReShade's finish_present: the game's next frame starts
+// no sooner than T after this one's start, T = the GPU's time a game frame x 1.015 + 0.03 ms - the GPU just short of
+// saturation, so no finished frame waits in a queue. The GPU's time: a fence after each present on the game's present queue
+// (D3D12 its command queue; D3D11 / D3D10 on D3D11 a D3D11.4 fence on the immediate context; Vulkan an empty submit with a
+// fence), its completions seen by a thread of ours. Without one (D3D9 / D3D10 natively, OpenGL) it does not run (said).
+// a thread of this module's code: the module pinned before the thread exists, let go by FreeLibraryAndExitThread as it ends
+// (the watchdog's rule): an add-on unloaded while one still runs keeps the module loaded instead of running unloaded code
+struct ModThread { void (*fn)(); HMODULE self; };
+DWORD WINAPI mod_thread_main(void* p) {
+    const ModThread t = *static_cast<ModThread*>(p);
+    delete static_cast<ModThread*>(p);
+    t.fn();
+    if (t.self) FreeLibraryAndExitThread(t.self, 0);
+    return 0;
+}
+HANDLE start_mod_thread(void (*fn)()) {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&mod_thread_main), &self) || !self)
+        return nullptr;   // (no pin: the module could go under the thread - not started)
+    auto* t = new ModThread{fn, self};
+    const HANDLE h = CreateThread(nullptr, 0, &mod_thread_main, t, 0, nullptr);
+    if (!h) { delete t; if (self) FreeLibrary(self); }
+    return h;
+}
+namespace al {
+std::atomic<bool> enabled{false};
+std::atomic<double> late_al{0.0}, late_pace{0.0};   // the longest start -> done of the recent frames: this thread / the pacer (ms)
+std::atomic<int> t_calm{0};   // the limiter's period settled: updates in a row with its target within 3 %
+nr::pe::frame_latency::State lat_state;            // the game's frame latency object (nr_frame_latency.hpp)
+std::mutex m;
+std::condition_variable cv;
+double T = 0.0, s_cur = 0.0, lim_ms = 0.0, lat_sum = 0.0, said_at = 0.0;   // (under m)
+// a queue standing on the GPU: each of the last 16 frames' first GPU work waited behind the frame before (the least wait over
+// 1 ms) - the next frame starts later by an eighth of the least wait until it is gone (the period alone drains it by its 1.5 %
+// margin a frame: seconds after a switch that raised the cost). q_drain_at: when it was measured (older than 0.5 s: none)
+double q_drain = 0.0, q_drain_at = 0.0;   // (under m)
+uint64_t lim_n = 0, lat_n = 0;                                                // (under m)
+std::atomic<int> timing{0};   // 0 not known yet, 1 timed, 2 this game's API gives no timing here
+std::atomic<bool> stop{false};   // the add-on is unloaded (AddonUninit): the thread ends
+HANDLE th = nullptr;             // its thread (under m)
+double now_ms() {
+    static const double inv = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0 / double(f.QuadPart); }();
+    LARGE_INTEGER c; QueryPerformanceCounter(&c); return double(c.QuadPart) * inv;
+}
+void sleep_until(double t) {
+    for (;;) {
+        const double left = t - now_ms();
+        if (left <= 0.0) return;
+        if (left > 2.0) Sleep(DWORD(left - 1.5)); else if (left > 0.15) Sleep(0); else YieldProcessor();
+    }
+}
+struct Wait { ID3D12Fence* f12 = nullptr; ID3D11Fence* f11 = nullptr; VkDevice vd = VK_NULL_HANDLE; VkFence vf = VK_NULL_HANDLE; uint64_t v = 0; double s = 0.0; double p = 0.0; };   // (p: the game's present returned)
+std::deque<Wait> waits;                                    // (under m)
+std::vector<std::pair<VkDevice, VkFence>> vk_free;         // ours, unsignalled again (under m)
+VkDevice vk_busy = VK_NULL_HANDLE, vk_drop = VK_NULL_HANDLE;   // the device the thread waits on now / one going away (under m)
+std::vector<std::pair<VkDevice, VkFence>> vk_dropped;      // a going device's fences the thread let go of (under m)
+// the frames' fences (each holds its device: its address is not reused while we keep it)
+struct F12 { ID3D12CommandQueue* q{}; ID3D12Fence* f{}; uint64_t v = 0; } f12;   // (under m)
+struct F11 { ID3D11Device* d{}; ID3D11Fence* f{}; uint64_t v = 0; } f11;          // (under m)
+void thread_main() {
+    std::deque<double> h, hq; nr::pe::frame_latency::Lateness hl; double prev = 0.0;
+    const HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (;;) {
+        Wait w;
+        {
+            std::unique_lock<std::mutex> g(m);
+            cv.wait(g, [] { return stop.load() || !waits.empty(); });
+            if (stop.load()) break;
+            w = waits.front(); waits.pop_front();
+            if (w.vf) vk_busy = w.vd;
+        }
+        bool reached = false;
+        if (w.f12 || w.f11) {
+            const auto done = [&] { return w.f12 ? w.f12->GetCompletedValue() : w.f11->GetCompletedValue(); };
+            if (ev && done() < w.v && SUCCEEDED(w.f12 ? w.f12->SetEventOnCompletion(w.v, ev) : w.f11->SetEventOnCompletion(w.v, ev)))
+                WaitForSingleObject(ev, 2000);
+            reached = done() >= w.v;
+            if (w.f12) w.f12->Release(); else w.f11->Release();
+        } else if (w.vf) {
+            // (in 50 ms steps: a device going away takes its fences back between them)
+            bool dropped = false;
+            for (int i = 0; i < 40 && !reached; ++i) {
+                { std::lock_guard<std::mutex> g(m); if (vk_drop == w.vd) { dropped = true; break; } }
+                reached = vkWaitForFences(w.vd, 1, &w.vf, VK_TRUE, 50000000ull) == VK_SUCCESS;
+            }
+            std::lock_guard<std::mutex> g(m);
+            vk_busy = VK_NULL_HANDLE;
+            if (dropped || vk_drop == w.vd) vk_dropped.push_back({w.vd, w.vf});
+            else if (reached && vkResetFences(w.vd, 1, &w.vf) == VK_SUCCESS) vk_free.push_back({w.vd, w.vf});
+            // (not reached in 2 s, or not reset: left alone - never reused, freed with its device)
+            else vk_dropped.push_back({w.vd, w.vf});
+            cv.notify_all();
+        }
+        if (!reached) continue;
+        const double c = now_ms();
+        const double b = c - std::max(prev, w.s);
+        // (its wait behind the frame before, from its present returned - after its first GPU work: never read over)
+        hq.push_back(prev > 0.0 && w.p > 0.0 ? prev - w.p : -1.0); while (hq.size() > 16) hq.pop_front();
+        prev = c;
+        // a stall (> 100 ms and > 4 x the window's median: a hitch, a network build) is not the GPU's cost of a frame
+        double med = 0.0;
+        if (h.size() >= 8) { std::vector<double> x(h.begin(), h.end()); std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end()); med = x[x.size() / 2]; }
+        if (b > 0.0 && !(b > 100.0 && (med <= 0.0 || b > 4.0 * med))) {
+            h.push_back(b); while (h.size() > 16) h.pop_front();
+            late_al = hl.add(c - w.s);
+        }
+        std::lock_guard<std::mutex> g(m);
+        lat_sum += c - w.s; ++lat_n;
+        if (h.size() >= 16) {
+            double A = 0.0; for (double v : h) A += v; A /= double(h.size());
+            const double Tt = A * 1.015 + 0.03;
+            T = T <= 0.0 || Tt > T ? Tt : T + std::max(-0.01 * T, Tt - T);   // (a rise at once: the frames never start faster than the GPU ends them)
+            t_calm = std::abs(Tt - T) <= 0.03 * T ? std::min(t_calm.load() + 1, 1 << 20) : 0;
+            double wmin = 1e300; for (double v : hq) wmin = std::min(wmin, v);
+            q_drain = hq.size() >= 16 && wmin > 1.0 ? wmin / 8.0 : 0.0; q_drain_at = now_ms();
+        }
+    }
+    if (ev) CloseHandle(ev);
+}
+// after the game's present: this frame's fence on its queue (s: the frame's start), then the next frame no sooner than s + T
+void after_present(command_queue* queue) {
+    static std::once_flag once;
+    std::call_once(once, [] { std::lock_guard<std::mutex> g(m); if (!stop.load()) th = start_mod_thread(thread_main); });
+    if (stop.load()) return;
+    device* dev = queue->get_device();
+    const device_api api = dev->get_api();
+    std::unique_lock<std::mutex> g(m);
+    if (stop.load()) return;   // (AddonUninit came between: nothing more queued)
+    const double p = now_ms();   // (finish_present: the game's present returned)
+    const double s = s_cur > 0.0 ? s_cur : p;
+    bool timed = false;
+    if (api == device_api::d3d12) {
+        auto* q = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+        if (q && q != f12.q) {   // (a new queue: a fence of its device; waits still out hold their own reference)
+            if (f12.f) f12.f->Release();
+            f12 = F12{};
+            ID3D12Device* d = nullptr;
+            ID3D12Fence* f = nullptr;
+            if (SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&d))) && SUCCEEDED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) { f12.q = q; f12.f = f; }
+            if (d) d->Release();
+        }
+        if (q && f12.f && SUCCEEDED(q->Signal(f12.f, ++f12.v))) {
+            f12.f->AddRef(); Wait w; w.f12 = f12.f; w.v = f12.v; w.s = s; w.p = p; waits.push_back(w); timed = true;
+        }
+    } else if (api == device_api::d3d11 || api == device_api::d3d10) {
+        ID3D11Device* d = nullptr;
+        if (auto* u = reinterpret_cast<IUnknown*>(dev->get_native())) u->QueryInterface(IID_PPV_ARGS(&d));
+        if (d && d != f11.d) {
+            if (f11.f) f11.f->Release();
+            f11 = F11{};
+            ID3D11Device5* d5 = nullptr;
+            ID3D11Fence* f = nullptr;
+            if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&d5))) && SUCCEEDED(d5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) { f11.d = d; f11.f = f; }
+            if (d5) d5->Release();
+        }
+        if (d && f11.f) {
+            ID3D11DeviceContext* ctx = nullptr; d->GetImmediateContext(&ctx);
+            ID3D11DeviceContext4* c4 = nullptr; if (ctx) ctx->QueryInterface(IID_PPV_ARGS(&c4));
+            if (c4 && SUCCEEDED(c4->Signal(f11.f, ++f11.v))) { f11.f->AddRef(); Wait w; w.f11 = f11.f; w.v = f11.v; w.s = s; w.p = p; waits.push_back(w); timed = true; }
+            if (c4) c4->Release();
+            if (ctx) ctx->Release();
+        }
+        if (d) d->Release();
+    } else if (api == device_api::vulkan && vk_loaded) {
+        const auto vd = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(dev->get_native()));
+        const auto vq = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(queue->get_native()));
+        VkFence fence = VK_NULL_HANDLE;
+        for (size_t i = 0; i < vk_free.size(); ++i)
+            if (vk_free[i].first == vd) { fence = vk_free[i].second; vk_free.erase(vk_free.begin() + long(i)); break; }
+        if (!fence) { VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; if (vkCreateFence(vd, &fi, nullptr, &fence) != VK_SUCCESS) fence = VK_NULL_HANDLE; }
+        // (inside the game's present call, on its thread: the queue is the caller's - an empty submit signals it after the frame)
+        if (fence && vkQueueSubmit(vq, 0, nullptr, fence) == VK_SUCCESS) { Wait w; w.vd = vd; w.vf = fence; w.s = s; w.p = p; waits.push_back(w); timed = true; }
+        else if (fence) vk_free.push_back({vd, fence});
+    }
+    if (timed && !th) {   // (its thread could not be made: nothing waits on the fence - not timed)
+        const Wait w = waits.back();
+        waits.pop_back();
+        if (w.f12) w.f12->Release(); else if (w.f11) w.f11->Release(); else if (w.vf) vk_dropped.push_back({w.vd, w.vf});
+        timed = false;
+    }
+    if (timed) { timing = 1; cv.notify_all(); } else if (timing.load() != 1) timing = 2;
+    double target = T > 0.0 && s_cur > 0.0 ? s_cur + T : 0.0;
+    const double step = target > 0.0 ? q_drain : 0.0, at = q_drain_at;
+    g.unlock();
+    const double t0 = now_ms();
+    if (step > 0.0 && t0 - at < 500.0) target = std::max(target, t0) + step;   // (the queue drain, after the period)
+    if (target > t0) sleep_until(target);
+    const double t1 = now_ms();
+    g.lock();
+    lim_ms += t1 - t0; ++lim_n;
+    s_cur = t1;
+}
+// the add-on is unloaded (AddonUninit, outside the loader lock): the thread ends (bounded: one still in a fence wait keeps the
+// module), the fences still waited for let go of (a Vulkan device's: freed with it, al::forget)
+void shutdown() {
+    HANDLE t = nullptr;
+    { std::lock_guard<std::mutex> g(m); stop = true; t = th; th = nullptr; }
+    cv.notify_all();
+    if (t) { WaitForSingleObject(t, 3000); CloseHandle(t); }
+    std::lock_guard<std::mutex> g(m);
+    for (const Wait& w : waits) { if (w.f12) w.f12->Release(); else if (w.f11) w.f11->Release(); else if (w.vf) vk_dropped.push_back({w.vd, w.vf}); }
+    waits.clear();
+}
+// switched off: the next frames run as they come (the period is learnt again when it is on again)
+void off() {
+    std::lock_guard<std::mutex> g(m);
+    s_cur = 0.0; T = 0.0; lim_ms = 0.0; lim_n = 0; lat_sum = 0.0; lat_n = 0; q_drain = 0.0;
+}
+// NR Control's page: what it does now (twice a second)
+void status(nr::control_ui::LatencyMenu* out) {
+    std::lock_guard<std::mutex> g(m);
+    const double now = now_ms();
+    out->fresh = enabled.load() && now - said_at < 1500.0;
+    if (now - said_at < 500.0) return;
+    said_at = now;
+    out->fresh = enabled.load();
+    const bool binds = lim_n && lim_ms / double(lim_n) > 0.05;
+    out->al_state = !enabled.load() ? 0u : timing.load() == 2 ? 3u : binds ? 1u : 2u;
+    out->period_ms = float(T);
+    out->latency_ms = lat_n ? float(lat_sum / double(lat_n)) : 0.f;
+    out->pace_state = 0u;
+    lim_ms = 0.0; lim_n = 0; lat_sum = 0.0; lat_n = 0;
+    pace_status(out);
+}
+// a device going away: its fences are let go of (the thread steps out of a wait on it first), freed with `destroy`
+void forget(device* dev, bool destroy) {
+    std::unique_lock<std::mutex> g(m);
+    if (dev->get_api() == device_api::d3d12 && f12.f) {
+        ID3D12Device* d = nullptr;
+        if (SUCCEEDED(f12.f->GetDevice(IID_PPV_ARGS(&d))) && reinterpret_cast<void*>(d) == reinterpret_cast<void*>(dev->get_native())) { f12.f->Release(); f12 = F12{}; }
+        if (d) d->Release();
+    }
+    if ((dev->get_api() == device_api::d3d11 || dev->get_api() == device_api::d3d10) && f11.f) {
+        ID3D11Device* d = nullptr;
+        if (auto* u = reinterpret_cast<IUnknown*>(dev->get_native())) u->QueryInterface(IID_PPV_ARGS(&d));
+        if (d == f11.d) { f11.f->Release(); f11 = F11{}; }
+        if (d) d->Release();
+    }
+    if (dev->get_api() != device_api::vulkan) return;
+    const auto vd = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(dev->get_native()));
+    vk_drop = vd;
+    for (auto it = waits.begin(); it != waits.end();)
+        if (it->vf && it->vd == vd) { vk_dropped.push_back({it->vd, it->vf}); it = waits.erase(it); } else ++it;
+    cv.wait_for(g, std::chrono::seconds(3), [&] { return vk_busy != vd; });
+    for (auto it = vk_free.begin(); it != vk_free.end();)
+        if (it->first == vd) { vk_dropped.push_back(*it); it = vk_free.erase(it); } else ++it;
+    for (auto it = vk_dropped.begin(); it != vk_dropped.end();)
+        if (it->first == vd) { if (destroy) vkDestroyFence(it->first, it->second, nullptr); it = vk_dropped.erase(it); } else ++it;
+    vk_drop = VK_NULL_HANDLE;
+}
+// the game's frame latency object (nr_frame_latency.hpp) at the main swap chain's finish_present: DXGI swap chains
+bool dxgi(swapchain* sc) {
+    const device_api api = sc->get_device()->get_api();
+    return api == device_api::d3d10 || api == device_api::d3d11 || api == device_api::d3d12;
+}
+void latency(swapchain* sc, bool hold) {
+    if (!dxgi(sc)) return;
+    double Tv; { std::lock_guard<std::mutex> g(m); Tv = T; }
+    nr::pe::frame_latency::at_present(lat_state, reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(sc->get_native())),
+                                      enabled.load(std::memory_order_relaxed), hold,
+                                      t_calm.load() >= 16 ? std::max(late_al.load(), late_pace.load()) : 0.0, Tv);
+}
+void latency_forget(swapchain* sc) {
+    if (dxgi(sc)) nr::pe::frame_latency::forget(lat_state, reinterpret_cast<const void*>(static_cast<uintptr_t>(sc->get_native())));
+}
+}  // namespace al
+
+// ---- Even frame pacing on the ReShade route (the .asi's hold, nr_asi_main.cpp pace::take / worker / watcher) ----------
+// Under Wine every game's presents reach winevulkan.dll below ReShade (Direct3D games: DXVK / vkd3d-proton present there from
+// their own threads; Vulkan games: below ReShade's layer - its effects and NR's layers are done by then). A present of the
+// game's newest swap chain is taken there: its frame's completion seen by the fence of an empty submit that waits the
+// present's semaphores, then presented from a thread of ours at an even interval - the game frames' period / the presents
+// of a game frame (frame generation's), never before its frame is done (Anti-Latency on: the starts are even, start + D -
+// every frame as late as the NR frame; off: an even grid, held one game frame at most). Every queue call of that device takes the queue's lock from then on (vkdevice's, which NR's
+// own submits take too). On while a layer with unsplit frame reuse has Even frame pacing on. Without winevulkan.dll (native
+// Windows): not available, said on NR Control.
+namespace pace {
+using al::now_ms;
+using al::sleep_until;
+// winevulkan.dll as the ICD. Under the Vulkan route's own loader (linux/vulkan-loader) the game folder holds a winevulkan.dll
+// that forwards to vulkan-1.dll and comes first by that name; the ICD is the module of that name whose vkQueuePresentKHR is
+// its own code. Null: none (native Windows).
+HMODULE icd_winevulkan() {
+    static HMODULE found = nullptr;
+    if (found) return found;
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+    if (snap == INVALID_HANDLE_VALUE) return nullptr;
+    MODULEENTRY32W me{}; me.dwSize = sizeof me;
+    HMODULE m = nullptr;
+    for (BOOL more = Module32FirstW(snap, &me); more && !m; more = Module32NextW(snap, &me)) {
+        if (_wcsicmp(me.szModule, L"winevulkan.dll") != 0) continue;
+        const auto at = reinterpret_cast<const BYTE*>(reinterpret_cast<void*>(GetProcAddress(me.hModule, "vkQueuePresentKHR")));
+        if (at && at >= me.modBaseAddr && at < me.modBaseAddr + me.modBaseSize) m = me.hModule;
+    }
+    CloseHandle(snap);
+    return found = m;
+}
+std::atomic<bool> want{false};    // the chain asks for it (configure)
+std::atomic<bool> stop{false};    // the add-on is unloaded: nothing taken, the threads end
+HANDLE worker_h = nullptr, watcher_h = nullptr;   // (under m)
+std::atomic<int> avail{0};        // 0 not tried yet, 1 its calls hooked, 2 not available here (no winevulkan.dll), 3 a hook failed
+std::mutex m;
+std::condition_variable cv, hold_cv;   // hold_cv: the staged submission's gate (a present made / its target set)
+std::deque<double> starts;        // the game frames' starts whose present has not been taken yet (under m)
+std::deque<double> taken;    // the starts taken lately, newest last (under m): put back when k was counted wrong
+double s_mark = 0.0;              // a frame's start with Anti-Latency off: when the game's present before it returned (under m)
+std::atomic<uint64_t> frames_total{0}, switch_epoch{0};
+std::atomic<double> hold_ms{0.0}, hold_frames{0.0}, seen_at{0.0};   // NR Control: the last half second's longest hold
+std::atomic<uint32_t> group_k{1};
+// Even frame pacing holding the game's presents now - its switch on and a present taken by the hold (take) in the last second:
+// FidelityFX frame generation's own pacing is set aside only then (nr_ffx_pacing.hpp; without the hold nothing evens its presents)
+std::atomic<double> held_at{0.0};
+// the game's queue calls with the queue's lock our presents take too: [0] winevulkan's export, [1] the address the
+// device's vkGetDeviceProcAddr gives when it is another one
+PFN_vkQueueSubmit real_submit[2] = {};
+PFN_vkQueueSubmit2 real_submit2[2] = {}, real_submit2_khr[2] = {};
+PFN_vkQueueWaitIdle real_wait_idle[2] = {};
+PFN_vkQueuePresentKHR real_present[2] = {};
+PFN_vkQueueBindSparse real_bind_sparse[2] = {};
+PFN_vkDeviceWaitIdle real_device_wait_idle[2] = {};
+PFN_vkCreateSwapchainKHR real_create_sc = nullptr;
+PFN_vkDestroySwapchainKHR real_destroy_sc = nullptr;
+PFN_vkDestroyDevice real_destroy_device = nullptr;
+struct QueueHold {
+    VkQueue q; bool held;
+    explicit QueueHold(VkQueue x) : q(x), held(nr::pe::vkdevice::lock_queue_held(x)) {}
+    ~QueueHold() { nr::pe::vkdevice::unlock_queue_held(q, held); }
+};
+std::mutex sc_m;
+std::unordered_map<VkSwapchainKHR, VkDevice> swaps;   // (sc_m)
+VkSwapchainKHR sc_latest = VK_NULL_HANDLE;              // (sc_m)
+std::atomic<VkQueue> paced_q{VK_NULL_HANDLE};
+std::mutex sub_m;
+std::deque<double> sub_times;   // the paced queue's submits (Vulkan / D3D11 games: a frame's first GPU work)
+void submitted(VkQueue q) {
+    if (!q || q != paced_q.load(std::memory_order_relaxed)) return;
+    const double t = now_ms();
+    std::lock_guard<std::mutex> g(sub_m);
+    sub_times.push_back(t);
+    while (sub_times.size() > 1024) sub_times.pop_front();
+}
+bool on() { return want.load(std::memory_order_relaxed) && avail.load(std::memory_order_relaxed) == 1 && !stop.load(std::memory_order_relaxed); }
+bool holding() {
+    const double at = held_at.load(std::memory_order_relaxed);
+    return on() && at > 0.0 && now_ms() - at < 1000.0;
+}
+// the game's frame ends (ReShade's present of the bound runtime): its start goes to the queue the present takes it from
+void frame_end() {
+    ++frames_total;
+    if (!on()) return;
+    double al_start = 0.0;   // (Anti-Latency's start under its own lock, before ours: never both held)
+    if (al::enabled.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> ga(al::m); al_start = al::s_cur; }
+    std::lock_guard<std::mutex> g(m);
+    const double t = now_ms();
+    double s = al::enabled.load(std::memory_order_relaxed) ? al_start : s_mark;
+    if (s <= 0.0 || t - s > 1000.0) s = t;
+    starts.push_back(s);
+    while (starts.size() > 8) starts.pop_front();
+}
+// after the game's present returned (finish_present): the next frame's start with Anti-Latency off
+void after_present() { std::lock_guard<std::mutex> g(m); s_mark = now_ms(); }
+double take_start() {   // (under m)
+    if (starts.empty()) return now_ms();
+    const double v = starts.front(); starts.pop_front();
+    taken.push_back(v);
+    while (taken.size() > 8) taken.pop_front();
+    return v;
+}
+struct Job {
+    VkQueue q{}; PFN_vkQueuePresentKHR real{}; VkDevice device{}; VkSwapchainKHR sc{}; uint32_t index{}; VkSemaphore wait{};
+    VkFence fence{}; double s{}, c{};
+    bool lost = false;
+    double a{};
+    uint32_t gj = 0, gk = 1;
+    bool has_id{}; uint64_t id{}; bool has_id2{}; uint64_t id2{}; bool has_fi{}; VkFence fi{}; bool has_mode{}; VkPresentModeKHR mode{};
+};
+std::deque<std::shared_ptr<Job>> jobs, watch;   // to present / to see completed, in order (under m)
+int working = 0;
+VkSwapchainKHR working_sc = VK_NULL_HANDLE;
+uint64_t pres_seq = 0;      // presents the worker made (under m)
+double pres_at = 0.0;       // when the last one returned (under m)
+double cur_target = 0.0;    // the present the worker waits to make: its time (0: none) (under m)
+double cur_period = 0.0;    // its period (under m)
+// The staged submission's gate on the worker (the .asi's, nr_asi_main.cpp namespace pace; nr::pe::PartsGate): open while a
+// present the worker holds is due; seq0 = presents made when the run began, deadline = when its parts must be in at the
+// latest (Anti-Latency on: the frame's start + its period + 1.5 ms; off: now + the period + 1, 4..30 ms)
+struct PieceGate { bool active = false; uint64_t seq0 = 0; double deadline = 0.0; };
+PieceGate piece_gate_begin() {
+    PieceGate pg;
+    if (!holding()) return pg;
+    const bool lim = al::enabled.load(std::memory_order_relaxed);
+    double lT = 0.0, ls = 0.0;
+    if (lim) { std::lock_guard<std::mutex> ga(al::m); lT = al::T; ls = al::s_cur; }   // (al::m before ours, never both)
+    std::lock_guard<std::mutex> g(m);
+    if (!working && jobs.empty()) return pg;
+    const double now = now_ms();
+    const double per = (lim && lT > 0.0) ? lT : cur_period;
+    if (per <= 4.0) return pg;
+    const double dl = (lim && lT > 0.0 && ls > 0.0)
+        ? (ls + lT + 1.5)
+        : (now + std::clamp(per + 1.0, 4.0, 30.0));
+    if (dl <= now + 1.0) return pg;
+    pg.active = true;
+    pg.seq0 = pres_seq;
+    pg.deadline = dl;
+    return pg;
+}
+// 0: go on (imminent: the held present due, or made less than grace ago; wait_cap_ms: how long to wait at most),
+// 1: the rest at once (the present made + grace past, or nothing held), 2: the rest at once (the deadline)
+int piece_gate_check(const PieceGate& pg, double grace_ms, double horizon_ms, bool& imminent, bool& presented, double& wait_cap_ms) {
+    std::lock_guard<std::mutex> g(m);
+    const double now = now_ms();
+    if (now >= pg.deadline) { imminent = false; presented = false; wait_cap_ms = 0.0; return 2; }
+    if (pres_seq != pg.seq0) {
+        presented = true;
+        const double left = (pres_at + grace_ms) - now;
+        if (left <= 0.0) { imminent = false; wait_cap_ms = 0.0; return 1; }
+        imminent = true;
+        wait_cap_ms = std::min(left, pg.deadline - now);
+        return 0;
+    }
+    presented = false;
+    if (!working && jobs.empty()) { imminent = false; wait_cap_ms = 0.0; return 1; }
+    const double rem_dl = pg.deadline - now;
+    if (cur_target > 0.0 && cur_target - now <= horizon_ms) {
+        imminent = true;
+        wait_cap_ms = std::min(std::max(0.2, (cur_target + grace_ms) - now), rem_dl);
+        return 0;
+    }
+    imminent = false;
+    wait_cap_ms = rem_dl;
+    return 0;
+}
+void piece_gate_wait(const PieceGate& pg, double max_ms) {
+    if (max_ms <= 0.05) return;
+    std::unique_lock<std::mutex> g(m);
+    if (pres_seq != pg.seq0 || (!working && jobs.empty()) || now_ms() >= pg.deadline) return;
+    hold_cv.wait_for(g, std::chrono::microseconds(long(max_ms * 1000.0)), [&] {
+        return pres_seq != pg.seq0 || (!working && jobs.empty()) || now_ms() >= pg.deadline;
+    });
+}
+// (nr::pe::staged_host_gate: the session's parts hosts on this route; `now` set even when the gate is not open)
+// Whether a run asks for parts (nr::pe::PresentPieces::staged): a present held, unless the staged submission is sure not to
+// put it between them - the frame's deadline (Anti-Latency's s_cur + T + 1.5, fixed) within 1 ms already, or the held
+// present due only at or after it (it would go after all the parts: "past the frame's time"). Then the run stays whole.
+bool parts_possible() {
+    if (!holding()) return false;
+    const bool lim = al::enabled.load(std::memory_order_relaxed);
+    double lT = 0.0, ls = 0.0;
+    if (lim) { std::lock_guard<std::mutex> ga(al::m); lT = al::T; ls = al::s_cur; }   // (al::m before ours, never both)
+    if (!(lim && lT > 0.0 && ls > 0.0)) return true;
+    const double dl = ls + lT + 1.5;
+    if (dl <= now_ms() + 1.0) return false;
+    std::lock_guard<std::mutex> g(m);
+    return !(cur_target > 0.0 && (working || !jobs.empty()) && cur_target >= dl);
+}
+nr::pe::PartsGate parts_gate() {
+    nr::pe::PartsGate gate;
+    gate.now = [] { return now_ms(); };
+    const PieceGate pg = piece_gate_begin();
+    if (!pg.active) return gate;
+    gate.active = true;
+    gate.check = [pg](double grace, double horizon, bool& imminent, bool& presented, double& cap) {
+        return piece_gate_check(pg, grace, horizon, imminent, presented, cap);
+    };
+    gate.wait = [pg](double max_ms) { piece_gate_wait(pg, max_ms); };
+    gate.sleep_until = [](double t) { sleep_until(t); };
+    return gate;
+}
+std::atomic<bool> any{false};
+std::unordered_map<VkSwapchainKHR, VkResult> results;
+std::map<std::pair<VkSwapchainKHR, uint32_t>, VkSemaphore> sems;
+std::vector<std::pair<VkDevice, VkFence>> fences;
+std::map<VkDevice, int> covered;
+struct Retired { VkDevice device; VkSemaphore sem; double at; };
+std::vector<Retired> retired;   // semaphores of a destroyed swap chain: destroyed 2 s later (under m)
+std::map<std::string, uint64_t> unpaced;
+void note(const char* why) {
+    static std::set<std::string> said;
+    if (said.insert(why).second) log("[nr] Even frame pacing (ReShade route): a present not taken: %s", why);
+    ++unpaced[why];
+}
+void drain(VkSwapchainKHR sc, std::unique_lock<std::mutex>& g) {
+    cv.wait(g, [&] {
+        if (working) return false;
+        for (const auto& j : jobs) if (!sc || j->sc == sc) return false;
+        return true;
+    });
+}
+template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_submit(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence f) {
+    submitted(q); QueueHold h(q); return real_submit[I](q, n, s, f);
+}
+template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f) {
+    submitted(q); QueueHold h(q); return real_submit2[I](q, n, s, f);
+}
+template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_submit2_khr(VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f) {
+    submitted(q); QueueHold h(q); return real_submit2_khr[I](q, n, s, f);
+}
+// the game's idle waits: the presents held go first (half a second at most: a caller inside the queue's lock, which the pacer
+// presents under, gets its idle without them)
+void drain_held() {
+    if (!any.load()) return;
+    std::unique_lock<std::mutex> g(m);
+    cv.wait_for(g, std::chrono::milliseconds(500), [] { return !working && jobs.empty(); });
+}
+template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_wait_idle(VkQueue q) { drain_held(); QueueHold h(q); return real_wait_idle[I](q); }
+template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_bind_sparse(VkQueue q, uint32_t n, const VkBindSparseInfo* b, VkFence f) {
+    QueueHold h(q); return real_bind_sparse[I](q, n, b, f);
+}
+template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_device_wait_idle(VkDevice d) {
+    drain_held();
+    QueueHold h(paced_q.load());   // (the queue presents are made on: every queue of the device is idle after it)
+    return real_device_wait_idle[I](d);
+}
+bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkResult* out);
+template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_present(VkQueue q, const VkPresentInfoKHR* p) {
+    VkResult r = VK_SUCCESS;
+    // (not under the queue's lock: take() may wait for the presents it holds, which the pacer presents under that lock)
+    if (!take(q, p, real_present[I], &r)) { QueueHold h(q); r = real_present[I](q, p); }
+    return r;
+}
+std::vector<VkSemaphore> forget(VkSwapchainKHR sc);
+void forget_device(VkDevice device);
+VKAPI_ATTR VkResult VKAPI_CALL hk_create_sc(VkDevice device, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* a,
+                                            VkSwapchainKHR* out) {
+    VkSwapchainCreateInfoKHR c = *ci;
+    // a held present keeps its image up to a frame: two more (pacing asked for when the chain is made), within the surface's
+    const auto h = nr::pe::vkdevice::handles();
+    // (the surface's limit asked of winevulkan with the device watch's physical device - only where that is winevulkan's own
+    // handle: under the Vulkan route's own loader the watch sees the loader's, so there the two come without the limit's
+    // clamp; a chain refused is made again as the game asked, below)
+    static const auto surface_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(reinterpret_cast<void*>(
+        GetProcAddress(icd_winevulkan(), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")));
+    static const bool watch_is_icd = [] {
+        HMODULE v = GetModuleHandleW(L"vulkan-1.dll"), owner = nullptr;
+        const FARPROC f = v ? GetProcAddress(v, "vkEnumeratePhysicalDevices") : nullptr;
+        return f && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(f)), &owner) && owner == icd_winevulkan();
+    }();
+    VkSurfaceCapabilitiesKHR caps{};
+    if (want.load() && h.device == device && h.physical) {
+        if (!watch_is_icd) c.minImageCount += 2;
+        else if (surface_caps && surface_caps(h.physical, ci->surface, &caps) == VK_SUCCESS) {
+            c.minImageCount += 2;
+            if (caps.maxImageCount && c.minImageCount > caps.maxImageCount) c.minImageCount = caps.maxImageCount;
+        }
+    }
+    VkResult r = real_create_sc(device, &c, a, out);
+    if (r != VK_SUCCESS && c.minImageCount != ci->minImageCount) {   // as the game asked, rather than none
+        c = *ci;
+        c.oldSwapchain = VK_NULL_HANDLE;   // (the failed call retired it)
+        r = real_create_sc(device, &c, a, out);
+    }
+    if (r == VK_SUCCESS && out && *out) { std::lock_guard<std::mutex> g(sc_m); swaps[*out] = device; sc_latest = *out; }
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL hk_destroy_sc(VkDevice device, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
+    const std::vector<VkSemaphore> paced = forget(sc);   // (its held presents first)
+    { std::lock_guard<std::mutex> g(sc_m); swaps.erase(sc); if (sc_latest == sc) sc_latest = VK_NULL_HANDLE; }
+    real_destroy_sc(device, sc, a);
+    std::lock_guard<std::mutex> g(m);   // (after the swap chain: its last presents' waits are over 2 s later)
+    for (VkSemaphore s : paced) retired.push_back({device, s, now_ms()});
+}
+VKAPI_ATTR void VKAPI_CALL hk_destroy_device(VkDevice device, const VkAllocationCallbacks* a) {
+    forget_device(device);
+    real_destroy_device(device, a);
+}
+// winevulkan.dll's present / swap-chain / device-destroy calls, once (the add-on's first device: it is loaded by then)
+void install() {
+    if (avail.load() != 0) return;
+    nr::pe::staged_host_possible = &parts_possible;   // (the session's parts hosts on this route: their staged submission)
+    nr::pe::staged_host_gate = &parts_gate;
+    HMODULE m = icd_winevulkan();
+    if (!m || !minhook_start()) {
+        avail = m ? 3 : 2;
+        log("[nr] Even frame pacing (ReShade route): %s", m ? "MinHook could not start: it does not run" : "not available here (no winevulkan.dll: native Windows)");
+        return;
+    }
+    struct E { const char* name; void* detour; void** real; } e[] = {
+        {"vkQueuePresentKHR", reinterpret_cast<void*>(&hk_present<0>), reinterpret_cast<void**>(&real_present[0])},
+        {"vkCreateSwapchainKHR", reinterpret_cast<void*>(&hk_create_sc), reinterpret_cast<void**>(&real_create_sc)},
+        {"vkDestroySwapchainKHR", reinterpret_cast<void*>(&hk_destroy_sc), reinterpret_cast<void**>(&real_destroy_sc)},
+        {"vkDestroyDevice", reinterpret_cast<void*>(&hk_destroy_device), reinterpret_cast<void**>(&real_destroy_device)}};
+    bool ok = true;
+    for (const E& x : e) {
+        void* fn = reinterpret_cast<void*>(GetProcAddress(m, x.name));
+        const MH_STATUS c = fn ? MH_CreateHook(fn, x.detour, x.real) : MH_ERROR_FUNCTION_NOT_FOUND;
+        const MH_STATUS en = c == MH_OK || c == MH_ERROR_ALREADY_CREATED ? MH_EnableHook(fn) : c;
+        if (en != MH_OK) { ok = false; log("[nr] Even frame pacing (ReShade route): %s could not be hooked (%s)", x.name, MH_StatusToString(en)); }
+    }
+    avail = ok ? 1 : 3;
+    if (ok) log("[nr] Even frame pacing (ReShade route): winevulkan.dll's presents followed");
+}
+// `device`'s queue calls with the queue's lock (once a device): 2 every submit / present call it can reach, 1 not all
+int hook_queue_calls(VkDevice device) {
+    HMODULE m = icd_winevulkan();
+    if (!m) return 1;
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(reinterpret_cast<void*>(GetProcAddress(m, "vkGetDeviceProcAddr")));
+    struct Entry { const char* name; void* detour[2]; void** real[2]; bool needed; };
+#define NR_PACE_ENTRY(name, hk, real, needed) \
+    Entry{name, {reinterpret_cast<void*>(&hk<0>), reinterpret_cast<void*>(&hk<1>)}, {reinterpret_cast<void**>(&real[0]), reinterpret_cast<void**>(&real[1])}, needed}
+    const Entry entries[] = {NR_PACE_ENTRY("vkQueueSubmit", hk_submit, real_submit, true),
+                             NR_PACE_ENTRY("vkQueueSubmit2", hk_submit2, real_submit2, true),
+                             NR_PACE_ENTRY("vkQueueSubmit2KHR", hk_submit2_khr, real_submit2_khr, false),
+                             NR_PACE_ENTRY("vkQueueWaitIdle", hk_wait_idle, real_wait_idle, false),
+                             NR_PACE_ENTRY("vkQueuePresentKHR", hk_present, real_present, true),
+                             NR_PACE_ENTRY("vkQueueBindSparse", hk_bind_sparse, real_bind_sparse, false),
+                             NR_PACE_ENTRY("vkDeviceWaitIdle", hk_device_wait_idle, real_device_wait_idle, false)};
+#undef NR_PACE_ENTRY
+    bool covered_all = true;
+    for (const Entry& en : entries) {
+        void* exported = reinterpret_cast<void*>(GetProcAddress(m, en.name));
+        void* asked = gdpa && device ? reinterpret_cast<void*>(gdpa(device, en.name)) : nullptr;
+        void* targets[2] = {exported, asked && asked != exported ? asked : nullptr};
+        bool any_hooked = false, missed = false;
+        for (int i = 0; i < 2; ++i) {
+            if (!targets[i]) continue;
+            const MH_STATUS c = MH_CreateHook(targets[i], en.detour[i], en.real[i]);
+            const MH_STATUS on_ = c == MH_OK || c == MH_ERROR_ALREADY_CREATED ? MH_EnableHook(targets[i]) : c;
+            if (on_ == MH_OK || on_ == MH_ERROR_ENABLED) any_hooked = true;
+            else { missed = true; log("[nr] Even frame pacing (ReShade route): %s (%p) could not be hooked (%s)", en.name, targets[i], MH_StatusToString(on_)); }
+        }
+        if (missed || (en.needed && !any_hooked)) covered_all = false;
+    }
+    return covered_all ? 2 : 1;
+}
+void worker();
+void watcher();
+bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkResult* out) {
+    if (!p) return false;
+    if (!on() && !any.load()) return false;
+    static std::once_flag once;
+    std::call_once(once, [] {   // (started and registered in one step: AddonUninit's shutdown sees them, or stopped them first)
+        std::lock_guard<std::mutex> g(m);
+        if (stop.load()) return;
+        worker_h = start_mod_thread(worker);
+        watcher_h = worker_h ? start_mod_thread(watcher) : nullptr;
+        if (worker_h && !watcher_h) { stop = true; cv.notify_all(); }   // (the worker alone: it ends - nothing is taken)
+    });
+    std::unique_lock<std::mutex> g(m);
+    if (stop.load() || !worker_h || !watcher_h) { if (!stop.load()) note("its threads could not be made"); return false; }
+    const VkSwapchainKHR sc = p->swapchainCount == 1 ? p->pSwapchains[0] : VK_NULL_HANDLE;
+    const auto named = [&](VkSwapchainKHR x) {
+        if (p->pSwapchains) for (uint32_t i = 0; i < p->swapchainCount; ++i) if (p->pSwapchains[i] == x) return true;
+        return false;
+    };
+    bool held = working && named(working_sc);
+    for (const auto& x : jobs) if (!held && named(x->sc)) held = true;
+    if (!on() && !held) return false;
+    VkDevice device = VK_NULL_HANDLE;
+    bool newest = false;
+    {
+        std::lock_guard<std::mutex> sg(sc_m);
+        newest = sc && sc == sc_latest;
+        if (sc && (newest || held)) { const auto it = swaps.find(sc); if (it != swaps.end()) device = it->second; }
+    }
+    const auto straight = [&](const char* why) { note(why); if (held) drain(sc, g); return false; };
+    if (!device) return straight(!sc ? "several swap chains at once" : newest || held ? "a swap chain not seen made" : "not the game's newest swap chain");
+    {
+        auto it = covered.find(device);
+        if (it == covered.end()) {
+            nr::pe::vkdevice::enable_queue_locks();
+            const int c = hook_queue_calls(device);
+            it = covered.emplace(device, c).first;
+            log("[nr] Even frame pacing (ReShade route): the swap chain's device %p: %s", static_cast<void*>(device),
+                c == 2 ? "its queue calls take the lock" : "not every queue call takes the lock: presents not taken");
+        }
+        if (it->second != 2) return straight("not every queue call of the device takes the lock");
+    }
+    if (!p->pImageIndices) return straight("no image index");
+    Job j;
+    j.q = q; j.real = real; j.device = device; j.sc = sc; j.index = p->pImageIndices[0];
+    for (auto* b = static_cast<const VkBaseInStructure*>(p->pNext); b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+            const auto* x = reinterpret_cast<const VkPresentIdKHR*>(b);
+            if (x->swapchainCount == 1 && x->pPresentIds) { j.has_id = true; j.id = x->pPresentIds[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {
+            const auto* x = reinterpret_cast<const VkPresentId2KHR*>(b);
+            if (x->swapchainCount == 1 && x->pPresentIds) { j.has_id2 = true; j.id2 = x->pPresentIds[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
+            const auto* x = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(b);
+            if (x->swapchainCount == 1) { j.has_fi = true; j.fi = x->pFences[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
+            const auto* x = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(b);
+            if (x->swapchainCount == 1) { j.has_mode = true; j.mode = x->pPresentModes[0]; }
+        } else {
+            static std::set<int> said;
+            if (said.insert(int(b->sType)).second) log("[nr] Even frame pacing (ReShade route): a present names structure %d: not taken", int(b->sType));
+            return straight("a present structure not known");
+        }
+    }
+    VkSemaphore& sem = sems[{sc, j.index}];
+    if (!sem) {
+        VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (vkCreateSemaphore(device, &ci, nullptr, &sem) != VK_SUCCESS) { sem = VK_NULL_HANDLE; return straight("no semaphore"); }
+    }
+    j.wait = sem;
+    for (size_t i = 0; i < fences.size(); ++i)
+        if (fences[i].first == device) { j.fence = fences[i].second; fences.erase(fences.begin() + long(i)); break; }
+    if (!j.fence) {
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateFence(device, &fi, nullptr, &j.fence) != VK_SUCCESS) return straight("no fence");
+    } else if (vkResetFences(device, 1, &j.fence) != VK_SUCCESS) { fences.push_back({device, j.fence}); return straight("a fence could not be reset"); }
+    std::vector<VkPipelineStageFlags> stages(p->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = p->waitSemaphoreCount; si.pWaitSemaphores = p->pWaitSemaphores; si.pWaitDstStageMask = stages.data();
+    si.signalSemaphoreCount = 1; si.pSignalSemaphores = &j.wait;
+    VkResult sr;
+    { QueueHold hq(q); sr = (real_submit[0] ? real_submit[0] : vkQueueSubmit)(q, 1, &si, j.fence); }
+    if (sr != VK_SUCCESS) { fences.push_back({device, j.fence}); return straight("the submit failed"); }
+    {   // frame generation: k presents a game frame (the generated ones, then the real one) share its start
+        static uint64_t takes_total = 0, k_frames0 = 0, k_takes0 = 0, base = 0;
+        static uint32_t k = 1;
+        static uint64_t k_epoch = 0;
+        // the frames ended at each present since the window before began (its presents 1..60, this window's 61..120; none
+        // before - a fresh start, a switch, k just changed: this window's 1..60) and the starts waiting when each began;
+        // k_sure: k was measured by a window (not the start's 1, not from before a switch reset the window)
+        static uint32_t k_f[121] = {}, k_n0 = 0;
+        static size_t k_q0 = 0, k_q1 = 0;
+        static bool k_sure = false;
+        if (const uint64_t e = switch_epoch.load(); e != k_epoch) {
+            k_epoch = e; k_frames0 = frames_total.load(); k_takes0 = takes_total; k_q0 = k_q1 = starts.size(); k_n0 = 0;
+            k_sure = false;
+        }
+        static double grp_s = 0.0, grp_a = 0.0;
+        ++takes_total;
+        if (const uint64_t i = takes_total - k_takes0; i <= 60)
+            k_f[k_n0 + i] = (k_n0 ? k_f[k_n0] : 0u) + uint32_t(frames_total.load() - k_frames0);
+        if (takes_total - k_takes0 >= 60) {
+            const uint64_t ft = frames_total.load(), df = ft - k_frames0, dt = takes_total - k_takes0;
+            const uint32_t nk = df ? uint32_t(std::clamp<long>(std::lround(double(dt) / double(df)), 1, 4)) : k;
+            if (nk != k) {
+                // which presents began groups as k and which as nk: k measured - where k changed, in this window or the one
+                // before (a change late in a window leaves its rate at k): the frames ended at each present against k
+                // before that point and nk after it, the closest fit; k not measured - every present as nk (the frames
+                // ended while the game's queue fills are not a k)
+                const uint32_t n = k_n0 + 60;
+                uint32_t at = 0;
+                double best = 1e300;
+                for (uint32_t t = 0; k_sure && t <= n; ++t) {
+                    double err = 0.0;
+                    for (uint32_t i = 1; i <= n; ++i) {
+                        const double d = double(k_f[i]) - (double(std::min(i, t)) / k + double(i > t ? i - t : 0u) / nk);
+                        err += d < 0.0 ? -d : d;
+                    }
+                    if (err < best) { best = err; at = t; }
+                }
+                // the starts still waiting are set to what those groups leave (waiting when the first window began + the
+                // frames ended since - the groups) - the ones taken too early put back, the ones left over dropped; else
+                // the pairing stays off by them
+                const long groups = std::lround(double(at) / k + double(n - at) / nk);
+                const long want = std::clamp<long>(long(k_q0) + long((k_n0 ? k_f[k_n0] : 0u) + df) - groups, 0, 8);
+                const size_t had = starts.size();
+                while (long(starts.size()) > want) starts.pop_front();
+                while (long(starts.size()) < want && !taken.empty()) { starts.push_front(taken.back()); taken.pop_back(); }
+                log("[nr] even frame pacing: %u presents a game frame (was %u, from present %u of %u); game frames waiting for "
+                    "their present %u -> %u", nk, k, unsigned(at), unsigned(n), unsigned(had), unsigned(starts.size()));
+                k = nk; base = takes_total - 1;
+                k_n0 = 0; k_q0 = starts.size();
+            } else {   // this window is the window before for the next
+                if (k_n0) { for (uint32_t i = 1; i <= 60; ++i) k_f[i] = k_f[60 + i] - k_f[60]; k_q0 = k_q1; }
+                k_n0 = 60;
+            }
+            k_sure = true;
+            k_q1 = starts.size();
+            k_frames0 = ft; k_takes0 = takes_total;
+        }
+        const uint32_t jj = uint32_t((takes_total - 1 - base) % k);
+        if (jj == 0) {
+            grp_s = take_start();
+            grp_a = grp_s;
+            std::lock_guard<std::mutex> sg(sub_m);
+            const auto it = std::lower_bound(sub_times.begin(), sub_times.end(), grp_s);
+            if (paced_q.load() == q && it != sub_times.end()) grp_a = *it;
+            if (paced_q.load() != q) { sub_times.clear(); paced_q = q; }
+        }
+        j.s = grp_s; j.a = grp_a; j.gj = jj; j.gk = k;
+        group_k = k;
+    }
+    { auto jp = std::make_shared<Job>(j); jobs.push_back(jp); watch.push_back(jp); any = true; }
+    if (on()) held_at = now_ms();
+    VkResult r = VK_SUCCESS;
+    if (const auto it = results.find(sc); it != results.end()) { r = it->second; results.erase(it); }
+    *out = r;
+    if (p->pResults) p->pResults[0] = r;
+    cv.notify_all();
+    return true;
+}
+std::vector<VkSemaphore> forget(VkSwapchainKHR sc) {
+    std::vector<VkSemaphore> out;
+    std::unique_lock<std::mutex> g(m);
+    drain(sc, g);
+    for (auto it = sems.begin(); it != sems.end();)
+        if (it->first.first == sc) { out.push_back(it->second); it = sems.erase(it); }
+        else ++it;
+    results.erase(sc);
+    return out;
+}
+void forget_device(VkDevice device) {
+    std::unique_lock<std::mutex> g(m);
+    drain(VK_NULL_HANDLE, g);
+    cv.wait_for(g, std::chrono::seconds(6), [&] { for (const auto& w : watch) if (w->device == device) return false; return true; });
+    for (auto it = fences.begin(); it != fences.end();)
+        if (it->first == device) { vkDestroyFence(device, it->second, nullptr); it = fences.erase(it); } else ++it;
+    for (auto it = retired.begin(); it != retired.end();)
+        if (it->device == device) { vkDestroySemaphore(device, it->sem, nullptr); it = retired.erase(it); } else ++it;
+    covered.erase(device);
+    // (a swap chain of it its application did not destroy first: its entries forgotten - its semaphores go with the device)
+    std::set<VkSwapchainKHR> gone;
+    {
+        std::lock_guard<std::mutex> sg(sc_m);
+        for (auto it = swaps.begin(); it != swaps.end();)
+            if (it->second == device) { gone.insert(it->first); if (sc_latest == it->first) sc_latest = VK_NULL_HANDLE; it = swaps.erase(it); }
+            else ++it;
+    }
+    for (auto it = sems.begin(); it != sems.end();) if (gone.count(it->first.first)) it = sems.erase(it); else ++it;
+    for (VkSwapchainKHR sc : gone) results.erase(sc);
+}
+void watcher() {
+    for (;;) {
+        std::shared_ptr<Job> jp;
+        {
+            std::unique_lock<std::mutex> g(m);
+            cv.wait(g, [] { return stop.load() || !watch.empty(); });
+            if (watch.empty()) return;   // (stopped, nothing left to see)
+            jp = watch.front();
+        }
+        const double from = now_ms();
+        VkResult w;
+        do w = vkWaitForFences(jp->device, 1, &jp->fence, VK_TRUE, 1000000000ull); while (w == VK_TIMEOUT && now_ms() - from < 5000.0);
+        const double c = now_ms();
+        {
+            std::lock_guard<std::mutex> g(m);
+            jp->c = c; jp->lost = w != VK_SUCCESS;
+            watch.pop_front();
+            for (auto it = retired.begin(); it != retired.end();)   // (a destroyed swap chain's semaphores, 2 s on)
+                if (c - it->at > 2000.0) { vkDestroySemaphore(it->device, it->sem, nullptr); it = retired.erase(it); } else ++it;
+        }
+        cv.notify_all();
+    }
+}
+void worker() {
+    const size_t W = 16;
+    double D = 0.0, c_prev = 0.0, shown_prev = 0.0, window_from = now_ms(), status_from = now_ms(), s_prev = 0.0, s_per = 0.0;
+    uint64_t stalls = 0, capped = 0; size_t stall_run = 0;
+    std::deque<double> h_busy, h_lat, h_slack, h_per;
+    std::deque<bool> h_end;   // (h_lat's presents: a game frame's last - its entry in h_busy)
+    double grid_prev = 0.0, T = 0.0;
+    std::vector<double> iv, held, lat;
+    nr::pe::frame_latency::Lateness hlp;   // the presents' start -> done for the game's frame latency object
+    double st_hold = 0.0, st_holdx = 0.0;
+    for (;;) {
+        Job j;
+        {
+            std::unique_lock<std::mutex> g(m);
+            cv.wait(g, [] { return stop.load() || !jobs.empty(); });
+            if (jobs.empty()) return;   // (stopped, nothing left to present)
+            std::shared_ptr<Job> jp = jobs.front(); jobs.pop_front(); working = 1; working_sc = jp->sc;
+            cv.wait(g, [&] { return jp->c > 0.0; });
+            j = *jp;
+        }
+        const double c = j.c;
+        const bool pacing = want.load();
+        if (j.gj == 0) {
+            if (s_prev > 0.0 && j.s > s_prev) {
+                h_per.push_back(j.s - s_prev); while (h_per.size() > 16) h_per.pop_front();
+                std::vector<double> x(h_per.begin(), h_per.end());
+                std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end());
+                const double med = x[x.size() / 2];
+                double sum = 0.0; int n = 0;
+                for (double v : h_per) if (!(v > 100.0 && v > 4.0 * med)) { sum += v; ++n; }
+                s_per = n ? sum / double(n) : med;   // (the mean: a cycle of heavy and light frames - its median is one of them)
+            }
+            s_prev = j.s;
+        }
+        double Tcur = T;
+        if (al::enabled.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> g(al::m); if (al::T > 0.0) Tcur = al::T; }
+        const double Teff = s_per > 0.0 ? s_per : Tcur;
+        const double off = j.gk > 1 ? (double(j.gj) - double(j.gk - 1)) * Teff / double(j.gk) : 0.0;
+        const bool group_end = j.gj + 1 == j.gk;
+        const double L = c - (j.s + off), b = c - std::max(c_prev, j.a);
+        al::late_pace = hlp.add(L);
+        if (group_end) c_prev = c;
+        double med = 0.0;
+        if (!h_lat.empty()) { std::vector<double> x(h_lat.begin(), h_lat.end()); std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end()); med = x[x.size() / 2]; }
+        const bool stall = h_lat.size() >= W / 2 && L > 2.0 * med + 5.0;
+        if (stall) { ++stalls; grid_prev = 0.0; if (++stall_run > W / 2) { h_lat.clear(); h_end.clear(); h_busy.clear(); stall_run = 0; } }
+        else {
+            stall_run = 0;
+            if (group_end) { h_busy.push_back(b); while (h_busy.size() > W) h_busy.pop_front(); }
+            h_lat.push_back(L); h_end.push_back(group_end); while (h_lat.size() > W * j.gk) { h_lat.pop_front(); h_end.pop_front(); }
+            if (h_lat.size() == W / 2) {
+                // (the presents that came while the window filled - a fresh start, after a run of stalls - judged by the stall
+                // rule now that it can: the first NR frames (its network built, its pipelines made) left in would set D, every
+                // present after them held as long, and their busy the period)
+                std::vector<double> x(h_lat.begin(), h_lat.end());
+                std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end());
+                const double lim = 2.0 * x[x.size() / 2] + 5.0;
+                size_t ib = 0;   // (h_busy's entry of the next game frame's last present)
+                for (size_t i = 0; i < h_lat.size();) {
+                    const bool e = h_end[i];
+                    if (h_lat[i] > lim) {
+                        ++stalls;
+                        if (e && ib < h_busy.size()) { h_busy.erase(h_busy.begin() + long(ib)); }
+                        h_lat.erase(h_lat.begin() + long(i)); h_end.erase(h_end.begin() + long(i));
+                    } else { if (e) ++ib; ++i; }
+                }
+            }
+        }
+        const bool ready = h_busy.size() >= W && !stall;
+        if (ready) {
+            double A = 0.0, Lx = 0.0;
+            for (double v : h_busy) A += v;
+            A /= double(h_busy.size());
+            for (double v : h_lat) Lx = std::max(Lx, v);
+            const double Dt = Lx + 0.3;
+            D = Dt > D ? Dt : std::max(Dt, D - 0.25 * (D - Dt));
+            const double Tt = A * 1.015 + 0.03;   // (the presents' own busy: Anti-Latency's fence period wins while it is on)
+            T = T <= 0.0 ? Tt : T + std::max(-0.01 * T, std::min(0.01 * T, Tt - T));
+        }
+        double target = c;
+        if (ready && pacing && al::enabled.load(std::memory_order_relaxed)) {   // Anti-Latency on: the starts are even - start + D
+            target = j.s + off + D;
+            if (target > c + D) target = c + D;   // (every frame as late as the NR frame: more than one game frame at times)
+            if (Teff > 0.0 && target > c + Teff) ++capped;
+        } else if (ready && pacing && Teff > 0.0) {   // off: an even grid of the presents themselves (the .asi's rule)
+            const double per = Teff / double(j.gk);
+            double t = grid_prev > 0.0 ? grid_prev + per : c;
+            if (t < c) t = c;
+            h_slack.push_back(t - c); while (h_slack.size() > W * j.gk) h_slack.pop_front();
+            if (h_slack.size() >= W) {
+                double mn = h_slack.front(); for (double v : h_slack) mn = std::min(mn, v);
+                if (mn > 0.5) t = std::max(c, t - std::min(0.1 * per, mn - 0.3));
+            }
+            if (t > c + Teff) { t = c + Teff; ++capped; }
+            target = t;
+        }
+        grid_prev = target;
+        {
+            std::lock_guard<std::mutex> g(m);
+            cur_target = target;
+            cur_period = Teff;
+        }
+        hold_cv.notify_all();
+        if (target > now_ms()) sleep_until(target);
+        VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        VkPresentIdKHR pid{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+        VkSwapchainPresentFenceInfoEXT pfi{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
+        VkSwapchainPresentModeInfoEXT pmi{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT};
+        VkPresentId2KHR pid2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR};
+        const void* chain_next = nullptr;
+        if (j.has_id) { pid.pNext = chain_next; pid.swapchainCount = 1; pid.pPresentIds = &j.id; chain_next = &pid; }
+        if (j.has_fi) { pfi.pNext = chain_next; pfi.swapchainCount = 1; pfi.pFences = &j.fi; chain_next = &pfi; }
+        if (j.has_mode) { pmi.pNext = chain_next; pmi.swapchainCount = 1; pmi.pPresentModes = &j.mode; chain_next = &pmi; }
+        if (j.has_id2) { pid2.pNext = chain_next; pid2.swapchainCount = 1; pid2.pPresentIds = &j.id2; chain_next = &pid2; }
+        info.pNext = chain_next;
+        info.waitSemaphoreCount = 1; info.pWaitSemaphores = &j.wait;
+        info.swapchainCount = 1; info.pSwapchains = &j.sc; info.pImageIndices = &j.index;
+        VkResult r;
+        const double call_from = now_ms();
+        { QueueHold hq(j.q); r = j.real(j.q, &info); }
+        const double shown = now_ms();
+        {
+            std::lock_guard<std::mutex> g(m);
+            ++pres_seq;
+            pres_at = shown;
+            cur_target = 0.0;
+        }
+        hold_cv.notify_all();
+        if (shown_prev > 0.0 && call_from - shown_prev < 1000.0) iv.push_back(call_from - shown_prev);
+        shown_prev = call_from;
+        held.push_back(call_from - c); lat.push_back(call_from - j.s);
+        st_hold = std::max(st_hold, call_from - c); st_holdx = std::max(st_holdx, Teff > 0.0 ? (call_from - c) / Teff : 0.0);
+        std::map<std::string, uint64_t> un;
+        {
+            std::lock_guard<std::mutex> g(m);
+            if (r != VK_SUCCESS) results[j.sc] = r;
+            if (!j.lost) fences.push_back({j.device, j.fence});
+            working = 0;
+            any = !jobs.empty();
+            if (shown - window_from >= 10000.0) un.swap(unpaced);
+        }
+        cv.notify_all();
+        if (shown - status_from >= 500.0) {   // NR Control (al::status): the half second's longest hold
+            hold_ms = pacing ? st_hold : 0.0; hold_frames = pacing ? st_holdx : 0.0; seen_at = shown;
+            st_hold = st_holdx = 0.0; status_from = shown;
+        }
+        if (shown - window_from >= 10000.0 && !iv.empty()) {
+            std::vector<double> a = iv;
+            std::sort(a.begin(), a.end());
+            const auto pct = [&](double qn) { return a[std::min(a.size() - 1, size_t(qn * double(a.size())))]; };
+            double mi = 0.0; for (double v : a) mi += v; mi /= double(a.size());
+            double hm = 0.0, hx = 0.0, lm = 0.0, lx = 0.0;
+            for (double v : held) { hm += v; hx = std::max(hx, v); }
+            for (double v : lat) { lm += v; lx = std::max(lx, v); }
+            hm /= double(held.size()); lm /= double(lat.size());
+            std::string u;
+            for (const auto& [k, v] : un) { char one[120]; std::snprintf(one, sizeof one, "%s%s %llu", u.empty() ? "" : ", ", k.c_str(), (unsigned long long)v); u += one; }
+            log("[nr] Anti-Latency %s, even frame pacing %s (ReShade route, 10 s): %zu presents, %.1f /s, %u a game frame; apart p1 "
+                "%.2f / p50 %.2f / p99 %.2f / max %.2f ms; held after the GPU mean %.2f / max %.2f ms; start -> screen mean %.2f / max "
+                "%.2f ms; period %.2f ms; stalls %llu, held over one frame %llu%s%s", al::enabled.load() ? "on" : "off",
+                pacing ? "on" : "off", held.size(), 1000.0 / mi, j.gk, a.front(), pct(0.5), pct(0.99), a.back(), hm, hx, lm, lx,
+                Teff, (unsigned long long)stalls, (unsigned long long)capped, u.empty() ? "" : "; not taken: ", u.c_str());
+            stalls = capped = 0;
+            iv.clear(); held.clear(); lat.clear();
+            window_from = shown;
+        }
+    }
+}
+// the add-on is unloaded (AddonUninit, outside the loader lock; the hooks go at DLL_PROCESS_DETACH after it): nothing more is
+// taken, what is held is presented, the threads end (bounded, as the watchdog: one that does not keeps the module loaded)
+void shutdown() {
+    want = false;
+    HANDLE a = nullptr, b = nullptr;
+    {
+        std::unique_lock<std::mutex> g(m);
+        stop = true;
+        if (worker_h) cv.wait_for(g, std::chrono::seconds(3), [] { return !working && jobs.empty(); });
+        a = worker_h; b = watcher_h; worker_h = watcher_h = nullptr;
+    }
+    cv.notify_all();
+    bool ended = true;
+    for (HANDLE h : {a, b}) if (h) { ended = WaitForSingleObject(h, 6000) == WAIT_OBJECT_0 && ended; CloseHandle(h); }
+    if (!ended) return;   // (a thread still in a wait on them: left alone, as the module is)
+    // its own objects on the devices still here (alive: one destroyed earlier went through hk_destroy_device while the hooks
+    // were in): the idle fences (signalled, reset) and the present semaphores whose presents are 2 s gone (the watcher's
+    // rule); a present may still wait on the others - they go with their device
+    std::lock_guard<std::mutex> g(m);
+    for (const auto& [d, f] : fences) vkDestroyFence(d, f, nullptr);
+    fences.clear();
+    const double now = now_ms();
+    for (auto it = retired.begin(); it != retired.end();)
+        if (now - it->at > 2000.0) { vkDestroySemaphore(it->device, it->sem, nullptr); it = retired.erase(it); } else ++it;
+}
+// the chain's switch (chain_poll): a layer with unsplit frame reuse and Even frame pacing on
+void configure(bool on_) {
+    const bool was = want.exchange(on_);
+    if (was != on_) {
+        { std::lock_guard<std::mutex> g(m); starts.clear(); taken.clear(); }
+        ++switch_epoch;
+        log("[nr] even frame pacing %s (the ReShade route%s)", on_ ? "on" : "off",
+            avail.load() == 2 ? ": not available here" : avail.load() == 3 ? ": its hooks could not be made" : avail.load() == 0 ? ": from the game's first device" : "");
+    }
+}
+}  // namespace pace
+void pace_status(nr::control_ui::LatencyMenu* out) {
+    if (!pace::want.load()) return;
+    if (pace::avail.load() >= 2) { out->pace_state = pace::avail.load() == 2 ? 4u : 5u; out->fresh = true; return; }   // (not here / its hooks failed)
+    if (al::now_ms() - pace::seen_at.load() > 1500.0) return;
+    out->pace_state = 1u; out->fresh = true;
+    out->hold_ms = float(pace::hold_ms.load()); out->hold_frames = float(pace::hold_frames.load());
+    out->presents = pace::group_k.load();
+}
+void al_switch(bool on) {
+    const bool was = al::enabled.exchange(on);
+    if (was != on) { if (!on) al::off(); log("[nr] Anti-Latency %s (the ReShade route: the limiter at the game's present)", on ? "on" : "off"); }
+}
+// Even frame pacing's switch: a layer (the route without [LayerN]: its one) with unsplit frame reuse and its pacing on
+void pace_switch() {
+    const auto asks = [](bool reuse, uint32_t mode, bool pacing) { return reuse && nr::frame_reuse::mode_whole(mode) && pacing; };
+    bool on = false;
+    if (!layered) on = renodx_on ? asks(config.renodx.values.frame_reuse, config.renodx.values.frame_reuse_mode, config.renodx.values.frame_reuse_pacing)
+                                 : asks(config.frame_reuse, config.frame_reuse_mode, config.frame_reuse_pacing);
+    else for (const AddonLayer& l : layers_now)
+        on |= l.renodx ? asks(l.rdx.values.frame_reuse, l.rdx.values.frame_reuse_mode, l.rdx.values.frame_reuse_pacing)
+                       : asks(l.cfg.frame_reuse, l.cfg.frame_reuse_mode, l.cfg.frame_reuse_pacing);
+    pace::configure(on);
+}
+// ReShade's finish_present: the game's present done - Anti-Latency's fence and wait (the bound effect runtime's swap chain only)
+void on_finish_present(command_queue* queue, swapchain* sc) {
+    if (!queue || !sc) return;
+    const bool pacing = pace::on(), al_on = al::enabled.load(std::memory_order_relaxed);
+    // (with both off: still the game's frame latency object while ours is taken back - al::latency)
+    if (!al_on && !pacing && !al::lat_state.any.load(std::memory_order_relaxed)) return;
+    if (!al_main_presented.exchange(false)) return;   // (another swap chain's present: not the game's main one)
+    if (pacing) pace::after_present();   // (the next frame's start with Anti-Latency off)
+    if (al_on) al::after_present(queue);
+    al::latency(sc, pacing);
+}
+
 void on_reshade_present(effect_runtime* rt) {
     nr::pe::watchdog::beat();   // before the lock: a frame that cannot take it is a stall too
     nr::pe::watchdog::Phase phase("ReShade present");
     std::lock_guard<std::mutex> guard(lock);
     if (rt != bound) return;
+    al_main_presented = true;   // (Anti-Latency: this present is the main swap chain's)
+    pace::frame_end();          // (Even frame pacing: this game frame's start to its present)
     ++presents;
     page_test_present(rt);
     motion_sync(rt);
@@ -4114,7 +5626,102 @@ void on_render_technique(effect_runtime* rt, effect_technique t, command_list* c
 // ReShade calls this before its FreeLibrary of the add-on (addon_manager.cpp unload_addons), outside the loader lock:
 // the stall watcher, which holds this module while it runs, ends here, so the FreeLibrary unloads it as before (and
 // DLL_PROCESS_DETACH takes the vulkan-1 hooks with it, DIRT 5).
-extern "C" __declspec(dllexport) void AddonUninit(HMODULE, HMODULE) { nr::pe::watchdog::stop_and_wait(); }
+extern "C" __declspec(dllexport) void AddonUninit(HMODULE, HMODULE) {
+    // (Even frame pacing's and Anti-Latency's threads end here, outside the loader lock - they run this module's code)
+    pace::shutdown();
+    al::shutdown();
+    nr::pe::watchdog::stop_and_wait();
+}
+
+// ---- FidelityFX frame generation's frame pacing while frame reuse runs (nr_ffx_pacing.hpp) ----------------------------------
+// The game's FSR frame generation through the FidelityFX API: its swap chain contexts (ffxCreateContext), their owners' tuning
+// (ffxConfigure), their end (ffxDestroyContext) - each copy of the libraries hooked when loaded. Set / given back after the
+// game's configure calls (its thread, every frame while frame generation is on; outside the library).
+namespace ffxp {
+namespace fp = nr::pe::ffx_pacing;
+constexpr int kSlots = 4;
+using Create = int32_t (*)(void**, fp::Header*, const void*);
+using Destroy = int32_t (*)(void**, const void*);
+Create real_create[kSlots]{};
+fp::Configure real_configure[kSlots]{};
+Destroy real_destroy[kSlots]{};
+template <int S> int32_t create(void** ctx, fp::Header* desc, const void* alloc) {
+    const int32_t rc = real_create[S](ctx, desc, alloc);
+    if (rc == 0 && ctx && *ctx)
+        for (fp::Header* h = desc; h; h = h->next)
+            if (fp::swapchain_desc(h->type)) { fp::note_swapchain(*ctx, real_configure[S]); break; }
+    return rc;
+}
+template <int S> int32_t configure(void* ctx, const fp::Header* desc) {
+    fp::KeyValue kv{};
+    fp::Tuning t{};
+    if (ctx && fp::on_configure(*static_cast<void**>(ctx), desc, real_configure[S], kv, t)) return fp::forward(real_configure[S], ctx, kv);
+    const int32_t rc = real_configure[S](ctx, desc);
+    if (!fp::t_own) fp::update(nr::frame_reuse::ran_lately() && pace::holding());
+    return rc;
+}
+template <int S> int32_t destroy(void** ctx, const void* alloc) {
+    if (ctx && *ctx) fp::forget(*ctx);
+    return real_destroy[S](ctx, alloc);
+}
+std::mutex hook_m;
+std::set<HMODULE> hooked;
+int used = 0;
+PVOID cookie = nullptr;
+void hook(HMODULE mod) {
+    if (!mod) return;
+    wchar_t path[MAX_PATH] = {};
+    if (!GetModuleFileNameW(mod, path, MAX_PATH)) return;
+    const wchar_t* base = std::wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    if (_wcsicmp(base, L"amd_fidelityfx_dx12.dll") != 0 && _wcsicmp(base, L"amd_fidelityfx_loader_dx12.dll") != 0 &&
+        _wcsicmp(base, L"amd_fidelityfx_framegeneration_dx12.dll") != 0) return;
+    std::lock_guard<std::mutex> g(hook_m);
+    if (!hooked.insert(mod).second || used >= kSlots || !minhook_start()) return;
+    const int s = used++;
+    static void* const cr[kSlots] = {reinterpret_cast<void*>(&create<0>), reinterpret_cast<void*>(&create<1>),
+                                     reinterpret_cast<void*>(&create<2>), reinterpret_cast<void*>(&create<3>)};
+    static void* const cf[kSlots] = {reinterpret_cast<void*>(&configure<0>), reinterpret_cast<void*>(&configure<1>),
+                                     reinterpret_cast<void*>(&configure<2>), reinterpret_cast<void*>(&configure<3>)};
+    static void* const ds[kSlots] = {reinterpret_cast<void*>(&destroy<0>), reinterpret_cast<void*>(&destroy<1>),
+                                     reinterpret_cast<void*>(&destroy<2>), reinterpret_cast<void*>(&destroy<3>)};
+    const auto one = [&](const char* fn, void* detour, void** real) {
+        void* const f = reinterpret_cast<void*>(GetProcAddress(mod, fn));
+        if (!f) return false;
+        MH_STATUS st = MH_CreateHook(f, detour, real);
+        if (st == MH_OK) st = MH_EnableHook(f);
+        return st == MH_OK;
+    };
+    // (configure first: a context made is noted with it)
+    const bool ok = one("ffxConfigure", cf[s], reinterpret_cast<void**>(&real_configure[s])) &&
+                    one("ffxDestroyContext", ds[s], reinterpret_cast<void**>(&real_destroy[s])) &&
+                    one("ffxCreateContext", cr[s], reinterpret_cast<void**>(&real_create[s]));
+    char name[3 * MAX_PATH] = {};
+    WideCharToMultiByte(CP_UTF8, 0, path, -1, name, int(sizeof name), nullptr, nullptr);
+    nr::pe::log("[nr] FidelityFX frame generation: %s %s", name, ok ? "followed (its frame pacing while frame reuse runs)" : "not followed");
+}
+struct LdrUnicode { USHORT length, maximum; PWSTR buffer; };
+struct LdrLoaded { ULONG flags; const LdrUnicode* full_name; const LdrUnicode* base_name; PVOID base; ULONG size; };
+VOID NTAPI loaded(ULONG reason, const LdrLoaded* data, PVOID) {
+    if (reason == 1 && data && data->base) hook(static_cast<HMODULE>(data->base));   // LDR_DLL_NOTIFICATION_REASON_LOADED
+}
+void install() {
+    fp::no_wait = true;   // (NR inside FidelityFX's presents: its wait set aside, not narrowed - nr_ffx_pacing.hpp)
+    for (const wchar_t* n : {L"amd_fidelityfx_dx12.dll", L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_framegeneration_dx12.dll"})
+        hook(GetModuleHandleW(n));
+    using Register = LONG(NTAPI*)(ULONG, VOID(NTAPI*)(ULONG, const LdrLoaded*, PVOID), PVOID, PVOID*);
+    const auto reg = reinterpret_cast<Register>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                                                                       "LdrRegisterDllNotification")));
+    if (reg && reg(0, &loaded, nullptr, &cookie) != 0) cookie = nullptr;
+}
+void uninstall() {   // (before MinHook goes: the hooks go with it)
+    using Unregister = LONG(NTAPI*)(PVOID);
+    const auto unreg = reinterpret_cast<Unregister>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                                                                           "LdrUnregisterDllNotification")));
+    if (cookie && unreg) unreg(cookie);
+    cookie = nullptr;
+}
+}  // namespace ffxp
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -4158,6 +5765,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
                 nr::pe::vkdevice::set_device_callback(on_vulkan_device_created);
             }
         }
+        ffxp::install();
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::create_swapchain>(on_create_swapchain);
         reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
@@ -4166,6 +5774,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_reloaded_effects);
         reshade::register_event<reshade::addon_event::reshade_render_technique>(on_render_technique);
         reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
+        reshade::register_event<reshade::addon_event::finish_present>(on_finish_present);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         // A destroyed command list: our GPU completion record of it goes (nr::gpu::reset) - always (once a list, not a
         // frame's calls); HUD FIX's state of it too.
@@ -4222,6 +5831,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         if (minhook_initialized && !reserved) {
             unhook_d3dcompile();
             if (vk_watch) nr::pe::vkdevice::uninstall();
+            ffxp::uninstall();
             MH_Uninitialize();
             minhook_initialized = false;
             vk_watch = false;
@@ -4238,6 +5848,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(on_reloaded_effects);
         reshade::unregister_event<reshade::addon_event::reshade_render_technique>(on_render_technique);
         reshade::unregister_event<reshade::addon_event::reshade_present>(on_reshade_present);
+        reshade::unregister_event<reshade::addon_event::finish_present>(on_finish_present);
         reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::unregister_event<reshade::addon_event::barrier>(on_cap_barrier);
         reshade::unregister_event<reshade::addon_event::bind_pipeline_states>(on_cap_states);

@@ -149,13 +149,23 @@ bool parse_key(Settings& s, const std::string& raw_key, const std::string& value
                                             "fastinterleavedpasses",
                                             "fastextrapolationpasses", "fastextrapolationhalolimit", "fastextrapolationfine",
                                             "fastfeedbackpasses", "fastfeedbackhalolimit", "fastfeedbackfine",
-                                            "fasthybridpasses", "fasthybridhalolimit", "fasthybridfine", "framereuse"};
+                                            "fasthybridpasses", "fasthybridhalolimit", "fasthybridfine", "framereuse",
+                                            "framereusemode", "framereuseframes", "framereusepacing"};
         for (const char* k : known)
             if (key == k) return true;
         return false;
     }
     if (key == "runbeforesr") return parse_bool(value, &s.run_before_sr);
     if (key == "framereuse") return parse_bool(value, &s.frame_reuse);
+    if (key == "framereusemode") {
+        uint32_t v = 0; if (!parse_uint(value, &v)) return false;
+        s.frame_reuse_mode = std::min(v, 3u); return true;
+    }
+    if (key == "framereuseframes") {
+        uint32_t v = 0; if (!parse_uint(value, &v)) return false;
+        s.frame_reuse_frames = std::clamp(v, 1u, 7u); return true;
+    }
+    if (key == "framereusepacing") return parse_bool(value, &s.frame_reuse_pacing);
     if (key == "passes") return parse_uint(value, &s.passes);
     if (key == "posthistory") {
         if (!parse_float(value, &s.history_strength)) return false;
@@ -536,7 +546,7 @@ struct Stage::Impl {
     // Passes (fast) Interleaved's: [0] il (preset 2; a pipeline per step, specialization constant 0), and preset 1's
     // (0.0.8.4's method): [1] il_pp, [2] il0 with its own pipelines per step; [3] / [4] il / il0 with the Style grade in
     // closed form ([Network] Style Grade Acceleration), made when a frame first grades with it (il_dir: their folder)
-    std::array<FastProgram, 5> il{};
+    std::array<FastProgram, 8> il{};   // ([5] / [6] / [7]: il_carry RGBA16F / RGBA32F / R32F - a dynamic resolution)
     std::array<VkPipeline, 8> il0_steps{};
     std::array<VkPipeline, 8> il_steps{};
     std::array<VkPipeline, 8> il_ga_steps{}, il0_ga_steps{};
@@ -766,6 +776,14 @@ struct Stage::Impl {
 };
 
 namespace {
+// An optional program group that could not be made (its file missing or broken, the driver refusing it): said once a
+// process at its load - which, why, what runs in its place (some were said nowhere, the others only at a frame)
+void optional_missing(uint32_t bit, const char* group, const std::exception& e, const char* instead) {
+    static std::atomic<uint32_t> said{0};
+    if (said.fetch_or(bit) & bit) return;
+    nr::logf("[nr] wilsjo2: %s - its program could not be made (%s): %s", group, e.what(), instead);
+}
+
 // a program partly loaded when a later one of its group failed: none of the group
 void programs_clear(Stage::Impl& m, Mode mode) {
     auto& p = m.programs[mode];
@@ -813,24 +831,28 @@ Stage::Stage(const HostDevice& host, const std::string& shaders) : impl_(std::ma
     // without them that feature does not run (flow_run / the Present conversion say so), plain wilsjo2 does.
     try {   // WorkingScale above 1 (supersampling): without them a layer set so skips its frames
         for (Mode mode : {kOsUp, kOsDown, kOsEasu}) m.load(mode, shaders + "/wilsjo2_os.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 0, "supersampling (WorkingScale above 1)", e, "a layer set so skips its frames");
         for (Mode mode : {kOsUp, kOsDown, kOsEasu}) programs_clear(m, mode);
     }
     try {   // peripheral compression: without them the whole picture
         for (Mode mode : {kSpatialPack, kSpatialUnpack}) m.load(mode, shaders + "/wilsjo2_spatial.spv");
         m.load(kSpatialGuides, shaders + "/wilsjo2_spatial_guides.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 1, "peripheral compression", e, "a layer with it runs NR on the whole picture");
         for (Mode mode : {kSpatialPack, kSpatialUnpack, kSpatialGuides}) programs_clear(m, mode);
     }
     try {   // WhitePointSource 3 (automatic exposure): without it the manual white point
         m.load(kAutoExposure, shaders + "/wilsjo2_autoexposure.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 2, "WhitePointSource automatic", e, "the manual white point runs in its place");
         programs_clear(m, kAutoExposure);
     }
     try {   // the Present placement's finished-picture conversion: without it wilsjo2 does not run at Present
         m.load(kFinishedToLinear, shaders + "/wilsjo2_finished.spv");
         m.load(kFinishedToPq, shaders + "/wilsjo2_finished.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 3, "the finished picture's conversion at the Present", e, "wilsjo2 does not run at the Present");
         for (Mode mode : {kFinishedToLinear, kFinishedToPq}) programs_clear(m, mode);
     }
     try {   // Optional programs: a layer with active Preprocess skips frames when these are unavailable.
@@ -838,12 +860,14 @@ Stage::Stage(const HostDevice& host, const std::string& shaders) : impl_(std::ma
         m.load(kPrepMeter, shaders + "/wilsjo2_prep_meter.spv");
         m.load(kPrepForward, shaders + "/wilsjo2_prep.spv");
         m.load(kPrepBack, shaders + "/wilsjo2_prep.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 4, "[Preprocess]", e, "a layer with it runs NR without it");
         for (Mode mode : {kLight, kPrepMeter, kPrepForward, kPrepBack}) programs_clear(m, mode);
     }
     try {   // Enlargement Classic: optional (without it Classic composes the bilinear pair, as Transfer 0)
         m.load(kClassicUp, shaders + "/wilsjo2_classic.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 5, "Enlargement Classic", e, "Classic composes the bilinear pair, as Transfer 0");
         programs_clear(m, kClassicUp);
     }
     try {   // Passes (fast): optional (without them a fast layer runs its one network pass, and says so)
@@ -854,7 +878,8 @@ Stage::Stage(const HostDevice& host, const std::string& shaders) : impl_(std::ma
                         push[k]);
         m.load(kHalfCopy, shaders + "/wilsjo2_half_copy.spv");
         m.fast_loaded = true;
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 6, "Passes (fast)", e, "a fast layer runs its one network pass");
         m.fast_clear();
         programs_clear(m, kHalfCopy);
     }
@@ -862,28 +887,35 @@ Stage::Stage(const HostDevice& host, const std::string& shaders) : impl_(std::ma
         m.load_program(m.il[0], shaders + "/wilsjo2_il.spv", 96, 0x7Bu, m.il_steps.data());
         m.load_program(m.il[1], shaders + "/wilsjo2_il_pp.spv", 28);
         m.load_program(m.il[2], shaders + "/wilsjo2_il0.spv", 96, 0x3Bu, m.il0_steps.data());
+        m.load_program(m.il[5], shaders + "/wilsjo2_il_carry16f.spv", 48);
+        m.load_program(m.il[6], shaders + "/wilsjo2_il_carry32f.spv", 48);
+        m.load_program(m.il[7], shaders + "/wilsjo2_il_carryr32f.spv", 48);
         m.il_dir = shaders;
         m.il_loaded = m.fast_loaded;
         if (!m.il_loaded) m.il_clear();
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 7, "Passes (fast) Interleaved", e, "an Interleaved layer runs one plain network pass");
         m.il_clear();
     }
     try {   // the .asi's Vulkan copies: optional (without them a copy a transfer cannot make does not happen)
         m.load(kCopy, shaders + "/wilsjo2_copy.spv");
         m.load(kCopyLoad, shaders + "/wilsjo2_copy_load.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 8, "the .asi's Vulkan copies", e, "a copy a transfer cannot make does not happen");
         programs_clear(m, kCopy);
         programs_clear(m, kCopyLoad);
     }
     try {   // NR Control's comparison: optional (without it the comparison is refused, the style runs)
         m.load(kInspect, shaders + "/wilsjo2_inspect.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 9, "NR Control's comparison", e, "the comparison is refused, the style runs");
     }
     try {   // HUD FIX: optional too (without it HUD FIX says it is unavailable)
         m.load(kHudClear, shaders + "/hudfix_clear.spv");
         m.load(kHudCount, shaders + "/hudfix_count.spv");
         m.load(kHudCompose, shaders + "/hudfix_compose.spv");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        optional_missing(1u << 10, "HUD FIX", e, "HUD FIX is unavailable");
     }
 }
 
@@ -941,7 +973,17 @@ void Stage::record(VkCommandBuffer cmd, const Dispatch& d) {
     vkUpdateDescriptorSets(m.device, 6, w, 0, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m.programs[mode].pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m.layout, 0, 1, &set, 0, nullptr);
-    vkCmdPushConstants(cmd, m.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Constants), &d.constants);
+    // (a dynamic resolution) a read slot whose image is larger than its picture: the picture's size (wilsjo2_common.glsl tsizeK)
+    // - the programs that read it (resolve, downsample, meter, OptiScaler's scalers, Enlargement Classic, the comparison); a
+    // slot as large as its picture leaves the caller's words as they are (the light program's Padding[0] is its own)
+    Constants pc = d.constants;
+    const bool sized = mode == kResolve || mode == kDownsample || mode == kMeter || mode == kOsUp || mode == kOsDown ||
+                       mode == kOsEasu || mode == kClassicUp || mode == kInspect;
+    for (uint32_t k = 0; sized && k < 3; ++k) {
+        const Image& im = *reads[k];
+        if (im.extent_w > im.width || im.extent_h > im.height) pc.padding[k] = im.width | (im.height << 16);
+    }
+    vkCmdPushConstants(cmd, m.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Constants), &pc);
     m.prof_mark(s, cmd, mode_name(mode), false);
     // Spec 6.4: 8x8 groups over Width x Height; the meter one group a tile, Width x Height groups.
     if (mode == kMeter) vkCmdDispatch(cmd, d.constants.width, d.constants.height, 1);
@@ -1019,7 +1061,7 @@ void Stage::record_il(VkCommandBuffer cmd, uint32_t program, uint32_t step, cons
         return;
     }
     Impl& m = *impl_;
-    if (!m.il_loaded || program > 4u) throw std::runtime_error("wilsjo2 stage: no Interleaved program");
+    if (!m.il_loaded || program > 7u) throw std::runtime_error("wilsjo2 stage: no Interleaved program");
     if (program >= 3u && !m.il[program].pipeline) {   // (Style Grade Acceleration's, made at its first use)
         try {
             if (program == 3u) m.load_program(m.il[3], m.il_dir + "/wilsjo2_il_ga.spv", 96, 0x7Bu, m.il_ga_steps.data());
@@ -1066,7 +1108,7 @@ void Stage::record_il(VkCommandBuffer cmd, uint32_t program, uint32_t step, cons
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pr.layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, pr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, std::min(bytes, pr.push_bytes), push);
     static const char* const names[] = {"il0", "il1", "il2", "il3", "il4", "il5", "il6", "il7"};
-    const char* name = program == 1u ? "il_pp" : names[std::min(step, 7u)];
+    const char* name = program == 1u ? "il_pp" : program >= 5u ? "il_carry" : names[std::min(step, 7u)];
     m.prof_mark(s, cmd, name, false);
     vkCmdDispatch(cmd, gx, gy, 1);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

@@ -194,6 +194,7 @@ void play_cue(bool on) {
 // Only while one of this process's windows has the focus.
 std::atomic<uint64_t> g_hotkeys_paused_until{0};
 std::atomic<uint64_t> g_nr_toggle_requests{0};
+std::atomic<bool> g_nr_toggle_keyboard{false};   // the last request came from keyboard navigation (the log line)
 
 bool focused() {
     if (GetTickCount64() < g_hotkeys_paused_until.load()) return false;   // NR Control takes a key (pause_hotkeys)
@@ -267,6 +268,12 @@ bool dlssnr_key(Config& c, int& passes, const std::string& key, const std::strin
     }
     else if (key == "fastinterleaveddepthdisocclusion") { if (auto b = parse_bool(value)) c.fast_interleaved_depth_disocclusion = *b; }
     else if (key == "framereuse") { if (auto b = parse_bool(value)) c.frame_reuse = *b; }
+    else if (key == "framereuseframes") c.frame_reuse_frames = uint32_t(number(value, 1, 7, float(c.frame_reuse_frames)));
+    else if (key == "framereusepacing") { if (auto b = parse_bool(value)) c.frame_reuse_pacing = *b; }
+    else if (key == "framereusemode") {   // 0 bidirectional, 1 / 2 unidirectional split / unsplit, 3 bidirectional, unsplit
+        const float n = number(value, 0, 3, float(c.frame_reuse_mode));
+        c.frame_reuse_mode = n >= 2.5f ? 3u : n >= 1.5f ? 2u : n >= .5f ? 1u : 0u;
+    }
     else if (fast_method_key("fast", key, value, c.fast_passes, c.fast_halo_limit, c.fast_fine, false)) {}
     else if (key == "fasteditstrength") c.fast_edit_strength = number(value, 0, 4, c.fast_edit_strength);
     else if (key == "scalingdownscaler") { const int v = nr::parse_integer<int>(value, -1); if (v >= 0 && v <= 7) k.scaling_downscaler = v; }
@@ -600,6 +607,19 @@ void* renodx_field(RenoDXConfig& r, int index) {
         case 118: return &v.fast_interleaved_depth_disocclusion;
         case 119: return &v.pre_history;
         case 120: return &v.post_history;
+        case 121: return &v.spatial;
+        case 122: return &v.spatial_centre[0];
+        case 123: return &v.spatial_centre[1];
+        case 124: return &v.spatial_work[0];
+        case 125: return &v.spatial_work[1];
+        case 126: return &v.spatial_offset[0];
+        case 127: return &v.spatial_offset[1];
+        case 128: return &v.spatial_shift[0];
+        case 129: return &v.spatial_shift[1];
+        case 130: return &v.spatial_upsample;
+        case 131: return &v.frame_reuse_mode;
+        case 132: return &v.frame_reuse_frames;
+        case 133: return &v.frame_reuse_pacing;
         default: return nullptr;
     }
 }
@@ -634,6 +654,9 @@ bool parse_renodx_key(RenoDXConfig& r, const std::string& key, const std::string
     else if (key == "nrpasses") v.passes = renodx_enum(value, d.passes, 1, 30);
     else if (key == "nrunlockpasses") { if (auto b = parse_bool(value)) v.unlock_passes = *b; }
     else if (key == "nrframereuse") { if (auto b = parse_bool(value)) v.frame_reuse = *b; }
+    else if (key == "nrframereusemode") v.frame_reuse_mode = renodx_enum(value, d.frame_reuse_mode, 0, 3);
+    else if (key == "nrframereuseframes") v.frame_reuse_frames = renodx_enum(value, d.frame_reuse_frames, 1, 7);
+    else if (key == "nrframereusepacing") { if (auto b = parse_bool(value)) v.frame_reuse_pacing = *b; }
     else if (key == "nrchainedhistory") { if (auto b = parse_bool(value)) v.chained_history = *b; }
     else if (key == "nrnoiseeveryframe") { if (auto b = parse_bool(value)) v.noise_every_frame = *b; }
     else if (key == "nrprehistory") { if (auto b = parse_bool(value)) v.pre_history = *b; }
@@ -673,6 +696,16 @@ bool parse_renodx_key(RenoDXConfig& r, const std::string& key, const std::string
     else if (key == "nrdetailstability") v.detail_stability = renodx_enum(value, d.detail_stability, 0, 2);
     else if (key == "nrresolutionscale") v.resolution_scale = renodx_float(value, d.resolution_scale, 0.33f, 1.0f);
     else if (key == "nrfollowinputres") { if (auto b = parse_bool(value)) v.follow_input_res = *b; }
+    else if (key == "nrspatialcompression") { if (auto b = parse_bool(value)) v.spatial = *b; }
+    else if (key == "nrspatialcenterx") v.spatial_centre[0] = renodx_float(value, d.spatial_centre[0], 1.0f, 99.0f);
+    else if (key == "nrspatialcentery") v.spatial_centre[1] = renodx_float(value, d.spatial_centre[1], 1.0f, 99.0f);
+    else if (key == "nrspatialworkx") v.spatial_work[0] = renodx_float(value, d.spatial_work[0], 25.0f, 100.0f);
+    else if (key == "nrspatialworky") v.spatial_work[1] = renodx_float(value, d.spatial_work[1], 25.0f, 100.0f);
+    else if (key == "nrspatialoffsetx") v.spatial_offset[0] = renodx_float(value, d.spatial_offset[0], -50.0f, 50.0f);
+    else if (key == "nrspatialoffsety") v.spatial_offset[1] = renodx_float(value, d.spatial_offset[1], -50.0f, 50.0f);
+    else if (key == "nrspatialshiftx") v.spatial_shift[0] = renodx_float(value, d.spatial_shift[0], -50.0f, 50.0f);
+    else if (key == "nrspatialshifty") v.spatial_shift[1] = renodx_float(value, d.spatial_shift[1], -50.0f, 50.0f);
+    else if (key == "nrspatialupsample") v.spatial_upsample = renodx_enum(value, d.spatial_upsample, 0, 1);
     else if (key == "nrlookupsample") v.look_upsample = renodx_enum(value, d.look_upsample, 0, 3);
     else if (key == "nrlookmode") { if (auto b = parse_bool(value)) v.look_mode = *b; }
     else if (key == "nrlookstrength") v.look_strength = renodx_float(value, d.look_strength, 0.0f, 2.0f);
@@ -1099,6 +1132,20 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         "\nNRPresentFgSource = %u\n"
         "; RenoDX Present layers on the OptiScaler route: how the frame generation factor is found. 0 = DLSSG.MultiFrameCount first, else steady timing (default);\n"
         "; 1 = steady timing; 2 = the old timing rule.\n", v.present_frames, v.present_fg_source);
+    std::fprintf(f,
+        "\nNRSpatialCompression = %d\n"
+        "; peripheral compression (as OptiScaler DLSS-NR's SpatialCompression): 1 = the centre of the picture the network sees (NRSpatialCenterX/Y,\n"
+        "; percent of the picture, default 80) keeps its density and the surround is compressed, into NRSpatialWorkX/Y (percent, default 90); faster,\n"
+        "; less NR at the edges; NRSpatialOffsetX/Y move the centre, NRSpatialShiftX/Y share the compression between the sides (percent, default 0).\n"
+        "; 0 = off (default)\n"
+        "NRSpatialCenterX = %.1f\nNRSpatialCenterY = %.1f\nNRSpatialWorkX = %.1f\nNRSpatialWorkY = %.1f\n"
+        "NRSpatialOffsetX = %.1f\nNRSpatialOffsetY = %.1f\nNRSpatialShiftX = %.1f\nNRSpatialShiftY = %.1f\n"
+        "NRSpatialUpsample = %u\n"
+        "; how NR's change is enlarged back from the compressed picture: 0 = edge-aware (default), it stays on its own side of an\n"
+        "; object's edge; 1 = bilinear, spread evenly across edges as the wilsjo2 style does. With compression on it replaces NRLookUpsample\n",
+        v.spatial ? 1 : 0, double(v.spatial_centre[0]), double(v.spatial_centre[1]), double(v.spatial_work[0]),
+        double(v.spatial_work[1]), double(v.spatial_offset[0]), double(v.spatial_offset[1]), double(v.spatial_shift[0]),
+        double(v.spatial_shift[1]), v.spatial_upsample);
 }
 
 // [wilsjo2] (the OptiScaler route's wilsjo2 style, nr_wilsjo2.hpp Settings): every key at auto, the default.
@@ -1246,6 +1293,7 @@ bool NrToggle::frame(const RenoDXConfig& file) {
         if (down && !down_ && focused()) {
             override_ = !(have_override_ ? override_ : file_on_);
             have_override_ = true;
+            by_ = "NRToggleKey";
         }
         down_ = down;
     }
@@ -1256,13 +1304,14 @@ bool NrToggle::frame(const RenoDXConfig& file) {
         if ((requests - requests_) % 2) {
             override_ = !(have_override_ ? override_ : file_on_);
             have_override_ = true;
+            by_ = g_nr_toggle_keyboard.load() ? "NR Control's switch, keyboard" : "NR Control's switch, mouse";
         }
         requests_ = requests;
     }
     const bool on = have_override_ ? override_ : file_on_;
     if (logged_ && on != last_)
-        nr::pe::events::note(nr::pe::events::kSettings, "RenoDX-style option: NR %s%s", on ? "on" : "off",
-                             have_override_ ? " (NRToggleKey)" : " ([RenoDX] NeuralUplift)");
+        nr::pe::events::note(nr::pe::events::kSettings, "RenoDX-style option: NR %s (%s)", on ? "on" : "off",
+                             have_override_ ? by_ : "[RenoDX] NeuralUplift");
     logged_ = true;
     last_ = on;
     return on;
@@ -1376,6 +1425,9 @@ bool read_chain(const std::string& path, ChainConfig& out) {
                 if (auto b = parse_bool(value)) c.hud.show_mask = *b;
             }
         }
+    if (const auto* r = section("antilatency"))
+        for (const auto& [key, value] : *r)
+            if (lower(key) == "enabled") { if (auto b = parse_bool(value)) c.anti_latency.enabled = *b; }
     for (const auto& s : sections) {
         if (s.first.size() < 6 || s.first.compare(0, 5, "layer") != 0) continue;
         const std::string digits = s.first.substr(5);
@@ -1494,7 +1546,7 @@ std::atomic<uint64_t> g_config_epoch{0};
 }  // namespace
 void touch_config() { g_config_epoch.fetch_add(1); }
 
-void request_nr_toggle() { g_nr_toggle_requests.fetch_add(1); }
+void request_nr_toggle(bool keyboard) { g_nr_toggle_keyboard.store(keyboard); g_nr_toggle_requests.fetch_add(1); }
 bool parse_key(const std::string& text, int* vk, int* mods) { return parse_hotkey(text, *vk, *mods); }
 void pause_hotkeys(uint32_t ms) { g_hotkeys_paused_until.store(GetTickCount64() + ms); }
 
@@ -1928,7 +1980,10 @@ void configure_network(const std::string& folder) {
     static std::once_flag once;
     std::call_once(once, [&] {
         const std::string root = folder.empty() ? std::string(".") : folder;
-        const std::string data = root + "\\dlssnr-amd", bundle = data + "\\aco";
+        // The bundle holds each architecture's network in its own folder (aco\rdna4, aco\rdna3); the process starts on
+        // RDNA4's, and an RDNA3 device switches it to RDNA3's (nr::binary::use_rdna3).
+        const std::string data = root + "\\dlssnr-amd",
+                          bundle = data + "\\aco\\" + nr::arch::aco_folder(nr::arch::GpuArch::rdna4);
         if (nr::u8::attributes((bundle + "\\records").c_str()) == INVALID_FILE_ATTRIBUTES ||
             nr::u8::attributes((bundle + "\\shaders").c_str()) == INVALID_FILE_ATTRIBUTES) {
             log("[nr] ACO Mode: %s has no ACO network (records\\, shaders\\): the driver's compiler is used", bundle.c_str());

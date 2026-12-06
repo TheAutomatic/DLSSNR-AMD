@@ -62,6 +62,8 @@ namespace look {
 constexpr uint32_t kFlagBands = 1u << 0, kFlagTemporal = 1u << 1, kFlagMotion = 1u << 2,
                    kFlagTemporalDetail = 1u << 3, kFlagTransport = 1u << 4, kFlagRefLinear = 1u << 5,
                    kFlagHistoryValid = 1u << 6, kFlagRangeConfidence = 1u << 7;
+// (ours, the _fov kernels' transport: NRSpatialUpsample bilinear on the packed grid - no guide)
+constexpr uint32_t kFlagFovBilinear = 1u << 16;
 constexpr float kHistoryMaxGapSeconds = 0.25f;
 constexpr uint32_t kUpsampleAuto = 0, kUpsampleEdgeAware = 1, kUpsampleClassic = 2, kUpsampleAreaInput = 3;
 constexpr float kAreaEncode = 1.f;
@@ -553,12 +555,17 @@ struct Stage::Impl {
              kResolveCommit6Up,   // look_upsample + v6_resolve_commit (HDR, the same; nr_renodx.cpp's)
              kDebug,
              // the aux root signature (Passes (fast), Preprocess, the plumbing)
-             kStFbIn, kStPrep, kStBox, kStApply, kPrep, kTexToBuf, kBufToTex, kCopyOut, kToMotion, kToDepth,
+             kStFbIn, kStPrep, kStBox, kStApply, kPrep,
+             kFovGuides,   // NRSpatialCompression: the game's motion vectors and depth on the packed grid (GLSL)
+             kTexToBuf, kBufToTex, kCopyOut, kToMotion, kToDepth,
              kSdrEncodeLin, kSdrDecodeLin,
              kCount };
     bool codec_sig(P p) const { return p <= kDebug; }
     ID3D12RootSignature* rs_outer = nullptr;
     d3d12_outer::OuterKernel kernels[kCount]{};
+    // NRSpatialCompression's builds (renodx/<key>_fov): the packed layout's 96 bytes at this offset of the push block,
+    // after the kernel's own (0: not one) - nr_renodx.cpp's Program::fov_at
+    uint32_t fov_at[kCount]{};
     d3d12_outer::OuterHeapPool outer_pool;
     ID3D12Resource* zero_upload = nullptr;   // 512-byte zeroed UPLOAD buffer for CopyBufferRegion / CopyTextureRegion clears
     nr::gpu::Ticket current_ticket;
@@ -573,6 +580,8 @@ struct Stage::Impl {
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     };
     Tex original, proxy, neural, look_out, decoded, decoded_alt, block_mean, up_proxy, up_neural, motion;
+    // NRSpatialCompression: the game's motion vectors (normalised units of the packed grid) and depth on the packed grid
+    Tex fov_motion, fov_depth;
     Tex band_a, band_b, band_max_a, band_max_b;
     Tex prep_keep;              // Preprocess's (SDR): the network's input kept apart, or P
     ID3D12Resource* trace = nullptr;      // the look programs' trace slot, never read
@@ -594,7 +603,13 @@ struct Stage::Impl {
     Preprocess prep_last{};
     int64_t prep_metered_ns = 0;
     bool area_input = false, area_known = false, history_reset = false, recreate = false;
-    struct History { uint32_t written = 0; bool valid = false, whole_edit = false; int64_t last_ns = 0; };
+    // (w / h: the NR size it was written at - read through it at another, look_compose's Padding)
+    struct History { uint32_t written = 0; bool valid = false, whole_edit = false; int64_t last_ns = 0; uint32_t w = 0, h = 0; };
+    // (a dynamic resolution) the extents every image / buffer of the stage is made at (Config::cap_*); cfg's are this frame's
+    uint32_t capW = 0, capH = 0, capNW = 0, capNH = 0;
+    uint32_t st_lw = 0, st_lh = 0, il_lw = 0, il_lh = 0;   // (the logical NR size Passes (fast) / Interleaved hold; another: carried)
+    uint64_t il_carried = 0, st_carried = 0;
+    d3d12_outer::OuterKernel carry_k[3];   // renodx/il_carry16f / 32f / r32f, made the first time a size moves
     struct PassLook { ID3D12Resource* history[2] = {}; History hist; };
     std::vector<PassLook> looks;
     uint32_t logged_passes = 1;
@@ -848,7 +863,7 @@ struct Stage::Impl {
             return;
         }
 
-        const bool glsl = (p == kPrepEncode) || (p >= kDebug && p <= kPrep);
+        const bool glsl = (p == kPrepEncode) || (p >= kDebug && p <= kPrep) || p == kFovGuides;
         const bool aux_hlsl = p >= kTexToBuf;
         const uint32_t uav_shift = glsl ? 0u : (aux_hlsl ? 8u : 6u);
         const UINT n_srv = codec_sig(p) ? 6u : 8u;
@@ -870,7 +885,14 @@ struct Stage::Impl {
                 else s.write_uav_tex(device, ob, uav[j].res, uav[j].fmt, 0);
             }
         }
-        s.write_push(push, dwords * 4u, &k);
+        if (fov_at[p]) {   // NRSpatialCompression: the kernel's own constants, then the packed layout
+            uint8_t with[d3d12_outer::kMaxPushBytes] = {};
+            std::memcpy(with, push, (std::min)(dwords * 4u, fov_at[p]));
+            std::memcpy(with + fov_at[p], cfg.spatial.fov, sizeof cfg.spatial.fov);
+            s.write_push(with, fov_at[p] + uint32_t(sizeof cfg.spatial.fov), &k);
+        } else {
+            s.write_push(push, dwords * 4u, &k);
+        }
         s.dispatch(cmd, rs_outer, k, gx, gy, 1u, !rs_outer_bound_);
         rs_outer_bound_ = true;
         cmd_touched_ = true;
@@ -893,6 +915,96 @@ struct Stage::Impl {
                (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
     }
 
+    // run_look's images for this frame (N', the bands when wanted, each pass's history when the look is temporal), made
+    // with the frame's other surfaces before its first command. False: one could not be made (dropped again).
+    bool look_unmade_logged = false;
+    bool ensure_look(uint32_t passes, const look::Settings& ls) {
+        const uint32_t NW = capNW, NH = capNH;   // (made at the capacity)
+        std::string why;
+        if (!look_out.res) {
+            look_out = make_placed_tex(alias_heap_b, NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            look_out_aliased = look_out.res != nullptr;
+            if (!look_out.res) look_out = make_tex(NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+            if (!look_out.res) return false;
+        }
+        if (look::bands_wanted(ls) && !band_a.res) {
+            const uint32_t bw = (NW + 1) / 2, bh = (NH + 1) / 2;
+            band_a = make_tex(bw, bh, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &why);
+            band_b = make_tex(bw, bh, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &why);
+            band_max_a = make_tex(bw, bh, DXGI_FORMAT_R32G32_FLOAT, true, &why);
+            band_max_b = make_tex(bw, bh, DXGI_FORMAT_R32G32_FLOAT, true, &why);
+            if (!band_a.res || !band_b.res || !band_max_a.res || !band_max_b.res) {
+                for (Tex* t : {&band_a, &band_b, &band_max_a, &band_max_b}) drop(*t);
+                return false;
+            }
+        }
+        if (ls.stabilize != 0) {
+            for (uint32_t k = 0; k < passes && k < looks.size(); ++k) {
+                PassLook& pl = looks[k];
+                if (pl.history[0]) continue;
+                pl.history[0] = make_buffer(uint64_t(NW) * NH * 12, nullptr);
+                pl.history[1] = make_buffer(uint64_t(NW) * NH * 12, nullptr);
+                if (!pl.history[0] || !pl.history[1]) {
+                    drop_buf(pl.history[0]); drop_buf(pl.history[1]);
+                    pl.history[0] = pl.history[1] = nullptr;
+                    return false;
+                }
+                pl.hist = {};
+            }
+        }
+        return true;
+    }
+    // NRMVecScaleX / Y as the stage applies them: with NRSpatialCompression the frame's vectors are the packed ones,
+    // made with the scale applied (fov_guides) - 1 then
+    float mvec(int a) const { return cfg.spatial.active ? 1.f : a ? settings.mvec_scale_y : settings.mvec_scale_x; }
+    // NRSpatialCompression: the game's motion vectors and depth on the packed grid (renodx_fov_guides: per network pixel
+    // the game's texel under its centre, nearest; the vectors as the packed displacement in normalised packed units),
+    // into fov_motion / fov_depth, the frame's guides from then on. A depth the passthrough cannot view is not read (the
+    // network then goes without it, as it does without compression: to_depth reads the same views).
+    void fov_guides(ID3D12GraphicsCommandList* cmd, const Frame& f) {
+        const uint32_t W = cfg.width, H = cfg.height, NW = cfg.nr_width, NH = cfg.nr_height;
+        uint32_t mrect[4] = {}, drect[4] = {};
+        View srv[8] = {};
+        bool mv = false, dp = false;
+        if (f.motion && f.motion_w && f.motion_h) {
+            const D3D12_RESOURCE_DESC md = f.motion->GetDesc();
+            mrect[0] = std::min(f.motion_x, uint32_t(md.Width)); mrect[1] = std::min(f.motion_y, uint32_t(md.Height));
+            mrect[2] = std::min(f.motion_w, uint32_t(md.Width) - mrect[0]); mrect[3] = std::min(f.motion_h, uint32_t(md.Height) - mrect[1]);
+            mv = mrect[2] && mrect[3];
+            if (mv) { srv[1].res = f.motion; srv[1].fmt = srv_format_of(md.Format); srv[1].write = false; }
+        }
+        if (f.depth) {
+            const D3D12_RESOURCE_DESC dd = f.depth->GetDesc();
+            const DXGI_FORMAT df = depth_srv_format_of(dd.Format);
+            if (df != DXGI_FORMAT_UNKNOWN) {
+                if (f.depth_x >= dd.Width || f.depth_y >= dd.Height) {
+                    drect[2] = uint32_t(dd.Width); drect[3] = dd.Height;
+                } else {
+                    const uint32_t max_w = uint32_t(dd.Width) - f.depth_x, max_h = uint32_t(dd.Height) - f.depth_y;
+                    drect[0] = f.depth_x; drect[1] = f.depth_y;
+                    drect[2] = f.depth_w ? std::min(f.depth_w, max_w) : max_w;
+                    drect[3] = f.depth_h ? std::min(f.depth_h, max_h) : max_h;
+                }
+                dp = drect[2] && drect[3];
+                if (dp) { srv[0].res = f.depth; srv[0].fmt = df; srv[0].write = false; }
+            }
+        }
+        struct {
+            uint32_t size[2], frame[2], depth_rect[4], motion_rect[4];
+            float motion_scale[2];
+            uint32_t flags, pad;
+        } push{{NW, NH}, {W, H}, {drect[0], drect[1], drect[2], drect[3]}, {mrect[0], mrect[1], mrect[2], mrect[3]},
+               {f.motion_scale_x * settings.mvec_scale_x, f.motion_scale_y * settings.mvec_scale_y},
+               (dp ? 1u : 0u) | (mv ? 2u : 0u), 0u};
+        static_assert(sizeof push == 64, "renodx_fov_guides.comp's push block before the layout");
+        if (!mv && !dp) return;
+        View uav[14] = {};
+        uav[2] = tv(fov_motion, true);
+        uav[3] = tv(fov_depth, true);
+        dispatch(cmd, kFovGuides, srv, uav, &push, sizeof push / 4, (NW + 7) / 8, (NH + 7) / 8);
+        if (mv) ensure(cmd, f.motion, f.motion_state);
+        if (dp) ensure(cmd, f.depth, f.depth_state);
+    }
     bool build(std::string* why);
     void run_look(ID3D12GraphicsCommandList* cmd, uint32_t pass, Tex& ref, const look::Settings& ls, bool motion_copied,
                   const Frame& fr, bool reset, bool& shaped, bool& transport, bool up_fused);
@@ -901,7 +1013,7 @@ struct Stage::Impl {
 
     // Passes (fast)'s workset (nr_renodx.cpp's ensure_st, the images only - the programs are built at start).
     bool ensure_st(std::string* why) {
-        const uint32_t nw = cfg.nr_width, nh = cfg.nr_height;
+        const uint32_t nw = capNW, nh = capNH;   // (made at the capacity; a new logical size restarts the history)
         const uint32_t lw = (nw + 3) / 4, lh = (nh + 3) / 4;
         if (st_fineh.res && (st_fineh.w != nw || st_fineh.h != nh)) {
             for (Tex* t : {&st_fineh, &st_fbadd, &st_d0, &st_d1, &st_t0, &st_t1, &st_g0, &st_g1, &st_f0[0], &st_f0[1],
@@ -924,7 +1036,7 @@ struct Stage::Impl {
         return true;
     }
     bool ensure_st_feedback(std::string* why) {
-        const uint32_t nw = cfg.nr_width, nh = cfg.nr_height;
+        const uint32_t nw = capNW, nh = capNH;   // (made at the capacity)
         const uint32_t lw = (nw + 3) / 4, lh = (nh + 3) / 4;
         if (st_fbadd.res) return true;
         st_fbadd = make_tex(nw, nh, DXGI_FORMAT_R16G16B16A16_FLOAT, true, why);
@@ -1069,6 +1181,25 @@ struct Stage::Impl {
         }
         return true;
     }
+    // (a dynamic resolution) `src` (last frame's state at sw x sh) into `dst` at dw x dh; which: 0 RGBA16F, 1 RGBA32F, 2 R32F;
+    // sx / dx: the side-by-side layout's second region
+    void il_carry(ID3D12GraphicsCommandList* cmd, uint32_t which, Tex& src, uint32_t sw, uint32_t sh, Tex& dst, uint32_t dw,
+                  uint32_t dh, bool nearest = false, uint32_t sx = 0, uint32_t dx = 0) {
+        static const char* const names[3] = {"renodx/il_carry16f", "renodx/il_carry32f", "renodx/il_carryr32f"};
+        if (!carry_k[which].pso) {
+            std::string why;
+            auto arch = d3d12_outer::shared_archive(&why);
+            if (!arch || !arch->build_kernel(device, names[which], &carry_k[which], &why)) {
+                record_ok_ = false;
+                nr::pe::log("[nr] RenoDX stage (D3D12): the state carry into a new size could not be made: %s", why.c_str());
+                return;
+            }
+        }
+        struct { uint32_t src_size[2], dst_size[2], src_base[2], dst_base[2], nearest, pad[3]; } pc{
+            {sw, sh}, {dw, dh}, {sx, 0}, {dx, 0}, nearest ? 1u : 0u, {0, 0, 0}};
+        dispatch_il(cmd, carry_k[which], {{0, src.res, srv_format_of(src.format), false}, {1, dst.res, dst.format, true}},
+                    &pc, sizeof pc / 4, (dw + 15) / 16, (dh + 15) / 16);
+    }
     void dispatch_il(ID3D12GraphicsCommandList* cmd, const d3d12_outer::OuterKernel& k,
                      const std::vector<d3d12_il::Bind>& binds, const void* push, uint32_t dwords,
                      uint32_t gx, uint32_t gy, bool barrier = true) {
@@ -1128,7 +1259,7 @@ struct Stage::Impl {
                  uint32_t dbase[2], dgrid[2]; uint32_t styles; float pad0; float inten[4]; } ip{
             {NW, NH}, {motion_direct ? m_rx : 0u, motion_direct ? m_ry : 0u},
             {motion_direct ? m_rw : f.motion_w, motion_direct ? m_rh : f.motion_h},
-            {f.motion_scale_x * s.mvec_scale_x * float(NW), f.motion_scale_y * s.mvec_scale_y * float(NH)}, 0u, 0u, n, 0u,
+            {f.motion_scale_x * mvec(0) * float(NW), f.motion_scale_y * mvec(1) * float(NH)}, 0u, 0u, n, 0u,
             0.02f, 0.06f, {f.depth_x, f.depth_y}, {dw, dh}, 0u, 0.f, {1.f, 1.f, 1.f, 1.f}};
         static_assert(sizeof ip == 96, "il's push block");
         // Each pass's Intensity and Style (pass_controls); not plain: the slots' networks run plain and il composes
@@ -1314,12 +1445,40 @@ bool Stage::Impl::build(std::string* why) {
         {kResolveCommit6Lin, "renodx/v6_resolve_commit_lin"},
         {kPrepEncode, "renodx/renodx_prep_encode"},
     };
+    // NRSpatialCompression: the kernels that map between the frame and the network's grid as their _fov builds
+    // (nr_renodx.cpp load_fov), the layout at these offsets of their push blocks
+    const auto fov_offset = [](P p) -> uint32_t {
+        switch (p) {
+            case kEncodeL: case kReduceLU: case kDecodeReduceL: case kDecodeUpL: return 80;
+            case kEncode6: case kReduce6U: case kResolveCommit6Up: return 112;
+            case kReduce6UPrep: return 128;
+            case kCompose: case kUpsample: return 144;
+            case kDebug: return 32;
+            case kPrepEncode: return 16;
+            default: return 0;
+        }
+    };
+    const auto build_one = [&](P p, const char* key, std::string* w) {
+        const uint32_t at = cfg.spatial.active ? fov_offset(p) : 0u;
+        fov_at[p] = at;
+        return arch->build_kernel(device, at ? std::string(key) + "_fov" : std::string(key), &kernels[p], w);
+    };
     for (const Entry& e : common) {
-        if (!arch->build_kernel(device, e.key, &kernels[e.p], why)) return false;
+        if (!build_one(e.p, e.key, why)) return false;
     }
     if (hdr) {
         for (const Entry& e : hdr_only) {
-            if (!arch->build_kernel(device, e.key, &kernels[e.p], why)) return false;
+            if (!build_one(e.p, e.key, why)) return false;
+        }
+    }
+    if (cfg.spatial.active) {
+        if (!arch->build_kernel(device, "renodx/renodx_fov_guides", &kernels[kFovGuides], why)) return false;
+        fov_at[kFovGuides] = 64;
+        fov_motion = make_tex(capNW, capNH, DXGI_FORMAT_R32G32_FLOAT, true, why);
+        fov_depth = make_tex(capNW, capNH, DXGI_FORMAT_R32_FLOAT, true, why);
+        if (!fov_motion.res || !fov_depth.res) {
+            *why = "renodx: the peripheral compression's guide textures could not be made";
+            return false;
         }
     }
     // The transport folded into the decode / the last resolve (nr_renodx.cpp's; NR_RDX_UP_FUSED=0: apart). Optional:
@@ -1329,7 +1488,7 @@ bool Stage::Impl::build(std::string* why) {
         std::string up_why;
         const Entry up = hdr ? Entry{kResolveCommit6Up, "renodx/v6_resolve_commit_up"}
                              : Entry{kDecodeUpL, "renodx/legacy_decode_up"};
-        if (!arch->build_kernel(device, up.key, &kernels[up.p], &up_why)) {
+        if (!build_one(up.p, up.key, &up_why)) {
             nr::pe::log("[nr] RenoDX stage (D3D12): %s not made (%s); the transport runs apart", up.key, up_why.c_str());
         }
     }
@@ -1369,8 +1528,8 @@ bool Stage::Impl::build(std::string* why) {
     const DXGI_FORMAT frame = cfg.frame_format;
     decoded_storage = typed_uav(frame);
     decoded_load = typed_uav_load(frame);
-    if (!decoded_storage) decoded = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, why);
-    block_mean = make_tex((W + 31) / 32, (H + 31) / 32, DXGI_FORMAT_R32G32B32A32_FLOAT, true, why);
+    if (!decoded_storage) decoded = make_tex(capW, capH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, why);
+    block_mean = make_tex((capW + 31) / 32, (capH + 31) / 32, DXGI_FORMAT_R32G32B32A32_FLOAT, true, why);
     // (proxy / neural: made on demand when a path other than fast_lin runs; P_up / N'_up: record())
     if ((!decoded_storage && !decoded.res) || !block_mean.res) {
         *why = "renodx: a stage texture could not be made";
@@ -1380,10 +1539,10 @@ bool Stage::Impl::build(std::string* why) {
     heap_alias_ok = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof opts)) &&
                     opts.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2;
     trace = make_buffer(16 * 1024, why);
-    const uint64_t lin_bytes = uint64_t(lin_pitch(NW, 8)) * NH * 8;
-    if (!make_alias_pair_heap(lin_bytes, NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, &alias_heap_a, &lin_proxy))
+    const uint64_t lin_bytes = uint64_t(lin_pitch(capNW, 8)) * capNH * 8;   // (at the capacity)
+    if (!make_alias_pair_heap(lin_bytes, capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT, &alias_heap_a, &lin_proxy))
         lin_proxy = make_buffer(lin_bytes, why);
-    if (!make_alias_pair_heap(lin_bytes, NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, &alias_heap_b, &lin_neural))
+    if (!make_alias_pair_heap(lin_bytes, capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT, &alias_heap_b, &lin_neural))
         lin_neural = make_buffer(lin_bytes, why);
     lin_mv = make_buffer(256, why);
     lin_depth = make_buffer(256, why);
@@ -1399,6 +1558,8 @@ bool Stage::Impl::build(std::string* why) {
             return false;
         }
     }
+    if (capW != W || capH != H || capNW != NW || capNH != NH)
+        nr::pe::log("[nr] RenoDX stage (D3D12): made for sizes up to %ux%u (network %ux%u)", capW, capH, capNW, capNH);
     nr::pe::log("[nr] RenoDX stage (D3D12): %ux%u (network %ux%u), frame format %u%s", W, H, NW, NH,
                 unsigned(frame), decoded_storage ? "" : ", result through RGBA16F");
     return true;
@@ -1410,8 +1571,16 @@ void Stage::Impl::run_look(ID3D12GraphicsCommandList* cmd, uint32_t pass, Tex& r
                            bool motion_copied, const Frame& fr, bool reset, bool& shaped_out, bool& transport_out,
                            bool up_fused) {
     const uint32_t W = cfg.width, H = cfg.height, NW = cfg.nr_width, NH = cfg.nr_height;
-    transport_out = (NW < W || NH < H) && look::transport_wanted(ls, NW, NH, W, H);
+    // (NRSpatialCompression: the packed grid always, NRSpatialUpsample bilinear - kFlagFovBilinear below; a look surface
+    // that cannot be made fails the frame there: the network's own answer is on the packed grid)
+    transport_out = cfg.spatial.active || ((NW < W || NH < H) && look::transport_wanted(ls, NW, NH, W, H));
     shaped_out = look::dispatched(ls, transport_out);
+    const auto look_failed = [&] {
+        if (!cfg.spatial.active) return false;
+        record_ok_ = false;
+        nr::pe::log("[nr] RenoDX stage (D3D12): peripheral compression: the look's surfaces could not be made; NR skips the frame");
+        return true;
+    };
     PassLook& pl = looks[pass];
     const bool temporal = shaped_out && ls.stabilize != 0;
     if (!temporal) {
@@ -1421,13 +1590,13 @@ void Stage::Impl::run_look(ID3D12GraphicsCommandList* cmd, uint32_t pass, Tex& r
     if (!shaped_out) return;
     if (!look_out.res) {
         std::string why;
-        look_out = make_placed_tex(alias_heap_b, NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        look_out = make_placed_tex(alias_heap_b, capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT);
         look_out_aliased = look_out.res != nullptr;
-        if (!look_out.res) look_out = make_tex(NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
-        if (!look_out.res) { shaped_out = false; transport_out = false; return; }
+        if (!look_out.res) look_out = make_tex(capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+        if (!look_out.res) { look_failed(); shaped_out = false; transport_out = false; return; }
     }
     if (look::bands_wanted(ls) && !band_a.res) {
-        const uint32_t bw = (NW + 1) / 2, bh = (NH + 1) / 2;
+        const uint32_t bw = (capNW + 1) / 2, bh = (capNH + 1) / 2;
         std::string why;
         band_a = make_tex(bw, bh, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &why);
         band_b = make_tex(bw, bh, DXGI_FORMAT_R32G32B32A32_FLOAT, true, &why);
@@ -1435,16 +1604,18 @@ void Stage::Impl::run_look(ID3D12GraphicsCommandList* cmd, uint32_t pass, Tex& r
         band_max_b = make_tex(bw, bh, DXGI_FORMAT_R32G32_FLOAT, true, &why);
         if (!band_a.res || !band_b.res || !band_max_a.res || !band_max_b.res) {
             for (Tex* t : {&band_a, &band_b, &band_max_a, &band_max_b}) drop(*t);
+            look_failed();
             shaped_out = transport_out = false;   // the caller then resolves the network's own answer
             return;
         }
     }
     if (temporal && !pl.history[0]) {
-        pl.history[0] = make_buffer(uint64_t(NW) * NH * 12, nullptr);
-        pl.history[1] = make_buffer(uint64_t(NW) * NH * 12, nullptr);
+        pl.history[0] = make_buffer(uint64_t(capNW) * capNH * 12, nullptr);
+        pl.history[1] = make_buffer(uint64_t(capNW) * capNH * 12, nullptr);
         if (!pl.history[0] || !pl.history[1]) {
             drop_buf(pl.history[0]); drop_buf(pl.history[1]);
             pl.history[0] = pl.history[1] = nullptr;
+            look_failed();
             shaped_out = transport_out = false;
             return;
         }
@@ -1465,8 +1636,8 @@ void Stage::Impl::run_look(ID3D12GraphicsCommandList* cmd, uint32_t pass, Tex& r
         if (ls.stabilize == 2u && motion_copied) {
             // DLSS motion vectors scaled to the NR grid: texel * MVScale * NR / motion extent.
             lf.motion = true;
-            lf.motion_scale[0] = fr.motion_scale_x * settings.mvec_scale_x * float(NW);
-            lf.motion_scale[1] = fr.motion_scale_y * settings.mvec_scale_y * float(NH);
+            lf.motion_scale[0] = fr.motion_scale_x * mvec(0) * float(NW);
+            lf.motion_scale[1] = fr.motion_scale_y * mvec(1) * float(NH);
             lf.motion_grid[0] = fr.motion_w;
             lf.motion_grid[1] = fr.motion_h;
         }
@@ -1474,8 +1645,12 @@ void Stage::Impl::run_look(ID3D12GraphicsCommandList* cmd, uint32_t pass, Tex& r
     look::Settings shaping = ls;
     if (!temporal) shaping.stabilize = 0;
     look::Constants lc = look::make_constants(shaping, lf);
+    if (cfg.spatial.active && settings.spatial_upsample == 1u) lc.flags |= look::kFlagFovBilinear;   // NRSpatialUpsample
+    // (a dynamic resolution) the history written at another NR size: read through that size (look_compose's Padding)
+    if (temporal && lf.history_valid && pl.hist.w && (pl.hist.w != NW || pl.hist.h != NH))
+        lc.padding = pl.hist.w | (pl.hist.h << 16);
     Tex& mv = motion.res ? motion : proxy;
-    const uint64_t hist_bytes = uint64_t(NW) * NH * 12;
+    const uint64_t hist_bytes = uint64_t(capNW) * capNH * 12;   // (the buffers' whole extent: written at NW, read at its own)
     // The look set [ref, P, N, ref] and the writes at u0.. (binding - 4); the trace buffer at u7, the history at
     // u9 / u10 (look_common.hlsli's ByteAddressBuffers on this path).
     const auto look_set = [&](Tex& n, ID3D12Resource* hist_out, ID3D12Resource* hist_in, View (&srv)[8],
@@ -1522,6 +1697,7 @@ void Stage::Impl::run_look(ID3D12GraphicsCommandList* cmd, uint32_t pass, Tex& r
     if (temporal) {   // FinishLookPass
         pl.hist.written ^= 1u;
         pl.hist.valid = true;
+        pl.hist.w = NW; pl.hist.h = NH;
         pl.hist.whole_edit = whole_edit;
         pl.hist.last_ns = now;
     }
@@ -1581,7 +1757,26 @@ void Stage::Impl::copy_frame(ID3D12GraphicsCommandList* cmd, const Frame& f) {
     cmd_touched_ = true;
 }
 
-uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, const Frame::Net& net) {
+uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, const Frame::Net& net) {
+    // NRSpatialCompression: the frame with the game's guides on the packed grid (fov_motion / fov_depth, written by
+    // fov_guides before anything reads them) - every reader at the network's extent takes them as the frame's
+    const bool spatial = cfg.spatial.active;
+    Frame packed = f_in;
+    if (spatial) {
+        const bool mv = f_in.motion && f_in.motion_w && f_in.motion_h;
+        const bool dp = f_in.depth && depth_srv_format_of(f_in.depth->GetDesc().Format) != DXGI_FORMAT_UNKNOWN;
+        packed.motion = mv ? fov_motion.res : nullptr;
+        packed.motion_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        packed.motion_x = packed.motion_y = 0;
+        packed.motion_w = mv ? cfg.nr_width : 0; packed.motion_h = mv ? cfg.nr_height : 0;
+        packed.motion_scale_x = packed.motion_scale_y = mv ? 1.0f : 0.0f;
+        packed.motion_in_uav = false;
+        packed.depth = dp ? fov_depth.res : nullptr;
+        packed.depth_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        packed.depth_x = packed.depth_y = 0;
+        packed.depth_w = dp ? cfg.nr_width : 0; packed.depth_h = dp ? cfg.nr_height : 0;
+    }
+    const Frame& f = spatial ? packed : f_in;
     record_ok_ = true;
     net_ran_ = false;
     cmd_touched_ = false;
@@ -1609,16 +1804,16 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
     // colour and output are the same texture, and its UAV state is what the copy below restores).
     // Every frame: the caller declares these again, and after a submission a promotion the driver decayed is not a
     // state to trust. (A pointer the caller no longer uses simply keeps its last entry; harmless and bounded.)
-    if (f.colour) states[f.colour] = f.colour_state;
-    if (f.output) states[f.output] = f.output_state;
-    if (f.motion) states[f.motion] = f.motion_state;
-    if (f.depth) states[f.depth] = f.depth_state;
-    if (f.exposure) states[f.exposure] = f.exposure_state;
+    if (f_in.colour) states[f_in.colour] = f_in.colour_state;
+    if (f_in.output) states[f_in.output] = f_in.output_state;
+    if (f_in.motion) states[f_in.motion] = f_in.motion_state;
+    if (f_in.depth) states[f_in.depth] = f_in.depth_state;
+    if (f_in.exposure) states[f_in.exposure] = f_in.exposure_state;
 
     // The stack's own images and look histories, as this frame's depth needs them.
     if (hdr && passes > 1 && !work_b.res) {
         std::string why;
-        work_b = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+        work_b = make_tex(capW, capH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
         if (!work_b.res) { record_ok_ = false; return 0; }
     }
     const bool debug_show = s.debug_view >= 1u && s.debug_view <= 3u;
@@ -1627,12 +1822,12 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
     const bool direct_out = decoded_storage && !debug_show && (hdr != 0 || !sdr_restore);
     if ((!direct_out || (!hdr && passes > 1)) && !decoded.res) {
         std::string why;
-        decoded = make_tex(W, H, decoded_storage ? cfg.frame_format : DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+        decoded = make_tex(capW, capH, decoded_storage ? cfg.frame_format : DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
         if (!decoded.res) { record_ok_ = false; return 0; }
     }
     if (!hdr && (passes > 2 || (passes == 2 && !direct_out)) && !decoded_alt.res) {
         std::string why;
-        decoded_alt = make_tex(W, H, decoded.format, true, &why);
+        decoded_alt = make_tex(capW, capH, decoded.format, true, &why);
         if (!decoded_alt.res) { record_ok_ = false; return 0; }
     }
     if (passes == 1 && work_b.res) drop(work_b);
@@ -1648,7 +1843,8 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
         nr::pe::log("[nr] RenoDX stage (D3D12): %u model passes a frame", passes);
     }
     {
-        const bool area = s.look_upsample == look::kUpsampleAreaInput;
+        // (NRSpatialCompression: its SDR input is always by area - NRLookUpsample does not apply)
+        const bool area = spatial || s.look_upsample == look::kUpsampleAreaInput;
         if (area_known && area != area_input) history_reset = true;
         area_input = area; area_known = true;
     }
@@ -1675,10 +1871,10 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
     if (prep_on) {
         std::string why;
         if (hdr) {
-            if (!work_p.res) work_p = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+            if (!work_p.res) work_p = make_tex(capW, capH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
             if (!work_p.res) { record_ok_ = false; return 0; }
         } else {
-            if (!prep_keep.res) prep_keep = make_tex(NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+            if (!prep_keep.res) prep_keep = make_tex(capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
             if (!prep_keep.res) { record_ok_ = false; return 0; }
         }
         if (!prep_state) {
@@ -1740,9 +1936,11 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
     // The edge-aware transport below the frame's extent, and whether the decode / last resolve makes P_up and N'_up
     // itself (nr_renodx.cpp's up_fused: SDR without the black-level restore; HDR one fused pass without Preprocess's
     // resolve; never under a debug view)
-    const bool transport_now = (NW < W || NH < H) && look::transport_wanted(ls, NW, NH, W, H);
+    // (NRSpatialCompression: the packed grid is always carried back by the transport, NRSpatialUpsample's - its bilinear
+    // one apart from the decode)
+    const bool transport_now = spatial || ((NW < W || NH < H) && look::transport_wanted(ls, NW, NH, W, H));
     const bool prep_resolve_now = prep_on && hdr && pp.inverse;
-    const bool up_fused = transport_now && !debug_show &&
+    const bool up_fused = transport_now && !debug_show && !(spatial && s.spatial_upsample == 1u) &&
         (hdr ? kernels[kResolveCommit6Up].pso && !fuse_off_env() && !frame_pedestal_removal(s, hdr, units) && passes == 1 && !prep_resolve_now
              : kernels[kDecodeUpL].pso && !sdr_restore);
     D3D12_RESOURCE_DESC motion_desc{};
@@ -1769,7 +1967,8 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
     {
         std::string why;
         if (motion_wanted && have_motion) {
-            if (motion.res && (motion.w != f.motion_w || motion.h != f.motion_h || motion.format != motion_desc.Format)) drop(motion);
+            // (remade only when they no longer fit: a dynamic resolution's smaller region fits its copy)
+            if (motion.res && (motion.w < f.motion_w || motion.h < f.motion_h || motion.format != motion_desc.Format)) drop(motion);
             if (!motion.res) motion = make_tex(f.motion_w, f.motion_h, motion_desc.Format, false, &why);
             if (!motion.res) { record_ok_ = false; return 0; }
         } else if (!motion_wanted && motion.res) {
@@ -1784,13 +1983,46 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
                 return 0;
             }
             if (!fast_history) drop_st_feedback();
+            if (st_lw != NW || st_lh != NH) {   // a new logical NR size (a dynamic resolution)
+                if (st_valid && st_lw && st_lh && st_fbadd.res) {   // its feedback (quarter grid) resampled into the new size
+                    const uint32_t ow = (st_lw + 3) / 4, oh = (st_lh + 3) / 4, nw4 = (NW + 3) / 4, nh4 = (NH + 3) / 4;
+                    il_carry(cmd, 1, st_f0[st_cur], ow, oh, st_f0[st_cur ^ 1u], nw4, nh4);
+                    il_carry(cmd, 1, st_f1[st_cur], ow, oh, st_f1[st_cur ^ 1u], nw4, nh4);
+                    st_cur ^= 1u;
+                    if (!st_carried++) nr::pe::log("[nr] RenoDX stage (D3D12): Passes (fast)'s feedback carried into a new frame size (a dynamic resolution)");
+                } else st_valid = false;
+                st_lw = NW; st_lh = NH;
+            }
         }
         // Interleaved's images (nr_renodx.cpp ensure_il), the same way; they go when it does not run
         if (il_on) {
-            if (!ensure_il(NW, NH, il_n, f.net_history_bytes, selected_il_preset(s), &why)) {
+            // (made at the capacity; a new logical NR size carries last frame's state into it - il_carry)
+            if (!ensure_il(capNW, capNH, il_n, f.net_history_bytes, selected_il_preset(s), &why)) {
                 nr::pe::log("[nr] RenoDX stage (D3D12): Passes (fast) Interleaved's images could not be made: %s", why.c_str());
                 record_ok_ = false;
                 return 0;
+            }
+            if (il_lw != NW || il_lh != NH) {
+                if (il_valid && il_lw && il_lh) {   // (a dynamic resolution) last frame's state resampled into this frame's size
+                    const uint32_t ow = il_lw, oh = il_lh;
+                    for (uint32_t i = 0; i < il_slots; ++i) il_carry(cmd, 0, il_inc[il_cur][i], ow, oh, il_inc[il_cur ^ 1u][i], NW, NH);
+                    il_cur ^= 1u;
+                    il_carry(cmd, 0, il_bcur ? il_base2 : il_base, ow, oh, il_bcur ? il_base : il_base2, NW, NH);
+                    il_bcur ^= 1u;
+                    if (il_lf_valid && il_lf[0].res) {   // (the 1/8 grid's two halves side by side; the second an age: nearest)
+                        const uint32_t og = (ow + 7) / 8, ogh = (oh + 7) / 8, ng = (NW + 7) / 8, ngh = (NH + 7) / 8;
+                        il_carry(cmd, 0, il_lf[il_lfcur], og, ogh, il_lf[il_lfcur ^ 1u], ng, ngh);
+                        il_carry(cmd, 0, il_lf[il_lfcur], og, ogh, il_lf[il_lfcur ^ 1u], ng, ngh, true, og, ng);
+                        il_lfcur ^= 1u;
+                    }
+                    if (!il_depth_const && il_depth[0].res) {
+                        il_carry(cmd, 2, il_depth[il_dcur], ow, oh, il_depth[il_dcur ^ 1u], NW, NH, true);
+                        il_dcur ^= 1u;
+                    }
+                    if (!il_carried++) nr::pe::log("[nr] RenoDX stage (D3D12): Interleaved's state carried into a new frame size (a dynamic resolution)");
+                } else { il_valid = false; il_lf_valid = false; }
+                il_depth_const = false;
+                il_lw = NW; il_lh = NH;
             }
         } else if (il_slots) {
             drop_il();
@@ -1802,16 +2034,29 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
             strengths(settings, 0, &t0, &c0);
             const bool fuse_now = hdr && !fuse_off_env() && !frame_pedestal_removal(s, hdr, units);
             const bool w0_now = hdr && f.colour != f.output && !prep_on && f6.encoding == 1u && linear_float_src;
-            if (hdr && !w0_now && !work0.res) work0 = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+            if (hdr && !w0_now && !work0.res) work0 = make_tex(capW, capH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
             if (hdr && !w0_now && !work0.res) { record_ok_ = false; return 0; }
             if (hdr && (passes > 1 || !fuse_now || !(t0 > 0.f || c0 > 0.f)) && !work_a.res)
-                work_a = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+                work_a = make_tex(capW, capH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
             if (hdr && (passes > 1 || !fuse_now || !(t0 > 0.f || c0 > 0.f)) && !work_a.res) { record_ok_ = false; return 0; }
             if (transport_now && !up_fused && !up_proxy.res) {
-                up_proxy = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
-                up_neural = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+                up_proxy = make_tex(capW, capH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+                up_neural = make_tex(capW, capH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
                 if (!up_proxy.res || !up_neural.res) { drop(up_proxy); drop(up_neural); record_ok_ = false; return 0; }
             }
+            // The look's images: one that cannot be made means NR does not run on this frame - it goes to the output as it
+            // came (as with NR off) and NR Control says why; never the network's own answer resolved in the look's place
+            if (look::dispatched(ls, transport_now) && !ensure_look(passes, ls)) {
+                facts.look_unmade = true;
+                if (!look_unmade_logged) {
+                    look_unmade_logged = true;
+                    nr::pe::log("[nr] RenoDX stage (D3D12): the look's images (Adjust NR's look / Detail stability / "
+                                "Upsampling) could not be made: NR does not run on these frames");
+                }
+                copy_frame(cmd, f_in);
+                return 0;
+            }
+            look_unmade_logged = false;
         }
         if (hdr && f.exposure) {
             const DXGI_FORMAT ef = exposure_view_format(f.exposure->GetDesc().Format);   // the copy's own, typed
@@ -1840,11 +2085,11 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
         const bool v6_fast_lin_pre = v6 && !prep_on && !fast && !il_on && !look_wanted_pre && !debug_show;
         const bool fast_lin_pre = sdr_fast_lin_pre || v6_fast_lin_pre;
         if (!fast_lin_pre) {
-            if (!proxy.res) proxy = make_tex(NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+            if (!proxy.res) proxy = make_tex(capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
             if (!neural.res) {
-                neural = make_placed_tex(alias_heap_a, NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                neural = make_placed_tex(alias_heap_a, capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT);
                 neural_aliased = neural.res != nullptr;
-                if (!neural.res) neural = make_tex(NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
+                if (!neural.res) neural = make_tex(capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
             }
             if (!proxy.res || !neural.res) { neural_aliased = false; drop(proxy); drop(neural); record_ok_ = false; return 0; }
         } else if (proxy.res || neural.res) {
@@ -1939,6 +2184,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
         st_valid = false;
     }
 
+    if (spatial) fov_guides(cmd, f_in);   // (before the first reader of the frame's guides)
     // The game's motion vectors, for Detail stability / Passes (fast) Feedback / Interleaved fallback: the subrect copied
     // to the origin of `motion.res` when needed (Interleaved normally reads `f.motion` in place via mbase/mgrid).
     bool motion_copied = false;
@@ -2290,7 +2536,8 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
             c.proxy_size[0] = c.neural_size[0] = NW; c.proxy_size[1] = c.neural_size[1] = NH;
             c.paper_white_scale = s.paper_white_scale; c.transfer_strength = transfer; c.color_strength = color;
             c.hdr = 0; c.diffuse_white_nits = s.diffuse_white_nits;
-            if (ls.upsample == look::kUpsampleAreaInput && transport_now)
+            // (NRSpatialCompression: always - its compressed periphery would alias point by point)
+            if (spatial || (ls.upsample == look::kUpsampleAreaInput && transport_now))
                 c.padding[0] = look::kAreaEncode;
             View srv[8] = {};
             srv[0] = srv[1] = srv[2] = srv[3] = tv(ref, false);
@@ -2322,7 +2569,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
             struct { uint32_t size[2], low[2], mbase[2], mgrid[2]; float mscale[2], w; uint32_t flags, block;
                      float cstop, darkcol; }
                 fp{{NW, NH}, {(NW + 3) / 4, (NH + 3) / 4}, {}, {f.motion_w, f.motion_h},
-                   {f.motion_scale_x * s.mvec_scale_x * float(NW), f.motion_scale_y * s.mvec_scale_y * float(NH)}, fast_w,
+                   {f.motion_scale_x * mvec(0) * float(NW), f.motion_scale_y * mvec(1) * float(NH)}, fast_w,
                    16u | 2u | (st_valid ? 1u : 0u), 4u, 0.f, 0.45f};
             View srv[8] = {};
             srv[0] = tv(st_f0[st_cur], false);
@@ -2393,8 +2640,8 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f, con
             // vectors (the network's and the look's).
             NetTemporal nt;
             nt.motion_va = lin_mv_ready ? lin_mv->GetGPUVirtualAddress() : 0;
-            nt.motion_scale_x = f.motion_scale_x * s.mvec_scale_x;
-            nt.motion_scale_y = f.motion_scale_y * s.mvec_scale_y;
+            nt.motion_scale_x = f.motion_scale_x * mvec(0);
+            nt.motion_scale_y = f.motion_scale_y * mvec(1);
             nt.depth_va = have_depth ? lin_depth->GetGPUVirtualAddress() : 0;
             nt.have_depth = have_depth;
             nt.depth_inverted = f.depth_inverted;
@@ -2773,8 +3020,20 @@ std::unique_ptr<Stage> Stage::make(const Config& c, std::string* why) {
     if (c.present == 2) m.units = {codec::Encoding::Pq, true, 10000.f, true};
     else if (c.present == 3) m.units = {codec::Encoding::Linear, true, 80.f, false};
     else m.units = interpret_source_units(c.settings, m.hdr);
+    m.capW = (std::max)(c.cap_width, c.width); m.capH = (std::max)(c.cap_height, c.height);
+    m.capNW = (std::max)(c.cap_nr_width, c.nr_width); m.capNH = (std::max)(c.cap_nr_height, c.nr_height);
     if (!m.build(why)) return nullptr;
     return s;
+}
+
+bool Stage::resize(uint32_t width, uint32_t height, uint32_t nr_width, uint32_t nr_height) {
+    Impl& m = *impl_;
+    if (width == m.cfg.width && height == m.cfg.height && nr_width == m.cfg.nr_width && nr_height == m.cfg.nr_height) return true;
+    if (m.cfg.spatial.active || !width || !height || !nr_width || !nr_height || width > m.capW || height > m.capH ||
+        nr_width > m.capNW || nr_height > m.capNH)
+        return false;
+    m.cfg.width = width; m.cfg.height = height; m.cfg.nr_width = nr_width; m.cfg.nr_height = nr_height;
+    return true;
 }
 
 Stage::~Stage() {
@@ -2783,7 +3042,8 @@ Stage::~Stage() {
                    &m.up_proxy, &m.up_neural, &m.motion, &m.band_a, &m.band_b, &m.band_max_a,
                    &m.band_max_b, &m.prep_keep, &m.st_fineh, &m.st_fbadd, &m.st_d0, &m.st_d1, &m.st_t0, &m.st_t1,
                    &m.st_g0, &m.st_g1, &m.st_f0[0], &m.st_f0[1], &m.st_f1[0], &m.st_f1[1],
-                   &m.work0, &m.work_a, &m.work_b, &m.scale, &m.commit, &m.work_p, &m.exposure_1x1})
+                   &m.work0, &m.work_a, &m.work_b, &m.scale, &m.commit, &m.work_p, &m.exposure_1x1,
+                   &m.fov_motion, &m.fov_depth})
         m.drop(*t);
     m.drop_buf(m.trace);
     m.drop_buf(m.prep_state);

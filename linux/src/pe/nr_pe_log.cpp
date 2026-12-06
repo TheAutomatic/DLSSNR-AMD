@@ -492,9 +492,12 @@ DWORD WINAPI watch(void* param) {
             }
             continue;
         }
-        const ULONGLONG gap = now - std::max(g_last_beat.load(), not_front);
+        // (clamped: the game's Present can stamp its beat after `now` was read - an unsigned wrap was a false stall)
+        const ULONGLONG last_beat = std::max(g_last_beat.load(), not_front);
+        const ULONGLONG gap = now > last_beat ? now - last_beat : 0;
         if (g_games.load() && game_reports < kMaxGameReports) {   // the game's frames alone (game_beat)
-            const ULONGLONG game_gap = now - std::max(g_last_game.load(), not_front);
+            const ULONGLONG last_game = std::max(g_last_game.load(), not_front);
+            const ULONGLONG game_gap = now > last_game ? now - last_game : 0;
             if (game_gap < kGameStallMs) game_stalled = false;
             else if (!game_stalled && gap < stall_ms()) {
                 game_stalled = true;

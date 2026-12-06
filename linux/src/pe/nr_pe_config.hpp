@@ -92,9 +92,11 @@ class NrToggle {
     int vk_ = 0, mods_ = 0;
     bool down_ = false, have_override_ = false, override_ = false, file_on_ = true, logged_ = false, last_ = true;
     uint64_t requests_ = ~0ull;   // request_nr_toggle()'s count as last taken (~0: not yet looked at)
+    const char* by_ = "NRToggleKey";   // what flipped it last (the log line)
 };
 // NR Control's NR switch (its top line, or the Add-ons page's): as a press of NRToggleKey, taken at the next frame.
-void request_nr_toggle();
+// `keyboard`: flipped by NR Control's keyboard navigation, not a mouse click (the log line says which)
+void request_nr_toggle(bool keyboard = false);
 // A key as the files write it ("End", "Ctrl+F11", "Alt+M"): its virtual key and MOD_CONTROL / MOD_SHIFT / MOD_ALT bits;
 // false when it names no key.
 bool parse_key(const std::string& text, int* vk, int* mods);
@@ -172,12 +174,18 @@ struct HudFixConfig {
     bool estimated_asked = false;   // Mode = estimated (removed): `mode` is 0, NR Control and the log say why
 };
 
+// [AntiLatency]: the game's frames started just in time for the GPU (nr_asi_main.cpp namespace pace; Linux). Off by default.
+struct AntiLatencyConfig {
+    bool enabled = false;   // Enabled
+};
+
 struct ChainConfig {
     uint32_t output_rect = 1;
     bool layered = false;               // [LayerN] sections were found
     std::vector<LayerConfig> layers;    // by N
     InspectConfig inspect;              // [Inspect]
     HudFixConfig hud;                   // [HudFix]
+    AntiLatencyConfig anti_latency;     // [AntiLatency]
 };
 // False when the file could not be opened (`out` untouched).
 bool read_chain(const std::string& path, ChainConfig& out);
@@ -291,7 +299,10 @@ struct Config {
     uint32_t fast_interleaved_passes = 3;   // FastInterleavedPasses 2..8
     uint32_t fast_interleaved_preset = fast::kDefaultInterleavedPreset;   // FastInterleavedPreset 1 | 2 (as NRFastInterleavedPreset)
     bool fast_interleaved_depth_disocclusion = true;   // FastInterleavedDepthDisocclusion (as NRFastInterleavedDepthDisocclusion)
-    bool frame_reuse = false;     // FrameReuse (a wilsjo2 layer's): read so the ReShade route can leave such a layer out and say why
+    bool frame_reuse = false;     // FrameReuse (a wilsjo2 layer's on the ReShade route: its flow wrapped by the session's frame reuse)
+    uint32_t frame_reuse_mode = 0;   // FrameReuseMode: 0 Bidirectional, 1 / 2 Unidirectional split / unsplit, 3 Bidirectional, unsplit
+    uint32_t frame_reuse_frames = 1;   // FrameReuseFrames 1..7 (unidirectional)
+    bool frame_reuse_pacing = true;   // FrameReusePacing (unsplit modes: the lighter frames held to an even interval)
     // each method's own: [0] Extrapolation, [1] Feedback, [2] Hybrid
     float fast_passes[3] = {3.0f, 3.0f, 3.0f};       // 1..8
     bool fast_halo_limit[3] = {false, false, false};

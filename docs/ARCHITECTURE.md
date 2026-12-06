@@ -85,15 +85,29 @@ compiled by Slang as RenoDX builds its Vulkan path), with the network as the mod
 (`linux/shaders/renodx-fast`, `linux/src/core/nr_fast_passes.hpp`) and Preprocess (`linux/shaders/renodx-prep`)
 run inside it.
 
-**Frame reuse.** With it on, a layer at the Present runs the network on every other frame
-(`linux/src/core/nr_frame_reuse.cpp`, shaders in `linux/shaders/frame-reuse/`). The network's passes of an NR frame
-are split: the first part is recorded into that frame's command stream, the rest into a secondary command buffer
-that the next frame's recording runs first, so every frame carries about half of the network. The frame in between
-is rebuilt from the NR frames before and after it: their edits (answer minus input) are carried along the game's
-motion vectors from both sides (`compose.comp`), merged, and the uncovered places filled from trusted neighbours;
-a temporal filter (`display.comp`) steadies the shown edit. Every frame is therefore shown two frames later; the
-frame generation the plugin follows gets its inputs delayed to match (`linux/src/pe/nr_asi_main.cpp`,
-`nr_asi_hudcap.cpp`). On Windows the D3D12 passthrough has its own host for it
+**Frame reuse.** With it on, a layer runs the network on part of the frames (`linux/src/core/nr_frame_reuse.cpp`,
+shaders in `linux/shaders/frame-reuse/`); the frames in between are rebuilt from NR's edits (answer minus input)
+carried along the game's motion vectors. Its Mode:
+
+- **Bidirectional** (at the Present): the network runs on every other frame. Its passes are split: the first part is
+  recorded into that frame's command stream, the rest into a secondary command buffer that the next frame's recording
+  runs first, so every frame carries about half of the network. The frame in between is rebuilt from the NR frames
+  before and after it: their edits are carried from both sides (`compose.comp`), merged, and the uncovered places
+  filled from trusted neighbours; a temporal filter (`display.comp`) steadies the shown edit. Every frame is therefore
+  shown two frames later; the frame generation the plugin follows gets its inputs delayed to match
+  (`linux/src/pe/nr_asi_main.cpp`, `nr_asi_hudcap.cpp`).
+- **Bidirectional, unsplit**: as Bidirectional, with the network run whole on its frame; every frame is shown one
+  frame later.
+- **Unidirectional, split** (every placement): no picture delay. Every frame shows its own colour plus the newest
+  finished NR edits, carried from the earlier NR frames only (`uni.comp`); the network is spread over the Reused
+  frames after each NR frame, balanced on GPU timestamps.
+- **Unidirectional, unsplit**: as Unidirectional, split, with the network run whole on one frame and its result
+  shown at once.
+
+Even frame pacing (the unsplit modes) holds the game's presents and shows them on an even grid; while a present is
+held, the unsplit network goes to the GPU in parts and the held present is shown between them
+(`linux/src/pe/nr_asi_main.cpp`, `nr_present_pieces.hpp`, `nr_frame_latency.hpp`, `nr_ffx_pacing.hpp`; the ReShade
+route in `nr_reshade_addon.cpp`). On Windows the D3D12 passthrough has its own frame reuse host
 (`windows/src/pe/nr_frame_reuse_d3d12.cpp`), running the same shaders as ACO machine code.
 
 **Windows.** A native D3D game on Windows has no Vulkan device underneath it. DirectX 10/11/12 games
@@ -133,7 +147,7 @@ the same process, settings go through `dlssnr-amd.ini`, and keyboard and mouse c
 **D3D12 passthrough.** In D3D12 games the network can run on the game's own D3D12 device: the same ACO machine
 code as on the Vulkan bridge, made into pipelines by AMD's driver through its D3D12 extension
 (`windows/src/pe/nr_d3d12_passthrough*.cpp`, the RenoDX stage in `nr_renodx_d3d12.cpp`, the kernels around the
-network in `windows/data/aco/d3d12_outer.nra` and `rdna3/`, made by `windows/build/build_d3d12_outer_aco.py`). NR's
+network in `windows/data/aco/rdna4/d3d12_outer.nra` and `rdna3/`, made by `windows/build/build_d3d12_outer_aco.py`). NR's
 work never changes the game's descriptor heap bindings; what the passthrough cannot serve (a game-folder
 `d3d12.dll`, wrapped or compute command lists) goes through the Vulkan bridge.
 
@@ -142,7 +156,8 @@ work never changes the game's descriptor heap bindings; what the passthrough can
 
 The Windows version runs the same network through AMD's Windows shader compiler, which produces slower
 code for the largest kernels than Mesa's ACO does on Linux. It imports machine code made by ACO for the Linux
-shaders instead, always first (`windows/data/aco/records`; the int4 levels' in `windows/data/aco/int4`), through
+shaders instead, always first (`windows/data/aco/rdna4/records`; the int4 levels' in `windows/data/aco/rdna4/int4`;
+RDNA3 and RDNA3.5 run a network of their own, `windows/shaders/rdna3`, from `windows/data/aco/rdna3` only), through
 `VK_KHR_pipeline_binary`: the driver compiles a shader with the same interface to get its pipeline
 container, ACO's code is put into that container (`windows/src/core/nr_pal_binary.hpp`,
 `nr_pipeline_binary.hpp`), and the imported binaries are kept in `dlssnr-amd\aco-cache`. Whether AMD's
@@ -189,8 +204,11 @@ linux/                 the Linux version (the reference implementation)
   vulkan-loader/         patches for the Khronos loader used by the reshade-feeder-vulkan/-dx9 routes
 windows/               a separate copy for the AMD Windows driver, changed on its own
   src/pe/nr_pe_menu.cpp  NR Control on Windows (DXGI Present hook, D3D11/D3D12 drawing)
-  data/aco/              ACO machine code of the Linux network (records/, int4/: the int4 levels' records), and the D3D12
-                         passthrough's kernels (d3d12_outer.nra, rdna3/)
+  shaders/rdna3/         RDNA3's network sources (build/build_aco_network.py builds the SPIR-V its ACO records were
+                         made from; build/check_aco_network.py checks a build against them)
+  data/aco/              ACO machine code, one folder per architecture: rdna4/ (the Linux network's records/, int4/: the
+                         int4 levels' records) and rdna3/, each with the D3D12 passthrough's kernels (d3d12_outer.nra);
+                         build/build_aco_records.py makes the records, build/build_d3d12_outer_aco.py the kernels
   build/x86/             the 32-bit ReShade add-on
 fetch_deps.sh          pinned third-party downloads
 ```

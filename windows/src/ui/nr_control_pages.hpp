@@ -999,6 +999,7 @@ inline void ini_flag(nr::ini_edit::Ini& ini, const char* label, const char* sect
     for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
     bool on = v == "1" || v == "true" || v == "on" || v == "yes";
     if (ImGui::Checkbox(tr(label), &on)) ini.set(section, key, on ? "1" : "0");
+    test_mark(key, -1, section);
     help(text);
 }
 // A hotkey as text, written when the field is let go (the DLL reads the file again and takes it at once).
@@ -1848,18 +1849,74 @@ struct ChainRoute {
 // line, nr_pe_session.cpp reuse_stage_for). True: changed. Nothing when the table has no such key (the ReShade route's
 // wilsjo2 table). `greyed`: the ReShade route (user 11-25: not offered there - the add-on never runs it; the file's value
 // is kept).
+// Anti-Latency and even frame pacing as the DLL last said (nr::control::Shared al_state ...), for the page and the group
+struct LatencyMenu {
+    bool fresh = false;   // written in the last 1.5 s
+    uint32_t al_state = 0, pace_state = 0, presents = 1;
+    float period_ms = 0.f, latency_ms = 0.f, hold_ms = 0.f, hold_frames = 0.f;
+};
+inline LatencyMenu& latency_now() { static LatencyMenu m; return m; }
+// The Anti-Latency page ([AntiLatency]): the switch, the line under it, what it does now
+inline void draw_anti_latency(nr::ini_edit::Ini& ini, const LatencyMenu& m) {
+    if (!section("Anti-Latency")) return;
+    ini_flag(ini, "Anti-Latency##al", "AntiLatency", "Enabled", "0", NR_N("[AntiLatency] Enabled. Starts each frame just in time for the GPU, so finished frames no longer wait in a queue: lower latency whenever the GPU is the limit (with any NR setting, and with NR off). About 1-2 % fewer frames per second. No effect when the CPU or a frame cap is the limit."));
+    text_dim_wrapped(NR_N("Not recommended together with the game's or OptiScaler's own latency reduction (Reflex, XeLL, Anti-Lag 2, LatencyFleX)."));   // (text_dim_wrapped translates its format)
+    if (!m.fresh) return;
+    if (m.al_state == 1u) text_dim_wrapped("Running: %.2f ms a frame, %.1f ms from start to screen", double(m.period_ms), double(m.latency_ms));
+    else if (m.al_state == 2u) text_dim_wrapped("No effect: the CPU or a frame cap sets the rate");
+    else if (m.al_state == 3u) text_dim_wrapped("Not running: the game's frames cannot be timed on the GPU here (its graphics API or driver gives no fences for it)");
+}
 template <class A>
 bool draw_frame_reuse_in(const renodx_keys::Key* table, int count, const char* name, A& a,
                          const nr::control::LayerStatus* status, bool greyed = false) {
-    int i = -1;
-    for (int k = 0; table && k < count && i < 0; ++k)
+    int i = -1, im = -1, ifr = -1, ip = -1;
+    const std::string mode_name = std::string(name) + "Mode", frames_name = std::string(name) + "Frames",
+                      pacing_name = std::string(name) + "Pacing";
+    for (int k = 0; table && k < count; ++k) {
         if (std::strcmp(table[k].name, name) == 0) i = k;
+        if (mode_name == table[k].name) im = k;
+        if (frames_name == table[k].name) ifr = k;
+        if (pacing_name == table[k].name) ip = k;
+    }
     if (i < 0) return false;
+    // a group of its own among the settings' groups (user 12-03), after Peripheral compression: the switch, the mode,
+    // the reused frames (unidirectional), the layer's last word on it - all inside the group, folded with it
+    if (const char* g = std::getenv("NR_CONTROL_GROUP_OPEN")) ImGui::SetNextItemOpen(std::strcmp(g, "Frame reuse") == 0);   // tests
+    if (!ImGui::CollapsingHeader(tr("Frame reuse"))) return false;
     ImGui::BeginDisabled(greyed);
-    const bool changed = draw_key_in(table, i, a);
-    ImGui::EndDisabled();
+    bool changed = draw_key_in(table, i, a);
     if (greyed && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("%s",tr(reshade_reuse_reason()));
+    const bool reuse_on = a.b(i);
+    if (im >= 0) { ImGui::BeginDisabled(!reuse_on); changed |= draw_key_in(table, im, a); ImGui::EndDisabled(); }
+    // the reused frames: the unidirectional modes only - none for the Bidirectional ones (user 12-03)
+    if (ifr >= 0 && im >= 0 && (a.u(im) == 1u || a.u(im) == 2u)) {
+        ImGui::BeginDisabled(!reuse_on);
+        changed |= draw_key_in(table, ifr, a);
+        ImGui::EndDisabled();
+    }
+    // even frame pacing: the unsplit modes (the network frame heavy, the others light)
+    if (ip >= 0 && im >= 0 && (a.u(im) == 2u || a.u(im) == 3u)) {
+        ImGui::BeginDisabled(!reuse_on);
+        changed |= draw_key_in(table, ip, a);
+        ImGui::EndDisabled();
+        const LatencyMenu& lm = latency_now();
+        if (reuse_on && a.b(ip) && lm.fresh && lm.pace_state == 1u) {
+            ImGui::Indent();
+            ImGui::TextDisabled(tr("Lighter frames held up to %.1f ms (%.2f frames)"), double(lm.hold_ms), double(lm.hold_frames));
+            ImGui::Unindent();
+        } else if (reuse_on && a.b(ip) && lm.fresh && lm.pace_state == 3u) {   // (a Direct3D game: its presents are DXGI's)
+            ImGui::Indent();
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.3f, 1.0f), "%s", tr("Not available for Direct3D games"));
+            ImGui::Unindent();
+        } else if (reuse_on && a.b(ip) && lm.fresh && (lm.pace_state == 4u || lm.pace_state == 5u)) {   // (the ReShade route)
+            ImGui::Indent();
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.3f, 1.0f), "%s", lm.pace_state == 4u ? tr("Not available on the ReShade route on Windows")
+                               : tr("Not running: the game's presents could not be followed"));
+            ImGui::Unindent();
+        }
+    }
+    ImGui::EndDisabled();
     if (greyed || !a.b(i) || !status) return changed;
     const uint32_t now = uint32_t(GetTickCount64());
     if (!status->updated || now - status->updated >= 1500u) return changed;   // not running now: nothing to say
@@ -2334,9 +2391,9 @@ struct ChainEditor {
     // changes when the file was read again (the page reloads its values then); `accent`: the layer's title colour.
     // The layer's Frame reuse switch and line (RenoDX: NRFrameReuse; wilsjo2: FrameReuse, in its own table). True: changed.
     bool draw_layer_reuse(const ChainRow& row, bool wilsjo2, const nr::control::Shared* s) {
-        if (!wilsjo2) return draw_frame_reuse(layer_values, status_of(s, row.number), route.present_only);
+        if (!wilsjo2) return draw_frame_reuse(layer_values, status_of(s, row.number));
         return draw_frame_reuse_in(route.wilsjo2_table, route.wilsjo2_count, "FrameReuse", layer_values,
-                                   status_of(s, row.number), route.present_only);
+                                   status_of(s, row.number));
     }
     void draw_layer_page(const nr::control::Shared* s, int64_t loaded, const ImVec4& accent) {
         const bool old_file = legacy();
@@ -2377,7 +2434,6 @@ struct ChainEditor {
             help("Enabled. Off: NR does not run (kept in the file). The switch at the top of the menu turns NR off or on "
                  "for this run only.");
             draw_choices(row, s, false);
-            if (draw_layer_reuse(row, wilsjo2, s)) store_layer(old_file);
             ImGui::Spacing();
         }
         ImGui::BeginChild("layerpage", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
@@ -2403,7 +2459,6 @@ struct ChainEditor {
         ImGui::Separator();
         // Layers on (the layer's network is a cell of the NR chain): its Optimized layers box heads its own page
         if (!one) draw_levels(row, s, std::max(ImGui::GetFontSize() * 18.f, room_x() * 0.6f));
-        if (!one && draw_layer_reuse(row, wilsjo2, s)) store_layer(old_file);
         // each layer and processing keeps its own groups' open state (the groups share names: Network, Composition,
         // Resolution) - switching RenoDX -> wilsjo2 -> RenoDX finds the groups as they were
         // (an int: ReShade's ImGui table takes no PushID(const char*))
@@ -2423,10 +2478,20 @@ struct ChainEditor {
                 } else {
                     draw_wilsjo2_passes(ini, sec, false, layer_motion);
                 }
-            });
+            }, [&] { return draw_layer_reuse(row, wilsjo2, s); });
         } else {
+            // the layer's look's images could not be made (the D3D12 passthrough): said in its settings' own group
+            const char* look_unmade = nullptr;
+            if (s) {
+                const uint32_t now = uint32_t(GetTickCount64());
+                for (const auto& r : s->layers)
+                    if (r.number == uint32_t(row.number) && r.updated && now - r.updated < 1500u && r.state == 3u &&
+                        std::strcmp(r.note, nr::control::kLookUnmadeNote) == 0)
+                        look_unmade = nr::control::kLookUnmadeNote;
+            }
             changed = draw_renodx(layer_values, route.renodx_route(row.placement), true, {},
-                                  [](const char* name) { return !nr::ini_edit::chain_global(name); }, layer_motion);
+                                  [](const char* name) { return !nr::ini_edit::chain_global(name); }, layer_motion,
+                                  look_unmade, [&] { return draw_layer_reuse(row, wilsjo2, s); });
         }
         if (changed) store_layer(old_file);
         // What the game hands this layer, and who covers what it does not (its runs' engine-data lines)

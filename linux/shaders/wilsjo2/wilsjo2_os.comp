@@ -12,7 +12,7 @@
 //   mode 32  ScalingDownscaler 0 ("FSR1") both ways: as the original runs it, a bilinear sample (see below)
 #include "wilsjo2_common.glsl"
 
-ivec2 source_size() { return textureSize(t0, 0); }
+ivec2 source_size() { return tsize0(); }
 
 // ---- mode 30 ------------------------------------------------------------------------------------------------------
 float keys_w1(float x, float a) {   // |x| < 1
@@ -75,10 +75,10 @@ vec3 keys_down(uvec2 p, float a, float offset) {
     keys_axis(f.x, a, wx01, wx23, ox01, ox23);
     keys_axis(f.y, a, wy01, wy23, oy01, oy23);
     const vec2 inv = 1.0 / vec2(float(size.x), float(size.y));
-    const vec3 s00 = textureLod(t0, (base + vec2(ox01, oy01) + 0.5) * inv, 0.0).rgb;
-    const vec3 s10 = textureLod(t0, (base + vec2(ox23, oy01) + 0.5) * inv, 0.0).rgb;
-    const vec3 s01 = textureLod(t0, (base + vec2(ox01, oy23) + 0.5) * inv, 0.0).rgb;
-    const vec3 s11 = textureLod(t0, (base + vec2(ox23, oy23) + 0.5) * inv, 0.0).rgb;
+    const vec3 s00 = textureLod(t0, tuv0((base + vec2(ox01, oy01) + 0.5) * inv), 0.0).rgb;
+    const vec3 s10 = textureLod(t0, tuv0((base + vec2(ox23, oy01) + 0.5) * inv), 0.0).rgb;
+    const vec3 s01 = textureLod(t0, tuv0((base + vec2(ox01, oy23) + 0.5) * inv), 0.0).rgb;
+    const vec3 s11 = textureLod(t0, tuv0((base + vec2(ox23, oy23) + 0.5) * inv), 0.0).rgb;
     const vec3 c = fma(fma(s00, vec3(wx01), wx23 * s10), vec3(wy01), wy23 * fma(s01, vec3(wx01), wx23 * s11));
     return clamp(c, min(min(s00, s10), min(s01, s11)), max(max(s00, s10), max(s01, s11)));
 }
@@ -137,7 +137,7 @@ vec3 windowed_down(uvec2 p, int taps, float a, int kind, float beta) {
         for (int i = 0; i < taps; ++i) {
             const int x = clamp(base.x + i, 0, size.x - 1);
             const float w = wx[i] * wyj;
-            const vec3 s = textureLod(t0, vec2(float(x) + 0.5, float(y) + 0.5) * inv, 0.0).rgb;
+            const vec3 s = textureLod(t0, tuv0(vec2(float(x) + 0.5, float(y) + 0.5) * inv), 0.0).rgb;
             lo = min(lo, s);
             hi = max(hi, s);
             acc += s * w;
@@ -202,7 +202,7 @@ vec3 fsr1_bilinear(uvec2 p) {
     const vec2 c0xy = vec2(cb.ExposureAnchors[0], cb.ExposureAnchors[1]);
     const vec2 c0zw = vec2(cb.ExposureAnchors[2], cb.ExposureAnchors[3]);
     const vec2 c1xy = vec2(cb.ExposureAnchors[4], cb.ExposureAnchors[5]);
-    return textureLod(t0, c1xy * (vec2(p) * c0xy + c0zw + 0.5), 0.0).rgb;
+    return textureLod(t0, tuv0(c1xy * (vec2(p) * c0xy + c0zw + 0.5)), 0.0).rgb;
 }
 
 void main() {

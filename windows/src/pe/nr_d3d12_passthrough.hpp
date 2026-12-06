@@ -1,8 +1,8 @@
 #pragma once
 // The D3D12 passthrough of the .asi: on the OptiScaler route in a D3D12 game, NR's network runs on the game's own
-// D3D12 device as ACO's machine code (the ACO Mode records, dlssnr-amd\aco\records) instead of through the Vulkan
-// bridge. Each record is wrapped into a PAL ELF in memory (nr_d3d12_passthrough_elf.hpp) and made into a pipeline by
-// AMD's driver extension (amdxc64.dll, IAmdExtD3DDevice5::CreateComputePipelineFromElf). RDNA4 and RDNA3.
+// D3D12 device as ACO's machine code (the ACO Mode records, dlssnr-amd\aco\rdna4\records) instead of through the
+// Vulkan bridge. Each record is wrapped into a PAL ELF in memory (nr_d3d12_passthrough_elf.hpp) and made into a
+// pipeline by AMD's driver extension (amdxc64.dll, IAmdExtD3DDevice5::CreateComputePipelineFromElf). RDNA4 and RDNA3.
 //
 // dlssnr-amd.ini [D3D12Passthrough] Enabled (read at launch; NR Control's Diagnostics writes it):
 //   1. the canary (on_device): once, on the game's device and its direct queue (or a queue of ours on it), a small
@@ -62,7 +62,7 @@ inline uint32_t lin_pitch(uint32_t width, uint32_t bytes_per_texel) {
 // NR Control's switch (Network page): Enabled written to dlssnr-amd.ini (takes effect at the next launch).
 uint32_t set_enabled(bool on);   // 0 written, else the Windows error (the file as it was)
 
-// The ACO records' folder, dlssnr-amd\aco beside OptiScaler (UTF-16).
+// The ACO records' folder, dlssnr-amd\aco beside OptiScaler (UTF-16): rdna4\ and rdna3\ inside.
 std::wstring aco_folder();
 
 // What NR Control shows (Diagnostics), and the backend's runs.

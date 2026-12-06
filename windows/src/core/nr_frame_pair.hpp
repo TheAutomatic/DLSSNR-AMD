@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <any>
+#include <vector>
 #include <string>
 #include <cstdint>
 
@@ -40,7 +41,11 @@ struct PresentAge {
     uint64_t version=0;
     float group_share=-1.f;
     bool interleaved_conflict=false;
+    bool group_whole=false;   // the group's kind (its last delayed layer's: the scheduler's): Bidirectional, unsplit
+    bool group_followed=false;   // a layer runs after the group at this Present (its split members: arenas of their own)
     int net_override=-1;
+    // the members whose part the group took (counted as run at their own calls: their NR runs at the last member's)
+    std::vector<int> group_counted;
 
     bool gathering() const { return in_group && group_size>1; }
 

@@ -29,17 +29,23 @@ Notes for contributors and coding assistants. README.md covers what the project 
   there are speed changes that leave every output bit as it was, each listed in the README in that folder.
 - **Windows ACO Mode has a record for every network SPIR-V.** ACO Mode (the Windows default) runs the Linux
   network shaders (`linux/build/build_network.py rdna4`, also `--network` with each optimized network's codename and level) as machine code from
-  `windows/data/aco/records` and `windows/data/aco/int4/records`, found by the SPIR-V's hash. A new or changed
+  `windows/data/aco/rdna4/records` and `windows/data/aco/rdna4/int4/records`, found by the SPIR-V's hash. A new or changed
   Linux network shader needs new records in both (a missing one turns ACO Mode off for the run), and a new
   pipeline whose name has no native Windows shader needs a template alias in `shell-aliases.txt`.
   `CC_SMALL_FP8_OPTIMIZED` and `CC_SILVER_AARDWOLD_OPTIMIZED` (with or without their int4 layers) run with ACO
   Mode only.
-- **RDNA3 is ACO machine code only.** RDNA3's network (CC_SMALL_FP8, CC_SMALL_FP8_OPTIMIZED at Quality, CC_SILVER_AARDWOLD and
-  CC_SILVER_AARDWOLD_OPTIMIZED) is in this repository as `windows/data/aco/rdna3/records` (one record per pipeline) and,
-  in place of its SPIR-V, `windows/data/aco/rdna3/{shaders,CC_SMALL_FP8_OPTIMIZED/shaders,CC_SILVER_AARDWOLD_OPTIMIZED/shaders}`: each pipeline's
-  interface shell naming its record (`OpModuleProcessed "nr-aco-record <hash>"`, `nr_pipeline_binary.hpp`
-  `record_reference`) and the network's marker files. Its shader sources are not part of this repository; records,
-  stand-ins and markers change together.
+- **RDNA3 is ACO machine code only.** RDNA3's network (CC_SMALL_FP8, CC_SMALL_FP8_OPTIMIZED at its three levels,
+  CC_SILVER_AARDWOLD and CC_SILVER_AARDWOLD_OPTIMIZED with its int4 levels) runs from `windows/data/aco/rdna3/records`
+  and `windows/data/aco/rdna3/int4/records` (one record per pipeline) and, in place of its SPIR-V, the package carries
+  `windows/data/aco/rdna3/shaders` and `windows/data/aco/rdna3/<network level>/shaders`: each pipeline's interface shell
+  naming its record (`OpModuleProcessed "nr-aco-record <hash>"`, `nr_pipeline_binary.hpp` `record_reference`) and the
+  network's marker files. Its shader sources are `windows/shaders/rdna3` (one overlay per network level, named as
+  RDNA4's): `windows/build/build_aco_network.py rdna3 [--network NAME] --out DIR` builds the SPIR-V the records were
+  made from (a record's name is the FNV-1a 64 of that SPIR-V), and `windows/build/check_aco_network.py` checks a build
+  against the stand-ins and the records. `windows/build/build_aco_records.py <gfx1201|phoenix> --spv DIR --out DIR
+  [--windows-layout] [--compare DIR]` makes a build's records (RDNA4's from `linux/build/build_network.py rdna4`
+  builds; RADV's ACO under the amdgpu noop drm-shim, Mesa 26.2.8 makes every shipped record byte for byte). A source
+  change needs new records, and records, stand-ins and markers change together.
 - **No D3D device or swap chain inside the game's process** on Windows (NR Control): OptiScaler's hooks
   take them for the game's. `nr_present_probe.exe` finds DXGI's methods in a process of its own.
 - **Weight packing.** A new kernel that reads weights must be added to the host's weight packing
@@ -76,6 +82,9 @@ Measured facts worth knowing before changing kernels:
   (`glab variable set WINDOWS_PACKAGE off`).
   A tag with `-win-` in it (`v0.0.4-win-preview`) is a Windows-only release: CI builds no Linux packages.
   A tag with `-linux-` in it (`v0.0.6-linux-preview`) is a Linux-only release: CI builds no Windows package.
+- Every package has `compat.json` at its root (`component`, `layoutSchema`) for tools that install it. Raise
+  `layoutSchema` in that platform's `build_package.sh` when a path in the package moves or is renamed (added files
+  do not count).
 
 ## Style
 

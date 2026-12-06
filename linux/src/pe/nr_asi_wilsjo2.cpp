@@ -166,6 +166,8 @@ struct Wilsjo2Owner {
     w2::FlowState flow;
     std::vector<nr::dlssnr::Feature*> models;      // pass k's at [k]
     std::map<ID3D12Resource*, bool> colour;        // our surfaces: colour-family (else read as a single-channel image)
+    // (a dynamic resolution) our surfaces made larger than the picture they hold: its size (FlowIo::resize)
+    std::map<ID3D12Resource*, std::pair<uint32_t, uint32_t>> picture;
 };
 
 Wilsjo2Owner* wilsjo2_owner() { return new Wilsjo2Owner(); }
@@ -218,7 +220,7 @@ class D3d12Io final : public w2::FlowIo {
 public:
     D3d12Io(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame* f,
             ID3D12Resource* target, bool before_upscale, uint32_t w, uint32_t h)
-        : cmd_(cmd), device_(device), o_(o), f_(f), before_(before_upscale), w_(w), h_(h) {
+        : cmd_(cmd), device_(device), o_(o), f_(f), before_(before_upscale), w_(w), h_(h), target_(target) {
         if (target) { frame_ = target->GetDesc().Format; track(target, kUav, true); }
         if (f) {
             if (f->depth) track(f->depth, f->depth_state, false);
@@ -234,9 +236,18 @@ public:
     }
     void retire(w2::Surf& s) override {
         auto* r = static_cast<ID3D12Resource*>(s.h);
-        if (r) { o_.colour.erase(r); states_.erase(r); }
+        if (r) { o_.colour.erase(r); o_.picture.erase(r); states_.erase(r); }
         ::nr::asi::retire(r);
         s = {};
+    }
+    // (a dynamic resolution) our surfaces may be larger than their pictures
+    bool sized() const override { return true; }
+    void resize(w2::Surf s, uint32_t w, uint32_t h) override {
+        auto* r = static_cast<ID3D12Resource*>(s.h);
+        if (!r) return;
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        if (uint64_t(w) < d.Width || h < d.Height) o_.picture[r] = {w, h};
+        else o_.picture.erase(r);
     }
     void use(w2::Surf s, w2::Access a) override {
         auto* r = static_cast<ID3D12Resource*>(s.h);
@@ -267,7 +278,16 @@ public:
                     auto* r = static_cast<ID3D12Resource*>(s.h);
                     if (!r) return w2::Image{};
                     const auto& st = state(r);
-                    return ::nr::asi::image_of(lookup(r, st.now, st.colour));
+                    w2::Image i = ::nr::asi::image_of(lookup(r, st.now, st.colour));
+                    // (a dynamic resolution) a surface larger than its picture - ours, or the frame in the .asi's copy made
+                    // for a range of sizes: the picture's size, the surface's as its extent
+                    uint32_t pw = 0, ph = 0;
+                    if (const auto p = o_.picture.find(r); p != o_.picture.end()) { pw = p->second.first; ph = p->second.second; }
+                    else if (r == target_ && w_ && h_) { pw = w_; ph = h_; }
+                    if (pw && ph && (i.width > pw || i.height > ph)) {
+                        i.extent_w = i.width; i.extent_h = i.height; i.width = pw; i.height = ph;
+                    }
+                    return i;
                 };
                 return fn(vk, *g_stage, image_of);
             });
@@ -311,7 +331,14 @@ public:
     }
     int network(const w2::NetCall& c) override {
         namespace route = nr::pe::renodx_route;
-        route::begin_run(rf_);
+        {   // (a dynamic resolution) its input larger than the picture (our surfaces made for a range of sizes): the picture's extent
+            route::Frame rf = rf_;
+            if (auto* in = static_cast<ID3D12Resource*>(c.input.h)) {
+                const D3D12_RESOURCE_DESC d = in->GetDesc();
+                if (uint64_t(c.width) < d.Width || c.height < d.Height) { rf.picture_width = c.width; rf.picture_height = c.height; }
+            }
+            route::begin_run(rf);
+        }
         const auto rect = [](const w2::Rect& r) { nr::dlssnr::Rect o; o.x = r.x; o.y = r.y; o.width = r.width; o.height = r.height; return o; };
         route::HistoryRef hist;
         hist.d3d12 = c.history.h;   // (Interleaved: our resource, in UNORDERED_ACCESS)
@@ -333,6 +360,7 @@ public:
         facts_.pre_history = x.pre_history; facts_.noise_every_frame = x.noise_every_frame;
         facts_.prep_outside = x.prep_outside; facts_.prep_missing = x.prep_missing;
         facts_.fast_passes = x.fast_passes; facts_.fast_fallback = x.fast_fallback; facts_.fast_fallback_spatial = x.fast_fallback_spatial; facts_.il_missing = x.il_missing;
+        facts_.spatial_missing = x.spatial_missing;
         told_.emplace(&facts_);
         // the output NR Control shows: before the upscaler the upscaler's (the frame is the render's; "No upscaling" was
         // shown), else the frame
@@ -386,6 +414,7 @@ private:
     const Wilsjo2Frame* f_;
     bool before_;
     uint32_t w_, h_;
+    ID3D12Resource* target_ = nullptr;   // the frame (its texture may be larger: the .asi's copy made for a range of sizes)
     DXGI_FORMAT frame_ = DXGI_FORMAT_UNKNOWN;
     std::map<ID3D12Resource*, State> states_;
     nr::pe::Session* session_ = nullptr;
@@ -409,7 +438,8 @@ bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo
         o.flow = w2::FlowState{};
         o.own_flow = false;
     }
-    if (o.session && (o.session_w != w || o.session_h != h)) { nr::dlssnr::release_d3d12(o.session); o.session = nullptr; }
+    // (its NR feature kept across sizes: each evaluate carries its own - a dynamic resolution keeps the layer's state)
+    if (o.session) { o.session_w = w; o.session_h = h; }
     if (!o.session) {
         int rc = 0;
         o.session = nr::dlssnr::create_d3d12(device, cmd, nullptr, w, h, 0, 1, nr::dlssnr::Controls6{}, &rc);
@@ -423,6 +453,7 @@ bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo
     route::W2Present wp;
     wp.settings = &s; wp.hdr = f.hdr;
     wp.at_present = o.at_present; wp.before_upscale = before_upscale; wp.pre_exposure = f.pre_exposure;
+    wp.exposure = f.exposure; wp.exposure_state = uint32_t(f.exposure_state);   // (as the flow here reads it)
     route::CallW2Present present(&wp);
     route::CallStyle style(false);
     // what the flow here tells the route of its frame (D3d12Io::passes_begin / network)
@@ -430,6 +461,10 @@ bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo
     route::Frame rf;
     rf.before_upscale = before_upscale;
     rf.pre_exposure = f.pre_exposure;
+    {   // (a dynamic resolution) the .asi's copy made for a range of sizes: the picture's extent in it
+        const D3D12_RESOURCE_DESC td = target->GetDesc();
+        if (uint64_t(w) < td.Width || h < td.Height) { rf.picture_width = w; rf.picture_height = h; }
+    }
     route::begin_run(rf);
     // the guides in the state the model reads them in (as the .asi's RenoDX layers hand them)
     transition(cmd, f.depth, f.depth_state, kSrv);
@@ -438,6 +473,7 @@ bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo
     nr::dlssnr::evaluate_d3d12(cmd, o.session, nullptr, target, f.depth, f.motion, target, w, h, f.depth_rect, f.motion_rect,
                                (f.flags & (1u << 3)) ? 1 : 0, f.reset ? 1 : 0, nr::dlssnr::Controls6{}, sane(f.mv_x),
                                sane(f.mv_y));
+    cmd = nr::pe::present_tail(cmd);   // (its network in the Present host's parts: the guides go back in the last one)
     if (f.motion != f.depth) transition(cmd, f.motion, kSrv, f.motion_state);
     transition(cmd, f.depth, kSrv, f.depth_state);
     route::end_run();
@@ -463,7 +499,11 @@ bool float_frame(DXGI_FORMAT f) {
 // Tests (gates only): NR_TEST_W2_SESSION=1 runs every SDR frame's flow inside the session, frame reuse on or off - the
 // session's flow byte-compared with the flow here
 bool test_session() {
-    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && (e[0] == '1' || e[0] == '2'); }();
+    return on;
+}
+bool test_session_any() {   // (NR_TEST_W2_SESSION=2: every frame, float frames too - gates only)
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && e[0] == '2'; }();
     return on;
 }
 }  // namespace
@@ -493,13 +533,17 @@ w2::Settings wilsjo2_settings(const nr::pe::LayerConfig& layer) {
     return s;
 }
 
-bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame& f,
+bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame& f_in,
                  const w2::Settings& s, ID3D12Resource* target, uint32_t w, uint32_t h, bool before_upscale) {
+    // the image processed decides HDR (4.4: IsHDR and its format) - before the upscaler the colour, after it the output
+    Wilsjo2Frame processed = f_in;
+    processed.hdr = before_upscale ? f_in.hdr_before : f_in.hdr;
+    const Wilsjo2Frame& f = processed;
     gpu_uses.touch();
     o.capture_layer = false;
     // (IsHDR on a non-float frame is not HDR: the project's rule, wilsjo2_frame / RenoDX's encode)
     const bool sdr = !f.hdr && target && (o.at_present || !float_frame(target->GetDesc().Format));
-    if ((s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering()) || (test_session() && sdr))) return run_in_session(cmd, device, o, f, s, target, w, h, before_upscale);
+    if ((s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering()) || (test_session() && (sdr || test_session_any())))) return run_in_session(cmd, device, o, f, s, target, w, h, before_upscale);
     if (o.session) { nr::dlssnr::release_d3d12(o.session); o.session = nullptr; }
     // this Present's frames on time (a frame reuse of this layer's that delayed them is not running now)
     if (o.at_present) nr::pe::Session::note_frames_delayed(0);
@@ -509,6 +553,10 @@ bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Ow
     w2::FlowFrame ff;
     ff.target = {target};
     ff.width = w; ff.height = h;
+    {   // (a dynamic resolution) the most the frame may be: its texture's allocation (the .asi's copy made for a range of sizes)
+        const D3D12_RESOURCE_DESC td = target->GetDesc();
+        ff.cap_w = uint32_t(td.Width); ff.cap_h = td.Height;
+    }
     const DXGI_FORMAT format = io.frame_format();
     switch (format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM:
@@ -747,6 +795,8 @@ bool wilsjo2_inspect(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D1
             d.t1 = image_of(lookup(after, kSrv, true));
             d.u0 = image_of(lookup(target, kUav, true));
             if (!d.t0.format || !d.t1.format || !d.u0.format) return false;
+            for (w2::Image* i : {&d.t0, &d.t1})   // (a dynamic resolution: the region of a larger copy - Stage::record says so)
+                if (i->width > w || i->height > h) { i->extent_w = i->width; i->extent_h = i->height; i->width = w; i->height = h; }
             d.constants.mode = w2::kInspect;
             d.constants.width = w;
             d.constants.height = h;

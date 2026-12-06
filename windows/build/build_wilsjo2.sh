@@ -38,6 +38,12 @@ for k in il il0; do
     "$glslang" -V --target-env vulkan1.3 -DNR_STYLE_GRADE_CLOSED -Iwindows/shaders/renodx-fast windows/shaders/renodx-fast/$k.comp \
         -o "$out/wilsjo2_${k}_ga.spv" > "$log" || { cat "$log" >&2; exit 1; }
 done
+# (a dynamic resolution) Interleaved's / Passes (fast) feedback's state carried into a new frame size: the RenoDX-style
+# stage's il_carry.comp, three formats (record_il programs 5 / 6 / 7)
+for v in "16f:" "32f:-DCARRY_32F" "r32f:-DCARRY_R32F"; do
+    "$glslang" -V --target-env vulkan1.3 ${v#*:} windows/shaders/renodx-fast/il_carry.comp -o "$out/wilsjo2_il_carry${v%%:*}.spv" \
+        > "$log" || { cat "$log" >&2; exit 1; }
+done
 "$glslang" -V --target-env vulkan1.3 -I"$src" "$src/wilsjo2_half_copy.comp" -o "$out/wilsjo2_half_copy.spv" > "$log" ||
     { cat "$log" >&2; exit 1; }
 # the .asi's Vulkan copies a transfer cannot make: one file, two programs (the source sampled / read as storage)

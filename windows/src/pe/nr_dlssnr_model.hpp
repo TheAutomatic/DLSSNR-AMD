@@ -171,6 +171,15 @@ struct D3d12BackendFrame {
     // in `split_tail` (ID3D12GraphicsCommandList*) after `split_cut` of its dispatches, the call's writeback there too.
     void* split_tail;
     unsigned int split_cut;
+    // ... further parts after it (unidirectional frame reuse), each from its cut on (the writeback in the last one)
+    void* split_more_tail[7];
+    unsigned int split_more_cut[7];
+    unsigned int split_more_count;
+    // ... the parts executed one right after another at this Present (renodx_route::NetSplit::now): timed as one run
+    int split_now;
+    // The activation arena the call's network runs in (renodx_route::call_arena; D3d12PassthroughNetwork::arena): 1 for
+    // pass 1 of stacked passes under unidirectional frame reuse, else 0
+    unsigned int net_arena;
     // The NR chain's layer this call runs (renodx_route::call_layer; 0 outside one): the passthrough notes which layers
     // run on it (frame reuse's even frames need one)
     int layer;

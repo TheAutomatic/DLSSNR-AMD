@@ -8,7 +8,7 @@
 void main() {
     const uvec2 p = gl_GlobalInvocationID.xy;
     if (outside(p)) return;
-    const ivec2 src = textureSize(t0, 0);
+    const ivec2 src = tsize0();
     const float Ws = float(src.x), Hs = float(src.y), Wd = float(cb.Width), Hd = float(cb.Height);
     if (uint(src.x) == cb.Width && uint(src.y) == cb.Height) {
         imageStore(u0, ivec2(p), texelFetch(t0, ivec2(p), 0));
@@ -16,7 +16,7 @@ void main() {
     }
     // ours: Downscale "Bilinear before encoding" (CompareMode 1) - the source's bilinear sample at the texel's centre
     if (cb.CompareMode == 1u) {
-        imageStore(u0, ivec2(p), textureLod(t0, pixel_uv(p), 0.0));
+        imageStore(u0, ivec2(p), textureLod(t0, tuv0(pixel_uv(p)), 0.0));
         return;
     }
     const float x0 = (float(p.x) * Ws) / Wd, x1 = (float(p.x + 1u) * Ws) / Wd;

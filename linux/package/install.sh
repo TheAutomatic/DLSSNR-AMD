@@ -59,6 +59,8 @@
 # Every installed file is listed in dlssnr-amd-install.txt in the game folder; files of the game's it would overwrite are first moved to dlssnr-amd-backup/, and remove deletes ours and puts them back.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
+# The package folder stays as shipped: no bytecode cache beside its Python scripts.
+export PYTHONDONTWRITEBYTECODE=1
 # The package's models: bundled, or kept there by the first --dll install. Checked by SHA256.
 # CC_SILVER_AARDWOLD.bin = CC_SILVER_AARDWOLD (310.8.0, also preset 1 of 310.9.16), CC_SMALL_FP8.bin = CC_SMALL_FP8 (310.9.16's default)
 pkg_model=$here/dlssnr-amd/CC_SILVER_AARDWOLD.bin

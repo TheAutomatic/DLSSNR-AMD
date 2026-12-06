@@ -367,6 +367,7 @@ void stamp_bookings_locked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
         if (it == d.recordings.end() || !it->second || it->second->sealed) continue;
         if (!signalled) {
             it->second->submitted(nullptr);
+            { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] D3D12 passthrough: a queue's completion fence could not be signalled: the recordings it ran then are never taken as finished (what they use stays)"); }
             continue;
         }
         ID3D12Fence* fence = f->fence;

@@ -205,7 +205,7 @@ public:
     void record_il(uint32_t program, uint32_t step, const w2::Stage::FastImage* images, uint32_t count, const void* push,
                    uint32_t bytes, uint32_t gx, uint32_t gy) override {
         if (!cmd_) throw std::runtime_error("wilsjo2 stage (D3D12): Interleaved recorded outside a recording");
-        if (!il_loaded_ || program > 4u || step >= 7u || !il_kernels_[program][step].pso || !rs_outer_)
+        if (!il_loaded_ || program > 7u || step >= 7u || !il_kernels_[program][step].pso || !rs_outer_)
             throw std::runtime_error("wilsjo2 stage (D3D12): no Interleaved program " + std::to_string(program) + "/" + std::to_string(step));
         const d3d12_outer::OuterKernel& k = il_kernels_[program][step];
         std::vector<d3d12_il::Bind> binds;
@@ -282,7 +282,16 @@ public:
             if (const auto* ob = k.find_binding(4u + i))
                 slot.write_uav_tex(device_, ob, r, fmt, 0);
         }
-        slot.write_push(&d.constants, sizeof(w2::Constants), &k);
+        // (a dynamic resolution) a read slot larger than its picture: the picture's size (Constants::padding[k], as the Vulkan
+        // stage's Stage::record - the programs that read through it; else the caller's words as they are)
+        w2::Constants pc = d.constants;
+        const bool sized = mode == w2::kResolve || mode == w2::kDownsample || mode == w2::kMeter || mode == w2::kOsUp ||
+                           mode == w2::kOsDown || mode == w2::kOsEasu || mode == w2::kClassicUp || mode == w2::kInspect;
+        for (uint32_t i = 0; sized && i < 3; ++i) {
+            const w2::Image& im = *reads[i];
+            if (im.extent_w > im.width || im.extent_h > im.height) pc.padding[i] = im.width | (im.height << 16);
+        }
+        slot.write_push(&pc, sizeof(w2::Constants), &k);
 
         const uint32_t gx = mode == w2::kMeter ? d.constants.width : mode == w2::kPrepMeter ? 1u : (d.constants.width + 7u) / 8u;
         const uint32_t gy = mode == w2::kMeter ? d.constants.height : mode == w2::kPrepMeter ? 1u : (d.constants.height + 7u) / 8u;
@@ -360,7 +369,7 @@ public:
 private:
     // P2, pyramid, P1, and P2 / P1 with the Style grade in closed form (Style Grade Acceleration: the archive's il_ga /
     // il0_ga; without them the table form - il_ga_loaded_ false)
-    d3d12_outer::OuterKernel il_kernels_[5][7]{};
+    d3d12_outer::OuterKernel il_kernels_[8][7]{};   // ([5] / [6] / [7] step 0: il_carry RGBA16F / RGBA32F / R32F)
     bool il_loaded_ = false, il_ga_loaded_ = false;
 
     bool load_il(d3d12_outer::OuterArchive& arch, std::string* why) {
@@ -368,6 +377,11 @@ private:
             if (!arch.build_kernel(device_, "il/il_" + std::to_string(step), &il_kernels_[0][step], why)) return false;
         }
         if (!arch.build_kernel(device_, "il/il_pp", &il_kernels_[1][0], why)) return false;
+        // (a dynamic resolution) Interleaved's / Passes (fast) feedback's state into a new frame size (il_carry.comp)
+        if (!arch.build_kernel(device_, "renodx/il_carry16f", &il_kernels_[5][0], why) ||
+            !arch.build_kernel(device_, "renodx/il_carry32f", &il_kernels_[6][0], why) ||
+            !arch.build_kernel(device_, "renodx/il_carryr32f", &il_kernels_[7][0], why))
+            return false;
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u}) {
             if (!arch.build_kernel(device_, "il/il0_" + std::to_string(step), &il_kernels_[2][step], why)) return false;
         }

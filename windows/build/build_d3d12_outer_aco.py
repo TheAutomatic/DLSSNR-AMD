@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The D3D12 passthrough's outer compute kernels (113: the backend's, RenoDX's, Interleaved's, wilsjo2's, HUD FIX's,
-frame reuse's) as RADV's ACO machine code, packed into windows/data/aco/d3d12_outer.nra (RDNA4, gfx1201) and
+"""The D3D12 passthrough's outer compute kernels (134: the backend's, RenoDX's, Interleaved's, wilsjo2's, HUD FIX's,
+frame reuse's) as RADV's ACO machine code, packed into windows/data/aco/rdna4/d3d12_outer.nra (RDNA4, gfx1201) and
 windows/data/aco/rdna3/d3d12_outer.nra (RDNA3, captured as Phoenix, gfx1103), then the manifest check_outer_aco.py
-verifies the package build against.
+verifies the package build against (windows/build/outer_aco/d3d12_outer.manifest.json).
 
     build_d3d12_outer_aco.py [gfx1201] [phoenix]      (both by default; with a target given the manifest is not written)
 
@@ -31,7 +31,10 @@ GLSLANG = ROOT / 'toolchain' / 'glslang' / 'bin' / 'glslang'
 MESA = Path(os.environ.get('NR_ACO_MESA', '/opt/mesa26.2.7'))
 
 ARCHIVE_MAGIC = b'NRD12OUT'
-KERNELS = 113   # 83 + the 14 closed-form grade twins of Interleaved (il_ga_0..6, il0_ga_0..6) + 16 of frame reuse
+KERNELS = 144   # 83 + the 14 closed-form grade twins of Interleaved (il_ga_0..6, il0_ga_0..6) + 16 of frame reuse + 2 history resize (Resize History)
+                # + 13 of NRSpatialCompression (10 RenoDX codec / look _fov builds, prep_encode / debug _fov, fov_guides)
+                # + 10 of unidirectional frame reuse (uni.comp's groups: uni_field .. uni_shown, uni_shown16u, uni_quant,
+                # uni_screen, uni_join) + 2 of unsplit's display (uni_display, uni_display16u)
 ARCHIVE_VERSION = 1
 
 KIND_SRV_TEX = 1
@@ -350,6 +353,17 @@ def build_renodx_hlsl(tmp: Path, align: int) -> list[tuple[str, Path, bool]]:
         ('renodx/v6_resolve_commit_lin', 'v6_resolve_commit', 'NR_LIN_IO'),
         ('renodx/v6_resolve_commit_up', 'v6_resolve_commit_up', None),
         ('renodx/legacy_decode_up', 'legacy_decode_up', None),
+        # NRSpatialCompression: the programs that map between the frame and the network's grid on the packed grid
+        ('renodx/legacy_encode_fov', 'legacy_encode', 'NR_FOVEATE'),
+        ('renodx/legacy_reduce_unshaped_fov', 'legacy_reduce_unshaped', 'NR_FOVEATE'),
+        ('renodx/legacy_decode_reduce_fov', 'legacy_decode_reduce', 'NR_FOVEATE'),
+        ('renodx/legacy_decode_up_fov', 'legacy_decode_up', 'NR_FOVEATE'),
+        ('renodx/look_compose_fov', 'look_compose', 'NR_FOVEATE'),
+        ('renodx/look_upsample_fov', 'look_upsample', 'NR_FOVEATE'),
+        ('renodx/v6_encode_fov', 'v6_encode', 'NR_FOVEATE'),
+        ('renodx/v6_pedestal_reduce_unshaped_fov', 'v6_pedestal_reduce_unshaped', 'NR_FOVEATE'),
+        ('renodx/v6_pedestal_reduce_unshaped_prep_fov', 'v6_pedestal_reduce_unshaped', 'NR_PREP_RESOLVE NR_FOVEATE'),
+        ('renodx/v6_resolve_commit_up_fov', 'v6_resolve_commit_up', 'NR_FOVEATE'),
     ]
     out = []
     for kname, src_stem, macro in specs:
@@ -357,7 +371,7 @@ def build_renodx_hlsl(tmp: Path, align: int) -> list[tuple[str, Path, bool]]:
         if macro == 'NR_LIN_IO':
             text = text.replace('Output[pixel] = float4(SrgbEncode(proxy), 1.0);', lin_store)
         wrapper = sdir / f'{kname.split("/")[1]}.comp.slang'
-        prefix = f'#define {macro} 1\n' if macro else ''
+        prefix = ''.join(f'#define {m} 1\n' for m in macro.split()) if macro else ''
         # Inline patched source or write a local patched file per variant
         patched_hlsl = rdir / f'_var_{kname.split("/")[1]}.hlsl'
         patched_hlsl.write_text(prefix + text)
@@ -506,6 +520,18 @@ def build_glsl_sets(tmp: Path) -> tuple[list[tuple[str, Path, bool]], list[tuple
                      str(ROOT / 'windows' / 'shaders' / 'renodx-prep' / f'{k}.comp'),
                      '-o', str(spv)])
         renodx_glsl.append((f'renodx/{k}', spv, False))
+    # NRSpatialCompression: the packed grid's Preprocess encode and debug views, and the packed guides
+    for k in ('renodx_prep_encode', 'renodx_debug'):
+        spv = gdir / f'{k}_fov.spv'
+        run_checked([str(GLSLANG), '-V', '--target-env', 'vulkan1.3', '-DNR_FOVEATE',
+                     f'-I{ROOT}/windows/shaders/renodx-prep',
+                     str(ROOT / 'windows' / 'shaders' / 'renodx-prep' / f'{k}.comp'),
+                     '-o', str(spv)])
+        renodx_glsl.append((f'renodx/{k}_fov', spv, False))
+    spv = gdir / 'renodx_fov_guides.spv'
+    run_checked([str(GLSLANG), '-V', '--target-env', 'vulkan1.3', f'-I{ROOT}/windows/shaders/renodx-prep',
+                 str(ROOT / 'windows' / 'shaders' / 'renodx-prep' / 'renodx_fov_guides.comp'), '-o', str(spv)])
+    renodx_glsl.append(('renodx/renodx_fov_guides', spv, False))
     for k in ('st_fb_in', 'st_prep', 'st_box', 'st_apply'):
         spv = gdir / f'renodx_{k}.spv'
         run_checked([str(GLSLANG), '-V', '--target-env', 'vulkan1.3',
@@ -513,6 +539,12 @@ def build_glsl_sets(tmp: Path) -> tuple[list[tuple[str, Path, bool]], list[tuple
                      str(ROOT / 'windows' / 'shaders' / 'renodx-fast' / f'{k}.comp'),
                      '-o', str(spv)])
         renodx_glsl.append((f'renodx/renodx_{k}', spv, False))
+    # (a dynamic resolution) last frame's Interleaved / fast-pass state into a new frame size: three formats (il_carry.comp)
+    for v, defs in (('16f', []), ('32f', ['-DCARRY_32F']), ('r32f', ['-DCARRY_R32F'])):
+        spv = gdir / f'renodx_il_carry{v}.spv'
+        run_checked([str(GLSLANG), '-V', '--target-env', 'vulkan1.3', *defs,
+                     str(ROOT / 'windows' / 'shaders' / 'renodx-fast' / 'il_carry.comp'), '-o', str(spv)])
+        renodx_glsl.append((f'renodx/il_carry{v}', spv, False))
 
     il_list = []
     il_spv = gdir / 'il.spv'
@@ -579,10 +611,30 @@ def build_glsl_sets(tmp: Path) -> tuple[list[tuple[str, Path, bool]], list[tuple
                                   ('frame_reuse/frame_copy', 'frame_copy', 'vulkan1.2', []),
                                   ('frame_reuse/frame_copy10', 'frame_copy', 'vulkan1.2', ['-DTEN_BIT']),
                                   ('frame_reuse/frame_copy16f', 'frame_copy', 'vulkan1.2', ['-DFLOAT_OUTPUT=rgba16f']),
-                                  ('frame_reuse/frame_copy11f', 'frame_copy', 'vulkan1.2', ['-DFLOAT_OUTPUT=r11f_g11f_b10f'])):
+                                  ('frame_reuse/frame_copy11f', 'frame_copy', 'vulkan1.2', ['-DFLOAT_OUTPUT=r11f_g11f_b10f']),
+                                  ('frame_reuse/frame_copy32f', 'frame_copy', 'vulkan1.2', ['-DFLOAT_OUTPUT=rgba32f']),
+                                  ('frame_reuse/uni_field', 'uni', 'vulkan1.2', ['-DUNI_GROUP=0']),
+                                  ('frame_reuse/uni_context', 'uni', 'vulkan1.2', ['-DUNI_GROUP=1']),
+                                  ('frame_reuse/uni_edit', 'uni', 'vulkan1.2', ['-DUNI_GROUP=2']),
+                                  ('frame_reuse/uni_carry', 'uni', 'vulkan1.2', ['-DUNI_GROUP=3']),
+                                  ('frame_reuse/uni_fill', 'uni', 'vulkan1.2', ['-DUNI_GROUP=4']),
+                                  ('frame_reuse/uni_shown', 'uni', 'vulkan1.2', ['-DUNI_GROUP=5']),
+                                  ('frame_reuse/uni_shown16u', 'uni', 'vulkan1.2', ['-DUNI_GROUP=5', '-DUNORM16_OUTPUT']),
+                                  ('frame_reuse/uni_quant', 'uni', 'vulkan1.2', ['-DUNI_GROUP=6']),
+                                  ('frame_reuse/uni_screen', 'uni', 'vulkan1.2', ['-DUNI_GROUP=7']),
+                                  ('frame_reuse/uni_join', 'uni', 'vulkan1.2', ['-DUNI_GROUP=8']),
+                                  ('frame_reuse/uni_display', 'uni', 'vulkan1.2', ['-DUNI_GROUP=9']),
+                                  ('frame_reuse/uni_display16u', 'uni', 'vulkan1.2', ['-DUNI_GROUP=9', '-DUNORM16_OUTPUT'])):
         spv = gdir / f'{kname.replace("/", "_")}.spv'
         run_checked([str(GLSLANG), '-V', '--target-env', env, *defs, str(fr_src / f'{src}.comp'), '-o', str(spv)])
         fr_list.append((kname, spv, False))
+    # [Network] Resize History on the D3D12 passthrough: a feature's network history (a buffer of lin_pitch rows) into another
+    # extent (nr_d3d12_passthrough_net.cpp carry_history), RGBA16F / RGBA32F
+    for v, defs in (('16', []), ('32', ['-DHIST_32F'])):
+        spv = gdir / f'net_hist_resize{v}.spv'
+        run_checked([str(GLSLANG), '-V', '--target-env', 'vulkan1.2', *defs,
+                     str(ROOT / 'windows' / 'shaders' / 'history' / 'hist_resize.comp'), '-o', str(spv)])
+        fr_list.append((f'net/hist_resize{v}', spv, False))
 
     return renodx_glsl, il_list, w2_list, fr_list
 
@@ -645,7 +697,7 @@ def main() -> int:
         raise FileNotFoundError('missing llvm-objdump-21')
     mesa_paths()
     targets = [
-        ('gfx1201', 0x4E, 128, ROOT / 'windows' / 'data' / 'aco' / 'd3d12_outer.nra'),
+        ('gfx1201', 0x4E, 128, ROOT / 'windows' / 'data' / 'aco' / 'rdna4' / 'd3d12_outer.nra'),
         ('phoenix', 0x44, 256, ROOT / 'windows' / 'data' / 'aco' / 'rdna3' / 'd3d12_outer.nra'),
     ]
     if len(sys.argv) > 1:

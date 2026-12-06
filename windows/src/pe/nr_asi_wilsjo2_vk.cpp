@@ -42,6 +42,7 @@ struct Surface {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0;
+    uint32_t pw = 0, ph = 0;   // (a dynamic resolution) the picture it holds when smaller than the image (FlowIo::resize); 0: all
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
 };
 
@@ -132,11 +133,13 @@ Surface make_surface(VkCommandBuffer cmd, VkFormat format, uint32_t w, uint32_t 
 w2::Image image_of(const Surface& s) {
     w2::Image i;
     i.image = s.image; i.format = s.format; i.width = s.width; i.height = s.height; i.layout = VK_IMAGE_LAYOUT_GENERAL;
+    if (s.pw && s.ph) { i.extent_w = s.width; i.extent_h = s.height; i.width = s.pw; i.height = s.ph; }   // (a dynamic resolution)
     return i;
 }
 w2::Image image_of(const Wilsjo2VkImage& g) {
     w2::Image i;
     i.image = g.image; i.format = g.format; i.width = g.width; i.height = g.height; i.layout = g.layout;
+    if (g.extent_w > g.width || g.extent_h > g.height) { i.extent_w = g.extent_w; i.extent_h = g.extent_h; }   // (the .asi's copy)
     return i;
 }
 nr::dlssnr::VkImageRef ref_of(const Surface& s) {
@@ -152,6 +155,7 @@ nr::dlssnr::VkImageRef ref_of(const Wilsjo2VkImage& g) {   // a guide of the gam
     nr::dlssnr::VkImageRef r;
     r.image = uint64_t(reinterpret_cast<uintptr_t>(g.image));
     r.format = uint32_t(g.format); r.width = g.width; r.height = g.height;
+    if (g.extent_w > r.width || g.extent_h > r.height) { r.width = g.extent_w; r.height = g.extent_h; }   // (its own extent)
     r.layout = uint32_t(g.layout);
     r.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     return r;
@@ -299,6 +303,13 @@ public:
         if (auto* x = static_cast<Surface*>(s.h)) { ::nr::asi::retire(*x); delete x; }
         s = {};
     }
+    // (a dynamic resolution) our surfaces may be larger than their pictures
+    bool sized() const override { return true; }
+    void resize(w2::Surf s, uint32_t w, uint32_t h) override {
+        if (!s || is_game(s)) return;
+        auto* x = static_cast<Surface*>(s.h);
+        if (w < x->width || h < x->height) { x->pw = w; x->ph = h; } else { x->pw = x->ph = 0; }
+    }
     void use(w2::Surf, w2::Access) override {}
     bool record(const Recorder& fn) override {
         return ::nr::asi::record(cmd_, [&](VkCommandBuffer vk, nr::pe::Session& session) {
@@ -378,6 +389,7 @@ public:
         facts_.pre_history = x.pre_history; facts_.noise_every_frame = x.noise_every_frame;
         facts_.prep_outside = x.prep_outside; facts_.prep_missing = x.prep_missing;
         facts_.fast_passes = x.fast_passes; facts_.fast_fallback = x.fast_fallback; facts_.fast_fallback_spatial = x.fast_fallback_spatial; facts_.il_missing = x.il_missing;
+        facts_.spatial_missing = x.spatial_missing;
         told_.emplace(&facts_);
         route::note_pass(f_->flags, 1.0f, f_->depth_rect.width, f_->depth_rect.height, f_->out_w ? f_->out_w : w_,
                          f_->out_h ? f_->out_h : h_);   // as on D3D12
@@ -424,6 +436,7 @@ private:
             nr::dlssnr::VkImageRef r;
             r.image = uint64_t(reinterpret_cast<uintptr_t>(target_->image));
             r.format = uint32_t(target_->format); r.width = target_->width; r.height = target_->height;
+            if (target_->extent_w > r.width || target_->extent_h > r.height) { r.width = target_->extent_w; r.height = target_->extent_h; }   // (its own extent)
             r.layout = uint32_t(target_->layout); r.usage = target_->usage;
             return r;
         }
@@ -456,7 +469,8 @@ bool run_in_session(VkCommandBuffer cmd, Wilsjo2VkOwner& o, const Wilsjo2VkFrame
         o.flow = w2::FlowState{};
         o.own_flow = false;
     }
-    if (o.session && (o.session_w != w || o.session_h != h)) { nr::dlssnr::release_vk(o.session); o.session = nullptr; }
+    // (its NR feature kept across sizes: each evaluate carries its own - a dynamic resolution keeps the layer's state)
+    if (o.session) { o.session_w = w; o.session_h = h; }
     if (!o.session) {
         int rc = 0;
         o.session = nr::dlssnr::create_vk_asi(w, h, &rc);
@@ -469,6 +483,12 @@ bool run_in_session(VkCommandBuffer cmd, Wilsjo2VkOwner& o, const Wilsjo2VkFrame
     route::W2Present wp;
     wp.settings = &s; wp.hdr = before_upscale ? f.hdr_before : f.hdr;
     wp.at_present = o.at_present; wp.before_upscale = before_upscale; wp.pre_exposure = f.pre_exposure;
+    if (f.exposure.image) {   // (as the flow here reads it: io.game(f.exposure))
+        wp.vk_exposure = uint64_t(reinterpret_cast<uintptr_t>(f.exposure.image));
+        wp.vk_exposure_format = uint32_t(f.exposure.format);
+        wp.vk_exposure_width = f.exposure.width; wp.vk_exposure_height = f.exposure.height;
+        wp.vk_exposure_layout = uint32_t(f.exposure.layout);
+    }
     route::CallW2Present present(&wp);
     route::CallStyle style(false);
     route::note_pass(f.flags, 1.0f, f.depth_rect.width, f.depth_rect.height, f.out_w ? f.out_w : w, f.out_h ? f.out_h : h);
@@ -500,7 +520,11 @@ bool float_frame(VkFormat f) {
     }
 }
 bool test_session() {   // (as nr_asi_wilsjo2.cpp's: NR_TEST_W2_SESSION=1, gates only)
-    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && (e[0] == '1' || e[0] == '2'); }();
+    return on;
+}
+bool test_session_any() {   // (NR_TEST_W2_SESSION=2: every frame, float frames too - gates only)
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && e[0] == '2'; }();
     return on;
 }
 }  // namespace
@@ -520,7 +544,7 @@ bool wilsjo2_run_vk(VkCommandBuffer cmd, Wilsjo2VkOwner& o, const Wilsjo2VkFrame
     const bool hdr = before_upscale ? f.hdr_before : f.hdr;   // the image processed decides (as ff.hdr below)
     // (IsHDR on a non-float frame is not HDR: the project's rule, wilsjo2_frame / RenoDX's encode)
     const bool sdr = !hdr && (o.at_present || !float_frame(target.format));
-    if ((s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering()) || (test_session() && sdr)) && !o.bridge12)
+    if ((s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering()) || (test_session() && (sdr || test_session_any()))) && !o.bridge12)
         return run_in_session(cmd, o, f, s, target, w, h, before_upscale);
     if (o.session) { nr::dlssnr::release_vk(o.session); o.session = nullptr; }
     // this Present's frames on time (a frame reuse of this layer's that delayed them is not running now; bridge12: the
@@ -532,6 +556,7 @@ bool wilsjo2_run_vk(VkCommandBuffer cmd, Wilsjo2VkOwner& o, const Wilsjo2VkFrame
     w2::FlowFrame ff;
     ff.target = io.game(target);
     ff.width = w; ff.height = h;
+    ff.cap_w = std::max(target.extent_w, w); ff.cap_h = std::max(target.extent_h, h);   // (a dynamic resolution: the copy's extent)
     switch (target.format) {
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_R16G16B16A16_UNORM:

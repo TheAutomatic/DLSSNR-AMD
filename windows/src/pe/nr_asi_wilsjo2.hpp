@@ -25,7 +25,8 @@ struct Wilsjo2Frame {
     ID3D12Resource *depth = nullptr, *motion = nullptr, *exposure = nullptr;
     D3D12_RESOURCE_STATES depth_state{}, motion_state{}, exposure_state{};
     uint32_t flags = 0;                 // DLSS.Feature.Create.Flags as known (0 unknown)
-    bool hdr = false;                   // ColourIsLinearHdr (OptiScaler fixes 5 and 7)
+    bool hdr = false;                   // ColourIsLinearHdr (OptiScaler fixes 5 and 7): after the upscaler (the output's format)
+    bool hdr_before = false;            // ... before it: the flags and the colour's format (the image processed there)
     bool reset = false;
     float pre_exposure = 1.0f;          // DLSS.Pre.Exposure as given (sanitised by the flow)
     float mv_x = 1.0f, mv_y = 1.0f;     // the game's MV scale (non-finite or 0 -> 1)
@@ -102,6 +103,7 @@ struct Wilsjo2VkImage {
     VkImage image = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0;
+    uint32_t extent_w = 0, extent_h = 0;   // (a dynamic resolution) the image's own size when larger than width x height
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageUsageFlags usage = 0;   // its usage where known (0: unknown)
 };

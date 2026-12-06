@@ -16,6 +16,8 @@ out=${2:?usage: extract_model.sh <nvngx_dlssnr.dll or .zip> <output folder>}
 [[ -d "$out" ]] || { echo "no such output folder: $out" >&2; exit 1; }
 out=$(cd -- "$out" && pwd)
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
+# The package folder stays as shipped: no bytecode cache beside the scripts (one imports another).
+export PYTHONDONTWRITEBYTECODE=1
 
 sha_3108=e16bcf15e16e13f527491cdf7845b2fe6521a738d8f7c9c721866a8496e1fc8e
 sha_3109=2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f

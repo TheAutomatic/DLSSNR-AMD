@@ -395,6 +395,9 @@ struct ModelPack {
     std::map<std::string, std::pair<uint64_t, uint64_t>> index;   // name -> offset, size
 };
 ModelPack g_pack;
+// g_pack's reads and writes (never held across a GPU submit: a build's own lock is, so slurp - read from a frame's runtime too
+// - does not take that one)
+std::recursive_mutex g_pack_lock;
 bool open_model_pack(const std::string& file, const std::string& root, std::string* why) {
     std::ifstream f(nr::u8::path(file), std::ios::binary);
     char magic[8];
@@ -413,11 +416,13 @@ bool open_model_pack(const std::string& file, const std::string& root, std::stri
             !f.read(reinterpret_cast<char*>(&size), 8)) { if (why) *why = "model pack index is damaged"; return false; }
         p.index[name] = {off, size};
     }
-    g_pack = std::move(p);
+    { std::lock_guard<std::recursive_mutex> g(g_pack_lock); g_pack = std::move(p); }
     return true;
 }
+static std::recursive_mutex g_build_lock;
 std::vector<uint8_t> slurp(const std::string& p) {
     if (std::getenv("NR_WEIGHT_TRACE")) std::fprintf(stderr, "weight-read %s\n", p.c_str());
+    std::lock_guard<std::recursive_mutex> pack_read(g_pack_lock);   // (g_pack: another thread's build may be opening a pack)
     if (!g_pack.file.empty() && p.size() > g_pack.root.size() &&
         p.compare(0, g_pack.root.size(), g_pack.root) == 0 &&
         (p[g_pack.root.size()] == '/' || p[g_pack.root.size()] == '\\')) {
@@ -429,7 +434,8 @@ std::vector<uint8_t> slurp(const std::string& p) {
         std::ifstream f(nr::u8::path(g_pack.file), std::ios::binary);
         std::vector<uint8_t> v(size_t(it->second.second));
         if (!f.seekg(std::streamoff(it->second.first)) ||
-            !f.read(reinterpret_cast<char*>(v.data()), std::streamsize(v.size()))) return {};
+            !f.read(reinterpret_cast<char*>(v.data()), std::streamsize(v.size())))   // listed, not read: never "absent"
+            throw std::runtime_error("model pack: " + name + " could not be read from " + g_pack.file);
         return v;
     }
     std::ifstream f(nr::u8::path(p), std::ios::binary);
@@ -1197,6 +1203,13 @@ std::vector<float> load_f16(const std::string& p) {
         v[i] = tin::f16_to_f(uint16_t(b[2 * i] | (b[2 * i + 1] << 8)));
     return v;
 }
+// A table sliced by fixed lengths: at least `n` values, else the build fails with the file (a table read empty was once
+// sliced past its end - a bridge build read address 0 there)
+void need_values(const std::vector<float>& v, size_t n, const std::string& p) {
+    if (v.size() >= n) return;
+    std::fprintf(stderr, "%s: %zu values, need %zu\n", p.c_str(), v.size(), n);
+    throw std::runtime_error("weight table missing or truncated: " + p);
+}
 // **How far apart, in encodings.** "91% of bytes agree" cannot tell a layer
 // whose values land one rounding step away from one that computes something
 // else in 9% of its output, and those two want completely different work. e4m3
@@ -1526,6 +1539,10 @@ struct NrSession {
     std::shared_ptr<struct GraphAct> given_act;
     double act_slack = 1.0;
     bool act_shared = false;   // this build took given_act
+    // build_shared in an activation arena of its own (RuntimeConfig::own_act): made there, the arena every recording of
+    // this runtime runs in and retarget zero fills
+    bool want_own_act = false;
+    std::shared_ptr<struct GraphAct> own_act;
     // Make the slot ready for this runtime's plan, in the recording: nothing when it already is.
     void retarget(VkCommandBuffer cmd);
     // A plan only (the resize path): build() lowers and stops before the device (returns 4) with `core` set.
@@ -1662,8 +1679,7 @@ struct GraphCore {
 // a game can build two networks at once (the D3D12 and the Vulkan session each
 // have a background build thread): one build at a time. A session keeps what it
 // needs of them (persist_err, tc_*), and recording reads only that. Recursive:
-// a build runs its arena-layout probe build on the same thread.
-static std::recursive_mutex g_build_lock;
+// a build runs its arena-layout probe build on the same thread. (g_build_lock: defined above slurp; slurp takes g_pack_lock)
 
 int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_plan) {
     if (share) return build_shared(argc, argv);   // no layout globals: not one of the builds the lock orders
@@ -1695,7 +1711,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
         if (!open_model_pack(pack, unp, &why)) { std::fprintf(stderr, "%s\n", why.c_str()); return 1; }
         std::printf("model pack: %s (%zu entries)\n", pack, g_pack.index.size());
         if (const char* v = arg(argc, argv, "--model-pack-variant")) {
-            g_pack.variant = v;
+            { std::lock_guard<std::recursive_mutex> g(g_pack_lock); g_pack.variant = v; }
             size_t n = 0;
             for (const auto& e : g_pack.index) n += e.first.compare(0, g_pack.variant.size() + 1, g_pack.variant + "/") == 0;
             if (!n) { std::fprintf(stderr, "the model pack has no %s entries (run the installer again)\n", v); return 1; }
@@ -1893,7 +1909,9 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
         if (g_vit_sink && !sink_cols_only && !g_pack.variant.empty() && g_pack.variant.find('-') == std::string::npos) {
             const std::string v = g_pack.variant + "-sink";
             const auto it = g_pack.index.lower_bound(v + "/");
-            if (it != g_pack.index.end() && it->first.compare(0, v.size() + 1, v + "/") == 0) g_pack.variant = v;
+            if (it != g_pack.index.end() && it->first.compare(0, v.size() + 1, v + "/") == 0) {
+                std::lock_guard<std::recursive_mutex> g(g_pack_lock); g_pack.variant = v;
+            }
         }
         std::printf("ViT raster %dx%d: padding rows %d edge / %d zero, columns %d / %d; tokens computed %u%s%s%s\n", rw, rh,
                     edge_rows, zero_rows, edge_cols, zero_cols, g_vit_tail ? g_vit_tail : uint32_t(rh * rw),
@@ -2571,6 +2589,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 : 0u;
             {
                 const std::vector<float> raw = load_f16(std::string(base) + ".attn_pos_bias.bin");
+                need_values(raw, size_t(heads) * 4096, std::string(base) + ".attn_pos_bias.bin");
                 std::vector<float> bias(size_t(heads) * 4096);
                 for (int h = 0; h < heads; ++h) {
                     const std::vector<float> one(raw.begin() + size_t(h) * 4096,
@@ -2647,11 +2666,13 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 const size_t rbase = padded ? 8u
                     : (flag(argc, argv, "--rs-last") && r.size() >= size_t(C)
                            ? r.size() - size_t(C) : 0u);
+                need_values(r, rbase + size_t(C), std::string(base) + ".residual_scale.bin");
+                need_values(a, size_t(C), std::string(base) + ".attn_residual_scale.bin");
                 std::vector<float> rs(r.begin() + long(rbase), r.begin() + long(rbase) + C);
                 std::vector<float> ars(a.begin(), a.begin() + C);
                 const std::vector<uint8_t> sb = slurp(std::string(base) + ".scalars_b.bin");
                 std::vector<float> sc(sb.size() / 4);
-                if (!sb.empty()) std::memcpy(sc.data(), sb.data(), sb.size());
+                if (!sc.empty()) std::memcpy(sc.data(), sb.data(), sc.size() * 4);   // (whole floats only)
                 const bool residual_half=weight_layout==4 || weight_layout==5;
                 p.rs_off = residual_half ? uint32_t(put_f16(rs)/2) : uint32_t(put_f32(rs)/4);
                 p.ars_off = residual_half ? uint32_t(put_f16(ars)/2) : uint32_t(put_f32(ars)/4);
@@ -3777,6 +3798,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             p.w_off = uint32_t(put(tin::tile_blocked(qkv.data(), 1536, 512), 256));
             {
                 const std::vector<float> raw = load_f16(std::string(base) + ".attn_pos_bias.bin");
+                need_values(raw, 16u * 4096u, std::string(base) + ".attn_pos_bias.bin");
                 std::vector<float> bias(16u * 4096u);
                 for (int h = 0; h < 16; ++h) {
                     const std::vector<float> one(raw.begin() + size_t(h) * 4096,
@@ -6136,7 +6158,8 @@ std::shared_ptr<const GraphCore> NrSession::make_core(int argc, char** argv) {
 
 void NrSession::retarget(VkCommandBuffer cmd) {
     if (!arenas || !core) return;
-    const bool zero = arenas->act->loaded != core->id, tail = arenas->loaded != core->id;
+    GraphAct& ga = own_act ? *own_act : *arenas->act;   // (an arena of its own: that one - RuntimeConfig::own_act)
+    const bool zero = ga.loaded != core->id, tail = arenas->loaded != core->id;
     if (!zero && !tail) return;
     const GraphCore& c = *core;
     // After everything the queue ran before (the previous plan's frames read the arena and the tail).
@@ -6158,7 +6181,7 @@ void NrSession::retarget(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     arenas->loaded = core->id;
-    arenas->act->loaded = core->id;
+    ga.loaded = core->id;
 }
 
 bool NrSession::make_images(int argc, char** argv) {
@@ -6325,6 +6348,16 @@ int NrSession::build_shared(int argc, char** argv) {
         }
     if (pre != 1) throw std::runtime_error("shared network: no pre block to give the source extent");
     if (!ctx.device) ctx.create();
+    if (want_own_act) {   // RuntimeConfig::own_act (zero filled by the first recording: retarget - it holds no plan yet)
+        auto a = std::make_shared<GraphAct>();
+        const size_t room = (c.act_total + 255) / 256 * 256;
+        {
+            nr::vram::Scope kind(nr::vram::kActivations);
+            a->device = ctx.device; a->buf = ctx.buffer(room); a->cap = room;
+        }
+        own_act = std::move(a);
+        act = own_act->buf;
+    }
     // Inside a recording every pipeline comes from the ones made already (Context::registry_only): no cache to read.
     if (!ctx.registry_only)
         if (const char* cache_path = arg(argc, argv, "--pipeline-cache"))

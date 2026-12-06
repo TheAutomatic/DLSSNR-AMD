@@ -23,6 +23,7 @@
 #include "nr_ini_network.hpp"
 #include "nr_pe_log.hpp"
 #include "nr_d3d12_direct_state.hpp"
+#include "nr_d3d12_outer_elf.hpp"
 #include "nr_vram_ledger.hpp"
 
 #include <windows.h>
@@ -35,6 +36,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <cctype>
 #include <mutex>
 #include <thread>
 #include <tuple>
@@ -83,7 +85,7 @@ bool slurp(const std::wstring& path, std::vector<uint8_t>* out) {
     std::fclose(f);
     return ok;
 }
-// The record's name: FNV-1a 64 of the kernel's SPIR-V (as windows/data/aco/records names its files).
+// The record's name: FNV-1a 64 of the kernel's SPIR-V (as windows/data/aco/rdna4/records names its files).
 uint64_t fnv1a64(const uint8_t* p, size_t n) {
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
@@ -93,12 +95,13 @@ uint64_t fnv1a64(const uint8_t* p, size_t n) {
 // ---- a kernel's pipeline: its ACO record wrapped into a PAL ELF (nr_d3d12_passthrough_elf.hpp)
 // ------------------------
 struct KernElf { uint32_t dims[3]{}; std::string stem; std::vector<uint8_t> elf_bytes; std::set<uint32_t> e4m3;
-                 std::vector<uint32_t> aliases; };
+                 std::vector<uint32_t> aliases; uint32_t declared_end = 0; };
 // RDNA3's stand-ins: the storage-buffer bindings that hold e4m3 data (nrvk.hpp's e4m3_view_bindings, the same rule: the
 // block's name *E4M3*, *Pair4, Act, Act4 - bound to the FP16 twin) and the alias bindings (nrvk.hpp kAliasBase = 16 + k:
 // a raw-word view of the buffer at binding k, bound to that buffer itself), in binding order.
 constexpr uint32_t kAliasBase = 16;
-void rdna3_bindings(const std::vector<uint8_t>& spv, std::set<uint32_t>* e4m3, std::vector<uint32_t>* aliases) {
+void rdna3_bindings(const std::vector<uint8_t>& spv, std::set<uint32_t>* e4m3, std::vector<uint32_t>* aliases,
+                    uint32_t* declared_end) {
     const size_t words = spv.size() / 4;
     const auto at = [&](size_t i) { uint32_t v = 0; std::memcpy(&v, spv.data() + 4 * i, 4); return v; };
     std::map<uint32_t, std::string> names;
@@ -119,6 +122,7 @@ void rdna3_bindings(const std::vector<uint8_t>& spv, std::set<uint32_t>* e4m3, s
         const auto p = pointee.find(v.second);
         if (b == binding.end() || p == pointee.end()) continue;
         if (b->second >= kAliasBase) { alias_set.insert(b->second); continue; }
+        *declared_end = std::max(*declared_end, b->second + 1);
         const std::string& n = names[p->second];
         if (n.find("E4M3") != std::string::npos || n.find("Pair4") != std::string::npos || n == "Act" || n == "Act4")
             e4m3->insert(b->second);
@@ -259,7 +263,7 @@ struct Built {
     // RDNA3: the bindings that read an FP16 twin (e4m3 views: the arena's and the weights' twins) and the alias
     // bindings (kAliasBase + k: raw-word views of buffer k), from the stand-in's interface
     struct Kern { ID3D12PipelineState* pso = nullptr; uint32_t tag = 0; Family fam; std::set<uint32_t> e4m3;
-                  std::vector<uint32_t> aliases; };
+                  std::vector<uint32_t> aliases; uint32_t declared_end = 0; };
     std::map<std::string, Kern> kern;
     Kern t_pre, t_post, t_grade;                  // the temporal pre / post (t_grade.pso null: no Style grade)
     Kern t_post16, t_grade16;                     // the RGBA16F history's post (t_post16.pso null: none)
@@ -325,6 +329,12 @@ struct Built {
     uint32_t tables = 0;                          // per frame: the noise jobs (the frame that makes the table) + dispatches
     uint64_t slot_bytes = 0;                      // one frame's ring slot: the tables, then the params
     bool retargeted = false;
+    uint64_t abandoned_seen = 0;   // nr::gpu::split_runs_abandoned as this network's last record saw it
+    // Further activation arenas (AcoNetwork::arena(k), k >= 1: a layer's own - unidirectional frame reuse split, its network
+    // in parts: a stack's pass 1, or its one pass beside another layer on this network), each with its RDNA3 twin, made at its
+    // first use (zero: fresh committed resources), and what split_runs_abandoned was when it last ran there
+    struct Arena { ID3D12Resource *act = nullptr, *act_e = nullptr; uint64_t abandoned_seen = 0; };
+    std::map<uint32_t, Arena> arenas;
     bool table_uav = false;                       // the table buffer's state: UNORDERED_ACCESS (else COPY_DEST)
     uint64_t used = 0;
     int net = -1;
@@ -343,6 +353,7 @@ struct Built {
         release(done);
         release(act); release(wgt); release(wgt_upload); release(stand); release(noise); release(sink); release(table);
         release(act_e); release(wgt_e); release(wgt_e_upload);
+        for (auto& [k, a] : arenas) { release(a.act); release(a.act_e); }
     }
 };
 
@@ -468,7 +479,7 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
         KernElf k;
         // RDNA3: the gfx11 machine the driver took (the first kernel tries them: gfx1100 first)
         const uint32_t mach = b->rdna3 ? (gfx11_mach() ? gfx11_mach() : uint32_t(elf::kGfx11Mach[0])) : 0u;
-        if (b->rdna3) rdna3_bindings(spv, &k.e4m3, &k.aliases);
+        if (b->rdna3) rdna3_bindings(spv, &k.e4m3, &k.aliases, &k.declared_end);
         if (!elf::load_kernel_elf(b->plan.spv_dir, aco, spv, &k.elf_bytes, k.dims, &stem, &err, mach)) {
             nr::pe::log("[d3d12] %s: %s", path.c_str(), err.c_str());
             return false;
@@ -561,6 +572,9 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
         }
         k->e4m3 = c.e4m3;
         k->aliases = c.aliases;
+        const bool persistent_swin = kern.rfind("fswinp", 0) == 0 && kern.size() > 6 &&
+            (std::isdigit(static_cast<unsigned char>(kern[6])) || kern.compare(6, 2, "ds") == 0 || kern.compare(6, 2, "up") == 0);
+        k->declared_end = persistent_swin ? c.declared_end : 0;
         return true;
     };
     for (const auto& [kern, c] : found)
@@ -687,6 +701,96 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
 class AcoNetwork final : public D3d12PassthroughNetwork {
 public:
     AcoNetwork() : shared_(std::make_shared<Shared>()) {}
+    // zero_arena's source: a committed buffer (D3D12 zeroes those), copied over the arena in pieces
+    static constexpr uint64_t kZeroBytes = 16ull << 20;
+    ID3D12Resource* zero_ = nullptr;
+    void zero_arena(ID3D12GraphicsCommandList* cmd, ID3D12Resource* act, ID3D12Resource* act_e) {
+        if (!zero_) zero_ = buffer(device_, D3D12_HEAP_TYPE_DEFAULT, kZeroBytes, D3D12_RESOURCE_STATE_COPY_SOURCE, false);
+        if (!zero_) { nr::pe::log("[d3d12] the network's working memory could not be made afresh (no zero buffer)"); return; }
+        D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        cmd->ResourceBarrier(1, &uav);   // (after every run the queue had before)
+        for (ID3D12Resource* r : {act, act_e}) {
+            if (!r) continue;
+            transition(cmd, r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            const uint64_t n = r->GetDesc().Width;
+            for (uint64_t o = 0; o < n; o += kZeroBytes) cmd->CopyBufferRegion(r, o, zero_, 0, (std::min)(kZeroBytes, n - o));
+            transition(cmd, r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        nr::pe::log("[d3d12] a network run in parts was left unfinished: the network's working memory made afresh");
+    }
+    // ---- [Network] Resize History (the Vulkan runtime's carry_history) -------------------------------------------------
+    // the switch, read from dlssnr-amd.ini once a second (as the session's resize_history_poll)
+    bool resize_history_ = false;
+    bool owner_pending_ = false;   // this record took its feature from another network: the owner written at its success
+    std::chrono::steady_clock::time_point resize_read_{};
+    bool resize_history() {
+        const auto now = std::chrono::steady_clock::now();
+        if (resize_read_ == std::chrono::steady_clock::time_point{} || now - resize_read_ > std::chrono::seconds(1)) {
+            resize_read_ = now;
+            std::string v = nr::ini_network_key(std::string(nr::pe::module_folder()) + "\\dlssnr-amd.ini", "resize history");
+            for (auto& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+            resize_history_ = v == "1" || v == "true" || v == "on" || v == "yes";
+        }
+        return resize_history_;
+    }
+    ID3D12RootSignature* carry_rs_ = nullptr;
+    nr::pe::d3d12_outer::OuterKernel carry_k_[2];   // net/hist_resize16 / 32, made the first time a history is carried
+    nr::pe::d3d12_outer::OuterHeapPool carry_pool_;
+    bool carry_pool_ready_ = false;
+    bool carry_failed_ = false;
+    // The feature's history as its last network (`from`: its extent and model) would have read it next, scaled into what
+    // this record reads (`fs`, this network's) - the latch, seed and input domain with it. False: nothing carried (its last
+    // network gone, its history not latched, another precision, the kernel not made): the history starts afresh.
+    bool carry_history(ID3D12GraphicsCommandList* cmd, const std::tuple<uint32_t, uint32_t, std::string>& from, FeatureState& fs,
+                       bool f16) {
+        if (carry_failed_ || !cmd || !fs.hist[fs.hcur]) return false;
+        FeatureState* old = nullptr;
+        Built* old_net = nullptr;
+        for (auto& [key, ob] : nets_)
+            if (ob && ob.get() != current_ && ob->w == std::get<0>(from) && ob->h == std::get<1>(from) && ob->plan.model == std::get<2>(from))
+                if (auto it = ob->features.find(temporal_.feature); it != ob->features.end() && it->second) { old = it->second.get(); old_net = ob.get(); break; }
+        if (!old || !old->latch || old->f16 != f16 || !old->hist[old->hcur]) return false;
+        const uint32_t k = f16 ? 0u : 1u;
+        std::string why;
+        if (!carry_rs_ && !nr::pe::d3d12_outer::create_outer_root_signature(device_, &carry_rs_, &why)) carry_rs_ = nullptr;
+        if (carry_rs_ && !carry_k_[k].pso) {
+            auto arch = nr::pe::d3d12_outer::shared_archive(&why);
+            if (!arch || !arch->build_kernel(device_, f16 ? "net/hist_resize16" : "net/hist_resize32", &carry_k_[k], &why))
+                carry_k_[k] = {};
+        }
+        if (carry_rs_ && carry_k_[k].pso && !carry_pool_ready_) {
+            carry_pool_ready_ = carry_pool_.init(device_, 16, [](const nr::gpu::Ticket& t) { return nr::pe::d3d12_direct::completed(t); },
+                                                 [](IUnknown* r) { r->Release(); }, &why);
+            if (!carry_pool_ready_) why = "its descriptor pool: " + why;
+        }
+        if (!carry_rs_ || !carry_k_[k].pso || !carry_pool_ready_) {
+            carry_failed_ = true;
+            nr::pe::log("[d3d12] Resize History: a history cannot be carried to a new extent here (%s): it starts afresh there",
+                        why.c_str());
+            return false;
+        }
+        const nr::gpu::Ticket ticket = d3d12_direct::book(cmd);
+        const nr::pe::d3d12_outer::OuterSlot slot = carry_pool_.acquire(ticket, &why, carry_k_[k].desc_zero_bytes);
+        if (!slot.cpu) return false;
+        const uint32_t bpt = f16 ? 8u : 16u;
+        const uint32_t sw = std::get<0>(from), sh = std::get<1>(from), dw = current_->w, dh = current_->h;
+        struct { uint32_t src_size[2], dst_size[2], src_pitch, dst_pitch, pad[2]; } pc{
+            {sw, sh}, {dw, dh}, lin_pitch(sw, bpt), lin_pitch(dw, bpt), {0, 0}};
+        ID3D12Resource* const src = old->hist[old->hcur];
+        ID3D12Resource* const dst = fs.hist[fs.hcur];
+        slot.write_buf(carry_k_[k].find_binding(0), src, uint64_t(pc.src_pitch) * sh * bpt);
+        slot.write_buf(carry_k_[k].find_binding(1), dst, uint64_t(pc.dst_pitch) * dh * bpt);
+        slot.write_push(&pc, sizeof pc, &carry_k_[k]);
+        uav_barrier(cmd);   // (the history's last writer before)
+        slot.dispatch(cmd, carry_rs_, carry_k_[k], (dw + 15) / 16, (dh + 15) / 16, 1u, true);
+        uav_barrier(cmd);   // (the network's pre block reads it next)
+        touch_recording(old->gpu, ticket);   // (the old history is read by this list)
+        if (old_net) touch_recording(old_net->gpu, ticket);   // (and its network kept until then: a cache eviction waits)
+        fs.latch = true;
+        fs.seed = old->seed;
+        fs.domain = old->domain;
+        return true;
+    }
     ~AcoNetwork() override {
         {
             std::lock_guard<std::recursive_mutex> l(state_m_);
@@ -698,7 +802,10 @@ public:
         for (auto& r : retire_upload_) if (r.upload) r.upload->Release();
         if (stamps_map_) stamps_->Unmap(0, nullptr);
         release(stamps_); release(queries_);
-        release(rs_);
+        release(rs_); release(zero_);
+        carry_pool_.reset();
+        for (auto& k : carry_k_) release(k.pso);
+        release(carry_rs_);
         if (device_) device_->Release();
     }
     const char* name() const override { return name_.c_str(); }
@@ -719,6 +826,7 @@ public:
             retired_features_.push_back(std::move(r));
             b->features.erase(it);
         }
+        feature_owner_.erase(feature);
     }
 
     bool create(ID3D12Device* device, const char** why) override {
@@ -795,6 +903,7 @@ public:
             }
             current_shared_ = it->second;
             current_ = current_shared_.get();
+            last_ran_ = current_;
             current_->used = tick_;
             name_ = "the ACO network, " + current_->plan.model + ", " + std::to_string(current_->plan.disp.size()) + " dispatches, temporal";
             return true;
@@ -808,16 +917,36 @@ public:
             // starting the same build again every frame.
             const auto done_key = std::make_tuple(done->w, done->h, done->net);
             const auto ask_key = std::make_tuple(shared_->bw, shared_->bh, shared_->bnet);
-            if (nets_.size() >= kMaxExtents) {
-                auto lru = nets_.begin();
-                for (auto it = nets_.begin(); it != nets_.end(); ++it) if (it->second->used < lru->second->used) lru = it;
+            // (four networks - an alias, a second name of one, not counted apart - and every name of the one let go; never the
+            // one a frame last ran on, `last_ran_`: Resize History carries its history from it)
+            std::set<const Built*> held;
+            for (const auto& [k2, b2] : nets_) held.insert(b2.get());
+            if (held.size() >= kMaxExtents) {
+                const Built* lru = nullptr;
+                for (const auto& [k2, b2] : nets_) if (b2.get() != last_ran_ && (!lru || b2->used < lru->used)) lru = b2.get();
+                if (lru) {
+                    RetiredNet rn;
+                    {
+                        std::lock_guard<std::recursive_mutex> l(state_m_);
+                        for (auto it = nets_.begin(); it != nets_.end();)
+                            if (it->second.get() == lru) { if (!rn.net) rn.net = it->second; it = nets_.erase(it); } else ++it;
+                    }
+                    retired_.push_back(std::move(rn));
+                }
+            }
+            // (a name already holding another network - a model fallen back onto an existing one, an alias: that one retired,
+            // every name of it, as an evicted one - never freed while the GPU may still use it)
+            for (const auto& k2 : {done_key, ask_key}) {
+                const auto it = nets_.find(k2);
+                if (it == nets_.end() || !it->second || it->second == done) continue;
+                const Built* old = it->second.get();
                 RetiredNet rn;
-                rn.net = std::move(lru->second);
-                retired_.push_back(std::move(rn));
                 {
                     std::lock_guard<std::recursive_mutex> l(state_m_);
-                    nets_.erase(lru);
+                    for (auto a = nets_.begin(); a != nets_.end();)
+                        if (a->second.get() == old) { if (!rn.net) rn.net = a->second; a = nets_.erase(a); } else ++a;
                 }
+                retired_.push_back(std::move(rn));
             }
             auto& b = nets_[done_key];
             b = std::move(done);
@@ -831,6 +960,7 @@ public:
                 std::lock_guard<std::recursive_mutex> l(state_m_);
                 current_shared_ = b;
                 current_ = current_shared_.get();
+                last_ran_ = current_;
                 name_ = "the ACO network, " + b->plan.model + ", " + std::to_string(b->plan.disp.size()) + " dispatches, temporal";
                 nr::pe::log("[d3d12] network ACTIVE for %ux%u: %s (frames of this extent now run on the D3D12 network)", w, h, name_.c_str());
                 return true;
@@ -890,6 +1020,9 @@ public:
     void style_grade(bool on) override { grade_set_ = true; grade_want_ = on; }
     void style_grade_accel(bool on) override { accel_set_ = true; accel_want_ = on; }
     void split(ID3D12GraphicsCommandList* tail, uint32_t cut) override { split_tail_ = tail; split_cut_ = cut; }
+    void split_more(ID3D12GraphicsCommandList* tail, uint32_t cut) override { split_more_.push_back({tail, cut}); }
+    void parts_now(bool now) override { parts_now_ = now; }
+    void arena(uint32_t which) override { arena_ = which; }
     uint32_t steps() const override { return current_ ? uint32_t(current_->plan.disp.size()) : 0u; }
     void temporal(const NetTemporal& t) override { temporal_ = t; }
     uint32_t history_texel_bytes() const override {   // (record's own rule for the precision below)
@@ -914,6 +1047,17 @@ public:
         ID3D12GraphicsCommandList* const tail = split_cut_ > 0 && split_cut_ < b->plan.disp.size() ? split_tail_ : nullptr;
         const uint32_t cut = split_cut_;
         split_tail_ = nullptr; split_cut_ = 0;
+        const uint32_t arena_now = arena_;   // (arena(): this record's, taken once)
+        arena_ = 0;
+        auto* const extra = arena_now ? &b->arenas[arena_now] : nullptr;   // (a layer's own arena; null: the network's)
+        // ... further cuts (unidirectional frame reuse: N parts), each after the one before
+        std::vector<std::pair<ID3D12GraphicsCommandList*, uint32_t>> more;
+        if (tail)
+            for (const auto& m : split_more_)
+                if (m.first && m.second > (more.empty() ? cut : more.back().second) && m.second < b->plan.disp.size()) more.push_back(m);
+        split_more_.clear();
+        const bool now = parts_now_;   // (taken once, as the cuts)
+        parts_now_ = false;
         // [Network] History Precision as the caller last said (history_f16), the plan's ini value before that; RGBA16F
         // only when the folder has its posts (the runtime's h16_ok).
         const bool f16 = (f16_set_ ? f16_want_ : tp.history_f16) && b->t_post16.pso;
@@ -992,6 +1136,26 @@ public:
             fs = fresh.get();
             b->features[temporal_.feature] = std::move(fresh);
         }
+        // The feature recorded last by another network here (another extent - a dynamic resolution - or another network):
+        // what it left in this one earlier is not the frame before's - it starts afresh (the Vulkan routes' FeatureOwners
+        // in Runtime::record)
+        if (temporal_.feature) {
+            auto& owner = feature_owner_[temporal_.feature];
+            const auto mine = std::make_tuple(b->w, b->h, b->plan.model);
+            if (owner.first && owner.second != mine) {
+                // ([Network] Resize History = 1: the same network's history carried over, scaled - as the Vulkan routes'
+                // Runtime::carry_history; another network's is a cut)
+                const bool carried = !ext_hist && std::get<2>(owner.second) == b->plan.model && resize_history() &&
+                                     carry_history(cmd, owner.second, *fs, f16);
+                if (!carried) fs->latch = false;
+                if (++owner_switches_ <= 8)
+                    nr::pe::log("[d3d12] feature #%llu: now on the network at %ux%u (it ran at %ux%u): %s%s",
+                                (unsigned long long)temporal_.feature, b->w, b->h, std::get<0>(owner.second),
+                                std::get<1>(owner.second), carried ? "its history carried over, scaled (Resize History = 1)"
+                                : "its history starts afresh (as NVIDIA's at a new extent)", owner_switches_ == 8 ? "; not logged again" : "");
+            }
+            owner_pending_ = !(owner.first && owner.second == mine);   // (written at the record's success, below)
+        }
         fs->used = tick_;
         // The gate and the seed, the runtime's rule (Runtime::record_all):
         // with motion: the first-frame latch, DLSSNR.Reset, the input domain; the pre block's seed
@@ -1018,9 +1182,33 @@ public:
             else seed = 0;
         }
 
-        const uint64_t act_va = b->act->GetGPUVirtualAddress(), wgt_va = b->wgt->GetGPUVirtualAddress();
+        // The arena this record runs in (arena(): 1, the second - made here the first time, a fresh committed resource,
+        // zero as the first one is)
+        if (extra && !extra->act) {
+            {
+                nr::vram::Scope s_act(nr::vram::kActivations, b->net);
+                extra->act = buffer(device_, D3D12_HEAP_TYPE_DEFAULT, b->plan.act_total, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+                if (extra->act) nr::vram::track_d3d12(device_, extra->act, nr::vram::kActivations);
+                if (extra->act && b->rdna3) {
+                    extra->act_e = buffer(device_, D3D12_HEAP_TYPE_DEFAULT, b->plan.act_total * 2, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+                    if (extra->act_e) nr::vram::track_d3d12(device_, extra->act_e, nr::vram::kActivations);
+                }
+            }
+            if (!extra->act || (b->rdna3 && !extra->act_e) || (extra->act->GetGPUVirtualAddress() >> 48) != 0 ||
+                (extra->act_e && (extra->act_e->GetGPUVirtualAddress() >> 48) != 0)) {
+                release(extra->act); release(extra->act_e);
+                *why = "a layer's own working memory (unidirectional frame reuse, split) could not be made";
+                return false;
+            }
+            extra->abandoned_seen = nr::gpu::split_runs_abandoned.load(std::memory_order_acquire);
+            nr::pe::log("[d3d12] unidirectional frame reuse, split (a stack's pass 1, or one pass beside another layer): the %ux%u network's own working "
+                        "memory (%.0f MiB)", b->w, b->h, double(b->plan.act_total * (b->rdna3 ? 3 : 1)) / double(1 << 20));
+        }
+        ID3D12Resource* const arena_act = extra ? extra->act : b->act;
+        ID3D12Resource* const arena_act_e = extra ? extra->act_e : b->act_e;
+        const uint64_t act_va = arena_act->GetGPUVirtualAddress(), wgt_va = b->wgt->GetGPUVirtualAddress();
         // RDNA3's FP16 twins (0 on RDNA4)
-        const uint64_t act_e_va = b->act_e ? b->act_e->GetGPUVirtualAddress() : 0;
+        const uint64_t act_e_va = arena_act_e ? arena_act_e->GetGPUVirtualAddress() : 0;
         const uint64_t wgt_e_va = b->wgt_e ? b->wgt_e->GetGPUVirtualAddress() : 0;
         const uint64_t stand_va = b->stand->GetGPUVirtualAddress();
         const uint64_t sink_va = b->sink->GetGPUVirtualAddress();
@@ -1095,6 +1283,8 @@ public:
         const nr::gpu::Ticket record_ticket = d3d12_direct::book(cmd);
         // (split: what this record touches is in use until its second list has run too)
         const nr::gpu::Ticket tail_ticket = tail ? d3d12_direct::book(tail) : nr::gpu::Ticket{};
+        std::vector<nr::gpu::Ticket> more_tickets;
+        for (const auto& m : more) more_tickets.push_back(d3d12_direct::book(m.first));
         for (auto& u : b->upload) {
             for (uint32_t i = 0; i < kRing; ++i) {
                 const bool free = u.uses[i] ? d3d12_direct::completed(u.uses[i])
@@ -1137,10 +1327,12 @@ public:
         if (first) b->initialization = record_ticket;
         touch_recording(b->gpu, record_ticket);
         if (tail_ticket) touch_recording(b->gpu, tail_ticket);
+        for (const auto& t : more_tickets) if (t) touch_recording(b->gpu, t);
         if (fs) {
             fs->last_frame = int64_t(frame);
             touch_recording(fs->gpu, record_ticket);
             if (tail_ticket) touch_recording(fs->gpu, tail_ticket);
+            for (const auto& t : more_tickets) if (t) touch_recording(fs->gpu, t);
         }
         slot_buf->owner[slot_i] = frame;
         if (first) {
@@ -1157,6 +1349,13 @@ public:
                     transition(cmd, b->wgt_e, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
             }
+        }
+        // A network run in parts left unfinished somewhere (nr::gpu::split_runs_abandoned): the arena's sync words and tile
+        // counters count whole runs - made afresh (zero, as a new arena is) before this run; a first record's arena is new
+        uint64_t& abandoned_seen = extra ? extra->abandoned_seen : b->abandoned_seen;   // (each arena its own)
+        if (const uint64_t a = nr::gpu::split_runs_abandoned.load(std::memory_order_acquire); a != abandoned_seen) {
+            abandoned_seen = a;
+            if (!first || extra) zero_arena(cmd, arena_act, arena_act_e);
         }
         if (noise_made) {   // the stand-in goes behind every recording that bound it (this one included)
             RetiredUse r;
@@ -1192,7 +1391,11 @@ public:
                 else if (twin && r == WGT) put_buf(d, wgt_e_va, b->wgt_e->GetDesc().Width);
                 else put_buf(d, r == ACT ? act_va : wgt_va, r == ACT ? b->plan.act_total : b->wgt->GetDesc().Width);
             };
-            for (size_t bi = 0; bi < k.fam.buffers.size(); ++bi) {
+            // RDNA3 persistent Swin kernels (declared_end set only for them): no table entry for buffers past the
+            // last one the shader declares (nrvk.hpp Kernel::create: those records were compiled against it)
+            const size_t nbuf = b->rdna3 && !k.aliases.empty() && k.fam.images.empty() && k.declared_end
+                ? std::min<size_t>(k.declared_end, k.fam.buffers.size()) : k.fam.buffers.size();
+            for (size_t bi = 0; bi < nbuf; ++bi) {
                 put_res(reinterpret_cast<uint32_t*>(t + at), k.fam.buffers[bi], b->rdna3 && k.e4m3.count(uint32_t(bi)) != 0);
                 at += 16;
             }
@@ -1322,10 +1525,13 @@ public:
                 if (!stamp_uses_[i] && ts == kRing) ts = i;
             }
         }
-        const auto recording = ts < kRing ? d3d12_direct::book(cmd) : nr::gpu::Ticket{};
+        // (a network in more than two parts runs over several frames: not timed - unless they run one after another now,
+        // parts_now: then the second pair spans the second part's start to the last part's end)
+        const auto recording = ts < kRing && (more.empty() || now) ? d3d12_direct::book(cmd) : nr::gpu::Ticket{};
         const bool timed = bool(recording);
         if (timed) {
-            stamp_uses_[ts] = tail ? tail_ticket : recording;   // (split: read once the second list has run)
+            stamp_uses_[ts] = !more.empty() && !more_tickets.empty() && more_tickets.back() ? more_tickets.back()
+                            : tail ? tail_ticket : recording;   // (split: read once the last list has run)
             // A recording reset without execution has no timestamp result. Do not count a previous use's pair.
             std::memset(stamps_map_ + ts * 32, 0, 32);
             cmd->EndQuery(queries_, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4);
@@ -1344,6 +1550,12 @@ public:
                 uav_barrier(cmd);
                 cmd->SetComputeRootSignature(rs_);
                 if (timed) cmd->EndQuery(queries_, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4 + 2);
+            }
+            for (const auto& m : more) if (i == base + m.second) {   // the next part's list from its cut on
+                uav_barrier(cmd);
+                cmd = m.first;
+                uav_barrier(cmd);
+                cmd->SetComputeRootSignature(rs_);
             }
             const Built::Kern& k = *kern[i];
             const uint8_t* t = ring + uint64_t(i) * kTableBytes;
@@ -1408,6 +1620,8 @@ public:
                         gate ? 1 : 0);
             cpu_sum_ = 0; resets_ = 0;
         }
+        if (owner_pending_ && temporal_.feature) feature_owner_[temporal_.feature] = {true, std::make_tuple(b->w, b->h, b->plan.model)};
+        owner_pending_ = false;
         return true;
     }
 
@@ -1449,11 +1663,15 @@ private:
     ID3D12RootSignature* rs_ = nullptr;
     std::shared_ptr<Shared> shared_;
     std::map<std::tuple<uint32_t, uint32_t, int>, std::shared_ptr<Built>> nets_;
+    // which network (extent, model) recorded each feature last (record: a feature moved to another one starts afresh)
+    std::map<uint64_t, std::pair<bool, std::tuple<uint32_t, uint32_t, std::string>>> feature_owner_;
+    uint64_t owner_switches_ = 0;
     std::shared_ptr<Built> current_shared_;
     // `current_`/`last_want_`/`nets_` are written by the game's thread and read by the heartbeat's status line: a
     // reader copies the small fields under this lock, so a network the game drops cannot be freed under it.
     mutable std::recursive_mutex state_m_;
-    Built* current_ = nullptr;                   // ready()'s answer for this evaluate
+    Built* current_ = nullptr;
+    const Built* last_ran_ = nullptr;            // the network a frame last ran on (not cleared by a miss; compared only)                   // ready()'s answer for this evaluate
     bool building_ = false;                      // ready() said no only because a network is building
     int last_want_ = -1;
     // Each resource keeps all recordings that used it. A later queue's completion cannot retire an earlier
@@ -1480,6 +1698,9 @@ private:
     bool accel_set_ = false, accel_want_ = true;   // [Network] Style Grade Acceleration from the caller (style_grade_accel)
     ID3D12GraphicsCommandList* split_tail_ = nullptr;   // the next record's second list (split), from its dispatch split_cut_
     uint32_t split_cut_ = 0;
+    std::vector<std::pair<ID3D12GraphicsCommandList*, uint32_t>> split_more_;   // ... further cuts (split_more)
+    bool parts_now_ = false;   // (parts_now) ... executed one after another now: timed as one run
+    uint32_t arena_ = 0;   // the next record's activation arena (arena())
     int grade_form_said_ = 0;                      // the grade's form last said in the log (1 step by step, 2 closed form)
     NetTemporal temporal_;
     uint32_t plain_seed_ = 0;

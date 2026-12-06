@@ -5,6 +5,8 @@
 layout(local_size_x=16,local_size_y=16) in;
 layout(binding=0) uniform sampler2D Source;
 layout(binding=1,rgba16f) uniform writeonly image2D Target;
+// the picture's logical extent (0: the image's): nothing written past it (a part of a larger texture)
+layout(push_constant) uniform Push { uvec2 size; } pc;
 
 const float m1=2610.0/16384.0, m2=2523.0/32.0;
 const float c1=3424.0/4096.0, c2=2413.0/128.0, c3=2392.0/128.0;
@@ -25,7 +27,7 @@ float transfer(float v) {
 }
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);
-    if(any(greaterThanEqual(p,imageSize(Target))))return;
+    if(any(greaterThanEqual(p,pc.size.x!=0u?ivec2(pc.size):imageSize(Target))))return;
     vec4 v=texelFetch(Source,p,0);
     imageStore(Target,p,vec4(transfer(v.r),transfer(v.g),transfer(v.b),v.a));
 }

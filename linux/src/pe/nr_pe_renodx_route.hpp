@@ -62,6 +62,7 @@ struct Wilsjo2Facts {
     bool fast_fallback = false;  // Feedback / Hybrid asked for and not run (one network pass)
     bool fast_fallback_spatial = false;   // ... because of peripheral compression
     uint8_t il_missing = 0;      // Interleaved asked for and not run (nr::wilsjo2::FlowFacts::il_missing)
+    bool spatial_missing = false;   // peripheral compression could not run: NR on the whole picture (FlowFacts)
     // its FrameReuse in NR Control as Session::State::reuse / reuse_note say a RenoDX layer's (0: off or said elsewhere)
     uint32_t reuse = 0;
     float reuse_share = -1.f;   // frames with NR lately (reuse 1; < 0 not yet)
@@ -84,6 +85,12 @@ struct W2Present {
     bool hdr = false;
     bool at_present = true, before_upscale = false;   // where the layer runs (else at the upscaler, before it or after)
     float pre_exposure = 1.0f;                         // DLSS's, as given
+    // the game's exposure as DLSS got it (WhitePointSource 1 on a linear frame reads it, as the .asi's own flow does):
+    // D3D12 (the resource, its D3D12_RESOURCE_STATES) or Vulkan (the image, its VkFormat, extent and VkImageLayout); none: 0
+    void* exposure = nullptr;
+    uint32_t exposure_state = 0;
+    uint64_t vk_exposure = 0;
+    uint32_t vk_exposure_format = 0, vk_exposure_width = 0, vk_exposure_height = 0, vk_exposure_layout = 0;
     mutable bool ran = false;   // set by the call: the layer's frame was recorded (NR's or rebuilt)
 };
 struct CallW2Present {
@@ -172,6 +179,9 @@ struct Frame {
     // The game's DLSS evaluate as MakeDlssNrPass saw it: its render extent (DLSS.Render.Subrect.Dimensions, else
     // Width / Height) and the upscaler's output (OutWidth / OutHeight); 0 not given.
     uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
+    // (the .asi, a dynamic resolution) its own texture handed to the model is made for a range of sizes: the picture's extent in
+    // it (from the origin); 0: the textures' own
+    uint32_t picture_width = 0, picture_height = 0;
 };
 Frame current_frame();
 // The frame OptiScaler's encode would have copied, when the hook skipped that encode (and so its resolve): the model

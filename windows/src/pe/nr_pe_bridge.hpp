@@ -43,6 +43,7 @@ struct Image {
     VkImageUsageFlags usage{};
     uint32_t width{}, height{};
     bool storage{};   // created with unordered access / STORAGE (the format allows it)
+    bool keyed{};   // created with SHARED_KEYEDMUTEX (requires DXGI 1.1+)
     const void* device{};   // the D3D device that created the D3D side (its resources are not another's)
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
     bool matches(uint32_t w, uint32_t h, DXGI_FORMAT f, const void* d) const {
@@ -86,10 +87,10 @@ class Device {
     void unlock() { queue_mutex_.unlock(); }
 
     bool create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                      std::string* why);
+                      std::string* why, bool require_storage = false);
     bool create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                      std::string* why);
-    bool d3d11_keyed_handover() const;
+                      std::string* why, bool require_storage = false);
+    bool d3d11_keyed_handover(ID3D11Device* device = nullptr) const;
     // D3D10 has no fences: its shared textures carry a keyed mutex (legacy shared handle), and the
     // hand-over is the mutex - the D3D10 side releases key 1, our submit acquires 1 and releases 2,
     // the D3D10 side acquires 2. Needs VK_KHR_win32_keyed_mutex.
@@ -115,6 +116,11 @@ class Device {
     // later run_between/discard that holds an old pointer that the job has been handed out again since.
     Job* begin(std::string* why, const void* owner);
     VkCommandBuffer command_buffer(Job* job) const;
+    // A further command buffer of the job (between begin and end), begun, for an unsplit frame reuse network run's next
+    // part (nr::frame_reuse::Stage::Config::next_piece): submitted after the ones before it, each in a vkQueueSubmit of
+    // its own - its own GPU job - the last with the job's signal and fence; `end` records the images' release in it. Null
+    // when it could not be made or begun (said once): the run's parts so far take the rest of it.
+    VkCommandBuffer piece(Job* job);
     // What the recording turned out to use (begin may not know yet): busy(owner) answers for it from now on.
     void set_owner(Job* job, const void* owner);
     uint64_t generation(const Job* job) const;
@@ -195,6 +201,10 @@ class Device {
                      bool* dedicated);
     bool submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wait_value, VkSemaphore signal,
                 uint64_t signal_value);
+    // (queue_mutex_ held) A job's parts (piece) after its first command buffer went: each in a vkQueueSubmit of its own,
+    // the last with `last` (its pNext and signals, no command buffer of its own) and the job's fence. A part that cannot
+    // be submitted (tried twice) leaves the later ones unrun: `last` then goes alone, `abandoned` set (said once).
+    VkResult submit_parts_locked(Job* job, const VkSubmitInfo& last, bool* abandoned);
     VkSemaphore import_fence(HANDLE handle, std::string* why);
     bool initial_layout(VkImage image, std::string* why);
 

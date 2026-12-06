@@ -1078,7 +1078,11 @@ void stamp_bookings_locked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
         auto it = g_recordings.find(lists[i]);
         if (it == g_recordings.end() || !it->second || it->second->sealed) continue;
         // A failed signal is an unknown submission: strict_ready() then never treats it as finished.
-        if (!signalled) { it->second->submitted(nullptr); continue; }
+        if (!signalled) {
+            it->second->submitted(nullptr);
+            { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] D3D12 bridge: a queue's completion fence could not be signalled: the recordings it ran then are never taken as finished (what they use stays)"); }
+            continue;
+        }
         ID3D12Fence* fence = f->fence;
         fence->AddRef();
         const uint64_t value = f->value;
@@ -1196,6 +1200,7 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
             // ordinary path, rather than treating them as never submitted when their owner later resets them.
             if (!signalled) {
                 it->second->submitted(nullptr);
+                { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] D3D12 bridge: a queue's completion fence could not be signalled: the recordings it ran then are never taken as finished (what they use stays)"); }
                 continue;
             }
             ID3D12Fence* fence = f->fence;

@@ -55,13 +55,34 @@ public:
         bool pair_kernel = false, batch_only = false;
         bool scrgb = false;
         bool two_sided = true;
-        bool delay = true;                  // even frames (with two_sided)
+        // two_sided false: unidirectional (nr_frame_reuse.hpp Config::bidi false) - no picture delay, NR on 1 frame of
+        // `period` (2..8), its network split over the `period` frames after it (take_pending: one part a record)
+        uint32_t period = 2;
+        // two_sided false: "single-frame" - the network of every `period`-th frame whole in that frame's list, before its
+        // picture (shown at once); the frames after it carry it (nr_frame_reuse.hpp Config::uni_whole). False: split.
+        bool uni_whole = false;
+        // (unsplit) its display (nr_frame_reuse.hpp Config::uni_filter / uni_handover / uni_handover_full)
+        uint32_t uni_filter = 0;
+        float uni_handover[2] = {0.f, 0.f};
+        bool uni_handover_full = false;
+        // Unidirectional: the most a frame may be (a dynamic resolution's range; 0: width / height) - the images are made at
+        // it and a frame of any size inside it is recorded as it is (its answers carried across the sizes)
+        uint32_t cap_width = 0, cap_height = 0;
+        bool delay = true;                  // even frames (with two_sided); false with two_sided: Bidirectional, unsplit
         float split = 0.5f;                  // the network's share in a frame's first part, to start from (then balanced)
         float stay_fixed = 2.f;              // compose's fixed-overlay test, codes a pixel may change in place
         bool context = true;                 // the two-sided merge weighs each side by its outline context
         bool display_filter = true;          // the shown edit's temporal filter on every frame
         uint32_t protection = 336625664u;    // compose.comp's rules (bits), the Vulkan stage's default
+        // Unsplit (delay false with two_sided, uni_whole) where the host executes its own lists (the .asi's Present layers):
+        // a network run whole on its frame goes in parts, each a list of the host's executed after the one before - short
+        // separate GPU jobs (nr_frame_reuse.hpp Config::pieces). `pieces`: the parts wanted now (<= 1: whole);
+        // `next_piece`: the next part's list, open (null: none - the parts made so far are all). Empty: whole. The work
+        // and the picture are the same; only where the work is submitted changes.
+        std::function<uint32_t()> pieces;
+        std::function<ID3D12GraphicsCommandList*()> next_piece;
     };
+    static constexpr uint32_t kMaxPieces = 8;
     // SDR display codes in 8-bit, 10-bit or floating-point textures, the formats the Vulkan stage takes.
     static bool supports(DXGI_FORMAT view);
     // Null and `why`: its programs (the outer archive), its surfaces. `retire` releases a resource once the frames
@@ -80,6 +101,9 @@ public:
         bool ok = false;           // false: a surface or a program was missing - the output was not written
         bool completed = false;    // NR ran this frame
         uint32_t network_calls = 0;
+        // The network went in parts (Config::pieces): the list the stage ended in - the caller's end-of-frame work goes
+        // there; null: the one handed
+        ID3D12GraphicsCommandList* last = nullptr;
     };
     // Records the frame into `cmd` (booked with the passthrough's direct state: d3d12_direct::book / Scope).
     Result record(ID3D12GraphicsCommandList* cmd, const Frame& f, const Complete& complete);
@@ -91,7 +115,13 @@ public:
     // Inside the Complete callback of a delayed stage: the list the network goes on in after `share` of its work (the
     // steps of every pass together); tail null: no split.
     // (`ticket`: the second part's recording - what is recorded there books against it)
-    struct Split { ID3D12GraphicsCommandList* tail = nullptr; float share = 0.f; nr::gpu::Ticket ticket; };
+    // `rest`: the unidirectional stage's further parts (part 3 .. N; the cut before part k + 3 at (k + 2) * share), with
+    // their recordings' tickets
+    // `now`: the parts are the host's own lists executed in order at this Present (Config::pieces) - they run in this
+    // frame and are timed as this frame's; else parts 2.. run in later recordings.
+    struct Split { ID3D12GraphicsCommandList* tail = nullptr; float share = 0.f; nr::gpu::Ticket ticket;
+                   ID3D12GraphicsCommandList* const* rest = nullptr; const nr::gpu::Ticket* rest_tickets = nullptr; uint32_t rest_count = 0;
+                   const float* cuts = nullptr; bool now = false; };   // cuts: where parts 2.. begin (fractions of the steps; null: k x share)
     Split split() const;
     // A delayed stage after record(): its second part, closed - the caller submits it on the frame's queue before
     // anything NR records next (list: a reference of the caller's, null: none; ticket: its recording). Once a record.

@@ -62,6 +62,7 @@ struct Wilsjo2Facts {
     bool fast_fallback = false;  // Feedback / Hybrid asked for and not run (one network pass)
     bool fast_fallback_spatial = false;   // ... because of peripheral compression
     uint8_t il_missing = 0;      // Interleaved asked for and not run (nr::wilsjo2::FlowFacts::il_missing)
+    bool spatial_missing = false;   // peripheral compression could not run: NR on the whole picture (FlowFacts)
     // its FrameReuse in NR Control as Session::State::reuse / reuse_note say a RenoDX layer's (0: off or said elsewhere)
     uint32_t reuse = 0;
     float reuse_share = -1.f;   // frames with NR lately (reuse 1; < 0 not yet)
@@ -84,6 +85,12 @@ struct W2Present {
     bool hdr = false;
     bool at_present = true, before_upscale = false;   // where the layer runs (else at the upscaler, before it or after)
     float pre_exposure = 1.0f;                         // DLSS's, as given
+    // the game's exposure as DLSS got it (WhitePointSource 1 on a linear frame reads it, as the .asi's own flow does):
+    // D3D12 (the resource, its D3D12_RESOURCE_STATES) or Vulkan (the image, its VkFormat, extent and VkImageLayout); none: 0
+    void* exposure = nullptr;
+    uint32_t exposure_state = 0;
+    uint64_t vk_exposure = 0;
+    uint32_t vk_exposure_format = 0, vk_exposure_width = 0, vk_exposure_height = 0, vk_exposure_layout = 0;
     mutable bool ran = false;   // set by the call: the layer's frame was recorded (NR's or rebuilt)
 };
 struct CallW2Present {
@@ -100,6 +107,13 @@ const W2Present* call_w2_present();
 struct NetSplit {
     void* tail = nullptr;
     uint32_t cut = 0;
+    // further parts after `tail` (unidirectional frame reuse: the network in N parts), each from its cut on
+    void* more_tail[7]{};
+    uint32_t more_cut[7]{};
+    uint32_t more_count = 0;
+    // the parts are lists executed one right after another at this Present (an unsplit frame reuse network in parts,
+    // nr_frame_reuse_d3d12.hpp Split::now): the call's network timed as one run over them
+    bool now = false;
 };
 struct CallNetSplit {
     explicit CallNetSplit(const NetSplit* split);
@@ -109,6 +123,16 @@ struct CallNetSplit {
     const NetSplit* previous;
 };
 const NetSplit* call_net_split();
+// ... and the activation arena the call's network runs in (D3d12PassthroughNetwork::arena): 1 for pass 1 of stacked passes
+// under unidirectional frame reuse (its run in parts), 0 outside such a call
+struct CallArena {
+    explicit CallArena(uint32_t arena);
+    ~CallArena();
+    CallArena(const CallArena&) = delete;
+    CallArena& operator=(const CallArena&) = delete;
+    uint32_t previous;
+};
+uint32_t call_arena();
 // The .asi's NR chain: the network a layer asked for (its Network key, nr::NetworkChoice) for this call on the calling
 // thread; -1 (and outside such a call): [Network] Model. One the run cannot serve falls back to [Network] Model.
 struct CallNetwork {
@@ -188,6 +212,9 @@ struct Frame {
     // The game's DLSS evaluate as MakeDlssNrPass saw it: its render extent (DLSS.Render.Subrect.Dimensions, else
     // Width / Height) and the upscaler's output (OutWidth / OutHeight); 0 not given.
     uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
+    // (the .asi, a dynamic resolution) its own texture handed to the model is made for a range of sizes: the picture's extent in
+    // it (from the origin); 0: the textures' own
+    uint32_t picture_width = 0, picture_height = 0;
 };
 Frame current_frame();
 // The frame OptiScaler's encode would have copied, when the hook skipped that encode (and so its resolve): the model

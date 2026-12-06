@@ -31,7 +31,7 @@ experimental support for RDNA3 and RDNA3.5.
   SSIM 0.997-0.998, and the output changes from frame to frame by about as much as NVIDIA's. Method,
   pictures and data: [docs/ngx-verification/310.8.0](docs/ngx-verification/310.8.0/NGX-VERIFICATION.md).
 - **Tested only on an RX 9070 XT.**
-- **RDNA3 and RDNA3.5, Windows only, experimental:** `CC_SMALL_FP8`, `CC_SMALL_FP8_OPTIMIZED` (Quality),
+- **RDNA3 and RDNA3.5, Windows only, experimental:** `CC_SMALL_FP8`, `CC_SMALL_FP8_OPTIMIZED` (all three Optimized layers levels),
   `CC_SILVER_AARDWOLD` and `CC_SILVER_AARDWOLD_OPTIMIZED` (all four Optimized layers levels), thanks to
   [TheAutomatic](https://github.com/TheAutomatic) and
   to [mauri870](https://github.com/mauri870), whose
@@ -197,6 +197,8 @@ settings keep RenoDX's names, defaults and ranges:
 - **Composition**: colour and transfer strength, chroma clamp, transfer mode, highlight guard, Detail stability (Off
   by default), black restore and pedestal, codec.
 - **Resolution**: the network's resolution, following the render resolution, upsampling.
+- **Peripheral compression**: the centre at full resolution, the surround compressed, as in the wilsjo2 style; NR's
+  change is enlarged back edge-aware (the default) or bilinear.
 - **Adjust NR's look**: brightening, darkening, colour, hue, shadows / midtones / highlights, large-scale tone and
   fine detail, halos, temporal smoothing.
 - **Encoding**: how the picture's values are read (SDR, linear, PQ; units and white points for HDR) and the divisor.
@@ -240,15 +242,26 @@ Extrapolation. `NRFastMethod` / `FastMethod` now use 0 Interleaved, 1 Extrapolat
 
 ## Frame reuse (optional)
 
-Off by default; NR settings in NR Control, under the network (`NRFrameReuse` for RenoDX layers, `FrameReuse` for
-wilsjo2 layers), switchable in game. NR's network runs on every other frame; the frame in between is rebuilt from
-the NR frames before and after it along the game's motion vectors. The network's work is split over the two frames
-so every frame takes about the same GPU time, and every frame is shown two frames later, which adds latency.
+Off by default; its own group in NR Control's NR settings (`NRFrameReuse` for RenoDX layers, `FrameReuse` for wilsjo2
+layers), switchable in game. NR's network runs on part of the frames and the frames in between are rebuilt along the
+game's motion vectors. Mode (`NRFrameReuseMode` / `FrameReuseMode`):
 
-- It runs at the Present (not before or after the upscaler) and needs the game's motion vectors (depth is used when
-  the game gives it); it does not run with Interleaved. Where it cannot run, NR Control says why under the switch and
-  the layer's frame is left as it is.
-- It is not offered on the ReShade routes (greyed out there).
+- **Bidirectional** (the default): the network runs on every other frame, split over the two frames, and the frame
+  in between is rebuilt from the NR frames before and after it; every frame is shown two frames later, which adds
+  latency.
+- **Bidirectional, unsplit**: the network runs whole on one frame; every frame is shown one frame later.
+- **Unidirectional, split** adds no picture delay: each frame in between is rebuilt from the earlier NR frames only,
+  less accurately in fast motion, newly revealed areas and translucent HUDs, and the network's work is spread over
+  the frames. Reused frames (`NRFrameReuseFrames` / `FrameReuseFrames`, 1-7) sets how many frames follow each NR
+  frame.
+- **Unidirectional, unsplit**: as Unidirectional, split, with the network run whole on one frame and its result shown
+  at once.
+
+- **Even frame pacing** (`NRFrameReusePacing` / `FrameReusePacing`, on by default, for both unsplit modes) holds the
+  lighter frames so every frame reaches the screen at the same interval. On Windows it runs in Vulkan games on the
+  OptiScaler route.
+- Frame reuse needs the game's motion vectors (depth is used when the game gives it). Where it cannot run, NR Control
+  says why and the layer's frame is left as it is.
 
 ## Preprocess (optional)
 
@@ -326,8 +339,8 @@ to `CC_SILVER_AARDWOLD`'s; switching in game builds the network again in the bac
 ## CC_SMALL_FP8_OPTIMIZED (optional)
 
 `CC_SMALL_FP8` made faster by this project (see [Performance](#performance)). Since 0.1.0 it replaces
-`CC_SMALL_FP8_EXPERIMENTAL`. On Windows it runs as [ACO's machine code](#windows) only: all three levels on RDNA4,
-Quality on RDNA3 and RDNA3.5 (experimental).
+`CC_SMALL_FP8_EXPERIMENTAL`. On Windows it runs as [ACO's machine code](#windows) only: all three levels on RDNA4
+and on RDNA3 and RDNA3.5 (experimental).
 
 How it is made faster, at every level: its Swin blocks (all but the first block and the decoder's C=256 layers) use
 ReLU as the MLP activation, and some window-attention layers in the decoder use one fixed attention table per layer
@@ -387,7 +400,7 @@ the extracted model is kept and reused for every later one. Needs `bash` and `py
 
 ## Install (Windows)
 
-Download `DLSSNR-AMD-Vulkan-Windows-*-preview-x86_64.zip` (64-bit games) or `-preview-i686.zip` (32-bit games, the
+Download `DLSSNR-AMD-Vulkan-Windows-*-x86_64.zip` (64-bit games) or `-i686.zip` (32-bit games, the
 ReShade routes) from the releases, unpack it and double-click `install.bat`. Pick the game's
 exe (the one that actually runs, not a launcher), then the route, the processing
 (Enter = the [RenoDX style](#renodx-style); or the wilsjo2 style), on the ReShade routes whether to use

@@ -66,6 +66,7 @@ struct FlowFacts {
     bool fast_fallback = false; // Feedback / Hybrid asked for and not run (no motion vectors / peripheral compression)
     bool fast_fallback_spatial = false;   // ... because of peripheral compression (the vectors are there)
     uint8_t il_missing = 0;     // Interleaved asked for and not run: 1 no motion vectors, 2 peripheral compression, 3 no programs
+    bool spatial_missing = false;   // peripheral compression set, its model not made / not run: NR on the whole picture
 };
 
 // A pass's model on the route: ready, made this frame (the frame is left as it came), or not to be had.
@@ -77,6 +78,12 @@ public:
     // A surface of ours, `colour`: a colour-family image (else a single-channel / meter one); null when it cannot be made.
     virtual Surf make(Fmt format, uint32_t w, uint32_t h, bool colour = true) = 0;
     virtual void retire(Surf& s) = 0;
+    // (a dynamic resolution) whether the route takes a surface larger than the picture it holds (then the flow makes its
+    // size-derived surfaces for a range of frame sizes once the frame size moves), and the picture's size in one (from the
+    // origin; image_of then gives width / height = the picture's, extent_w / extent_h = the surface's; the surface's own size:
+    // nothing to tell). Default: no (every surface at its picture's size, as before).
+    virtual bool sized() const { return false; }
+    virtual void resize(Surf, uint32_t /*w*/, uint32_t /*h*/) {}
     // Before the next step touches `s` so (D3D12: a state transition; Vulkan images stay GENERAL: nothing).
     virtual void use(Surf s, Access a) = 0;
     // Dispatches of the stage: `fn(cmd, stage, image_of)`, image_of(s) the surface as the step reads or writes it now
@@ -122,6 +129,8 @@ public:
 struct FlowFrame {
     Surf target;                  // the frame, read and written in place (Access::kWrite at the call)
     uint32_t width = 0, height = 0;
+    // (a dynamic resolution) the most the frame may be (the route: its texture's allocation); 0 / smaller: the frame's size
+    uint32_t cap_w = 0, cap_h = 0;
     bool unorm = false;           // the frame's format is a UNORM one
     bool direct_ok = false;       // the frame can be read where it is (format, layout, usage, extent: the route says)
     Surf depth, motion;           // the game's guides
@@ -154,6 +163,7 @@ static_assert(sizeof(IlPush) == 96, "il.comp's push block");
 struct IlState1 {
     Surf base[2], trust, tdbg, hist, inc[2][8], pyr[6], dpyr[6], depth[2], lf[2];
     uint32_t w = 0, h = 0, n = 0, cur = 0, bcur = 0, dcur = 0, frame = 0, last[8] = {};
+    uint32_t cw = 0, ch = 0;   // (a dynamic resolution) the size its surfaces were made at (w x h their pictures)
     uint32_t pyr_n = 0;   // the passes the pyramid was made for (a wider one serves fewer)
     bool valid = false, graded_last = false, lf_valid = false, depth_const = false;
     int grade_form = 0;   // the Style grade's form last said (1 step by step, 2 closed form)
@@ -179,6 +189,7 @@ struct FlowState {
                                   // fast work's bounded-domain pair f_in / f_out
     Surf fast[nr::fast::kImageCount];
     nr::fast::History fast_history;
+    uint32_t fast_lw = 0, fast_lh = 0;   // (the model extent its feedback history was written at)
     bool half = false;            // the model's images in 16-bit float (peripheral compression or Passes (fast))
     int fast_said = -1;
     float scale = 1.0f;
@@ -189,6 +200,10 @@ struct FlowState {
     uint32_t model_w = 0, model_h = 0;
     Surf meter, exposure;
     uint32_t w = 0, h = 0;
+    // (a dynamic resolution) the frame size has moved on a sized route: the size-derived surfaces made for the frame size
+    // cap_w x cap_h (every size inside keeps them)
+    bool drs = false;
+    uint32_t cap_w = 0, cap_h = 0;
     std::vector<PassControls> built;   // pass k's controls, as its model was made
     std::vector<bool> fresh, failed;
     bool latch = true;
@@ -240,37 +255,111 @@ inline void il_release1(FlowIo& io, IlState1& l) {
 // Its surfaces for n passes at w x h. A new size makes them all again; a change of the passes only the slots past it
 // (and the pyramid when it must grow) - a remake of everything under VRAM pressure put the new surfaces in system
 // memory for good. Either way the passes start over.
-inline bool il_ensure1(FlowIo& io, IlState1& l, uint32_t w, uint32_t h, uint32_t n, uint32_t preset) {
-    if (l.w == w && l.h == h && l.n == n && l.preset == preset && l.base[0]) return true;
+// (a dynamic resolution: cw x ch, at least w x h, the size they are made at - a size inside it keeps them, each told its picture's
+// size; the passes start over as at any new size)
+// (a dynamic resolution) one image of last frame's state at sw x sh into `dst` at dw x dh - record_il program 5 RGBA16F / 6
+// RGBA32F (bilinear) / 7 R32F; nearest: an age or a depth; sx / dx: a region of a side-by-side layout (the RenoDX-style
+// stage's il_carry.comp)
+inline bool il_carry_image(FlowIo& io, uint32_t program, Surf src, uint32_t sw, uint32_t sh, Surf dst, uint32_t dw,
+                           uint32_t dh, bool nearest = false, uint32_t sx = 0, uint32_t dx = 0) {
+    if (!src || !dst || !sw || !sh || !dw || !dh) return false;
+    io.use(src, Access::kRead);
+    io.use(dst, Access::kWrite);
+    return io.record([&](VkCommandBuffer vk, Stage& stage, const FlowIo::ImageOf& image_of) {
+        const Stage::FastImage im[2] = {{0, image_of(src)}, {1, image_of(dst)}};
+        if (!im[0].image.format || !im[1].image.format) return false;
+        const struct { uint32_t src_size[2], dst_size[2], src_base[2], dst_base[2], nearest, pad[3]; } pc{
+            {sw, sh}, {dw, dh}, {sx, 0}, {dx, 0}, nearest ? 1u : 0u, {0, 0, 0}};
+        stage.record_il(vk, program, 0, im, 2, &pc, sizeof pc, (dw + 15) / 16, (dh + 15) / 16);
+        return true;
+    });
+}
+// Interleaved's state of last frame (ow x oh) into this frame's size (l.w x l.h), as the RenoDX-style stage carries its own:
+// every slot's increment, Base, preset 2's 1/8 grid (its age half nearest), the depth it keeps without the game's (nearest);
+// each into the free bank of its pair, the pair flipped (the next run reads them as last frame's)
+inline bool il_carry1(FlowIo& io, IlState1& l, uint32_t ow, uint32_t oh) {
+    const uint32_t w = l.w, h = l.h;
+    for (uint32_t i = 0; i < l.n && i < 8; ++i)
+        if (!il_carry_image(io, 5u, l.inc[l.cur][i], ow, oh, l.inc[l.cur ^ 1u][i], w, h)) return false;
+    l.cur ^= 1u;
+    if (!il_carry_image(io, 5u, l.base[l.bcur], ow, oh, l.base[l.bcur ^ 1u], w, h)) return false;
+    l.bcur ^= 1u;
+    if (l.preset == 2u && l.lf_valid && l.lf[0]) {
+        const uint32_t og = (ow + 7) / 8, ogh = (oh + 7) / 8, ng = (w + 7) / 8, ngh = (h + 7) / 8;
+        if (!il_carry_image(io, 5u, l.lf[l.lfcur], og, ogh, l.lf[l.lfcur ^ 1u], ng, ngh) ||
+            !il_carry_image(io, 5u, l.lf[l.lfcur], og, ogh, l.lf[l.lfcur ^ 1u], ng, ngh, true, og, ng))
+            return false;
+        l.lfcur ^= 1u;
+    } else {
+        l.lf_valid = false;
+    }
+    if (!l.depth_const && l.depth[0]) {
+        if (!il_carry_image(io, 7u, l.depth[l.dcur], ow, oh, l.depth[l.dcur ^ 1u], w, h, true)) return false;
+        l.dcur ^= 1u;
+    }
+    l.depth_const = false;
+    return true;
+}
+inline bool il_ensure1(FlowIo& io, IlState1& l, uint32_t w, uint32_t h, uint32_t n, uint32_t preset, uint32_t cw = 0,
+                       uint32_t ch = 0) {
+    if (cw < w || ch < h) { cw = w; ch = h; }
+    if (l.w == w && l.h == h && l.cw == cw && l.ch == ch && l.n == n && l.preset == preset && l.base[0]) return true;
+    // (a dynamic resolution) only the size moved, inside the one the surfaces were made at: the passes go on, their state
+    // carried into the new size (below)
+    const bool carry = l.valid && l.base[0] && l.w && l.h && (l.w != w || l.h != h) && l.cw == cw && l.ch == ch &&
+                       l.n == n && l.preset == preset && io.sized() && io.has_il();
+    const uint32_t ow = l.w, oh = l.h;
     bool ok = true;
     const auto make = [&](Surf& x, Fmt f, uint32_t xw, uint32_t xh) { x = io.make(f, xw, xh); ok = ok && x; };
-    if (l.w != w || l.h != h || l.preset != preset || !l.base[0]) {
+    if (l.cw != cw || l.ch != ch || l.preset != preset || !l.base[0]) {
         il_release1(io, l);
-        for (Surf& x : l.base) make(x, Fmt::kHalf, w, h);
-        make(l.trust, Fmt::kR16F, w, h);
+        for (Surf& x : l.base) make(x, Fmt::kHalf, cw, ch);
+        make(l.trust, Fmt::kR16F, cw, ch);
         make(l.tdbg, Fmt::kHalf, 1, 1);   // (the debug view's: not on a wilsjo2 layer)
-        make(l.hist, Fmt::kHalf, w, h);
-        for (Surf& x : l.depth) make(x, Fmt::kR32F, w, h);
-        if (preset == 2u) for (Surf& x : l.lf) make(x, Fmt::kHalf, 2 * ((w + 7) / 8), (h + 7) / 8);
-        uint32_t pw = w, ph = h;
+        make(l.hist, Fmt::kHalf, cw, ch);
+        for (Surf& x : l.depth) make(x, Fmt::kR32F, cw, ch);
+        if (preset == 2u) for (Surf& x : l.lf) make(x, Fmt::kHalf, 2 * ((cw + 7) / 8), (ch + 7) / 8);
+        uint32_t pw = cw, ph = ch;
         for (uint32_t k = 0; k < 6; ++k) { pw = (pw + 1) / 2; ph = (ph + 1) / 2; make(l.dpyr[k], Fmt::kRG32F, pw, ph); }
     }
     for (auto& a : l.inc)
         for (uint32_t i = 0; i < 8; ++i) {
-            if (i < n && !a[i]) make(a[i], Fmt::kHalf, w, h);
+            if (i < n && !a[i]) make(a[i], Fmt::kHalf, cw, ch);
             else if (i >= n && a[i]) io.retire(a[i]);
         }
     if (n > l.pyr_n) {
-        uint32_t pw = w, ph = h;
+        uint32_t pw = cw, ph = ch;
         for (uint32_t k = 0; k < 6; ++k) { pw = (pw + 1) / 2; ph = (ph + 1) / 2; io.retire(l.pyr[k]); make(l.pyr[k], Fmt::kHalf, pw * n, ph); }
         l.pyr_n = n;
     }
     if (!ok) { il_release1(io, l); return false; }
-    l.w = w; l.h = h; l.n = n; l.preset = preset;
-    l.valid = false;
+    l.w = w; l.h = h; l.cw = cw; l.ch = ch; l.n = n; l.preset = preset;
+    if (!carry) l.valid = false;
+    if (io.sized()) {   // (their pictures this size's)
+        for (Surf& x : l.base) io.resize(x, w, h);
+        io.resize(l.trust, w, h);
+        io.resize(l.hist, w, h);
+        for (Surf& x : l.depth) io.resize(x, w, h);
+        for (Surf& x : l.lf) io.resize(x, 2 * ((w + 7) / 8), (h + 7) / 8);
+        uint32_t pw = w, ph = h;
+        for (uint32_t k = 0; k < 6; ++k) {
+            pw = (pw + 1) / 2; ph = (ph + 1) / 2;
+            io.resize(l.dpyr[k], pw, ph);
+            io.resize(l.pyr[k], pw * l.pyr_n, ph);
+        }
+        for (auto& a : l.inc) for (Surf& x : a) io.resize(x, w, h);
+    }
+    if (carry && !il_carry1(io, l, ow, oh)) l.valid = false;   // (a recording it could not make: the passes start over)
     return true;
 }
 
+// Passes (fast) feedback's history (its two quarter-grid images) of last frame (ow x oh) into the free bank at nw x nh
+inline bool flow_detail_carry_fast(FlowIo& io, FlowState& o, uint32_t ow, uint32_t oh, uint32_t nw, uint32_t nh) {
+    return il_carry_image(io, 6u, o.fast[nr::fast::history_a(o.fast_history, false)], ow, oh,
+                          o.fast[nr::fast::history_a(o.fast_history, true)], nw, nh) &&
+           il_carry_image(io, 6u, o.fast[nr::fast::history_b(o.fast_history, false)], ow, oh,
+                          o.fast[nr::fast::history_b(o.fast_history, true)], nw, nh);
+}
 inline void flow_release(FlowIo& io, FlowState& o) {
     io.release_passes(0);
     il_release1(io, o.il1);
@@ -558,18 +647,46 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
     // in place in that format).
     const bool half = flow_model_half(s, spatial, io.has_fast());
     const Fmt model_format = half ? Fmt::kHalf : Fmt::kFrame;
+    // (a dynamic resolution) on a route that takes surfaces larger than their pictures (FlowIo::sized), once the frame size
+    // moves: the size-derived surfaces made for the capacity (FlowFrame::cap_*, at least this frame) - a size inside it keeps
+    // them all, each told its picture's size; the passes' histories restart as at any new size (the latch, as before). Until
+    // then (and with peripheral compression, whose packed grid is made per size) every surface at exactly its picture's size.
+    const bool kind_same = o.frame_format_key == format_key && o.scale == scale && o.spatial == spatial && o.half == half;
+    if (o.w && kind_same && (o.w != w || o.h != h) && io.sized() && !spatial && !o.drs) {
+        o.drs = true;
+        io.say("the frame size moves (a dynamic resolution): its textures are made for the range of sizes");
+    }
+    const bool capped = o.drs && io.sized() && !spatial;
+    const uint32_t cw = capped ? std::max(f.cap_w, w) : w, ch = capped ? std::max(f.cap_h, h) : h;
+    uint32_t cwork_w = cw, cwork_h = ch;
+    if (capped) {
+        work_extent(s, scale, cw, ch, &cwork_w, &cwork_h);
+        cwork_w = std::max(std::max(cwork_w, work_w), 1u);
+        cwork_h = std::max(std::max(cwork_h, work_h), 1u);
+    } else {
+        cwork_w = work_w; cwork_h = work_h;
+    }
+    const uint32_t cmodel_w = spatial ? model_w : cwork_w, cmodel_h = spatial ? model_h : cwork_h;
+    // (and when the size they are made for changes: the capacity's, or back to the frame's - a route no longer sized)
     if (o.w != w || o.h != h || o.frame_format_key != format_key || o.scale != scale || o.spatial != spatial ||
-        o.half != half || o.model_w != model_w || o.model_h != model_h) {
+        o.half != half || o.model_w != model_w || o.model_h != model_h || o.cap_w != cw || o.cap_h != ch) {
+        // (inside the capacity the surfaces were made for: all of them stay)
+        const bool fits = kind_same && capped && o.w && o.cap_w == cw && o.cap_h == ch;
         if (o.frame_format_key != format_key || o.scale != scale || o.spatial != spatial || o.half != half)
             flow_detail::release_from(io, o, 0);
-        flow_detail::release_fast(io, o);
+        if (!fits) flow_detail::release_fast(io, o);
+        if (!fits)
         for (Surf* r : {&o.proxy, &o.keep, &o.answer, &o.scratch, &o.clamp, &o.small, &o.native, &o.sp_colour, &o.sp_depth,
                         &o.sp_motion, &o.sp_proxy, &o.sp_answer, &o.sp_proxy_native, &o.sp_answer_native, &o.p_light,
                         &o.p_light_m, &o.p_in, &o.p_out, &o.p_scratch, &o.p_clamp, &o.p_m, &o.small_raw, &o.small_keep,
                         &o.classic})
             io.retire(*r);
         bool made = true;
-        if (spatial) {
+        if (fits) {
+            if (reduced && !o.small) made = made && (o.small = io.make(Fmt::kFrame, cwork_w, cwork_h));
+            if (!reduced) io.retire(o.small);
+            if (super && !o.native) made = made && (o.native = io.make(Fmt::kFrame, cw, ch));
+        } else if (spatial) {
             o.sp_colour = io.make(Fmt::kHalf, model_w, model_h);
             o.sp_depth = io.make(Fmt::kR32F, model_w, model_h);
             o.sp_motion = io.make(Fmt::kRG32F, model_w, model_h);
@@ -582,12 +699,15 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
                 made = made && o.sp_proxy_native && o.sp_answer_native;
             }
         } else {
-            if (reduced) made = made && (o.small = io.make(Fmt::kFrame, work_w, work_h));
-            if (super) made = made && (o.native = io.make(Fmt::kFrame, w, h));   // outputNative
+            if (reduced) made = made && (o.small = io.make(Fmt::kFrame, cwork_w, cwork_h));
+            if (super) made = made && (o.native = io.make(Fmt::kFrame, cw, ch));   // outputNative
         }
         o.w = w; o.h = h; o.frame_format_key = format_key; o.scale = scale; o.spatial = spatial; o.half = half;
         o.model_w = model_w; o.model_h = model_h;
-        o.latch = true;
+        o.cap_w = cw; o.cap_h = ch;
+        // (inside the capacity, a size change alone: the network's history is Runtime::record's - carried with Resize History,
+        // else afresh, as a RenoDX layer's -, Interleaved's state and Passes (fast) feedback carried into the new size below)
+        if (!fits) o.latch = true;
         if (!made) {
             for (Surf* r : {&o.proxy, &o.keep, &o.answer, &o.small, &o.native, &o.sp_colour, &o.sp_depth, &o.sp_motion,
                             &o.sp_proxy, &o.sp_answer, &o.sp_proxy_native, &o.sp_answer_native})
@@ -597,6 +717,13 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
             return false;
         }
     }
+    // a size-derived surface: made at the capacity's size (`aw` x `ah`; a fixed size: its own), its picture this frame's
+    const auto fit = [&](Surf& x, Fmt fmt, uint32_t lw, uint32_t lh, uint32_t aw, uint32_t ah) {
+        if (!x) x = io.make(fmt, std::max(aw, lw), std::max(ah, lh));
+        if (x) io.resize(x, lw, lh);
+        return bool(x);
+    };
+    if (io.sized()) { io.resize(o.small, work_w, work_h); io.resize(o.native, w, h); }
     // Steps 4 / 7 (5.1, 5.3, 9.4): a model for every requested pass. Any pass's settings changed: every one is made
     // again (with a reset); fewer passes: the ones past them go. At most one is made a frame, in pass order, and a
     // frame that made one is left as it came; a pass whose model could not be made ends the chain there (pass 0: NR
@@ -667,12 +794,12 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
         ++ready;
     }
     if (!ready || (s.frame_reuse && ready != requested)) return false;
-    if (ready > 1 && !il_on && (!o.scratch || !o.clamp)) {   // the textures between passes, made at first use
-        if (!o.scratch) o.scratch = io.make(model_format, model_w, model_h);
-        if (!o.clamp) o.clamp = io.make(model_format, model_w, model_h);
+    if (ready > 1 && !il_on) {   // the textures between passes, made at first use
+        fit(o.scratch, model_format, model_w, model_h, cmodel_w, cmodel_h);
+        fit(o.clamp, model_format, model_w, model_h, cmodel_w, cmodel_h);
         if (!o.scratch || !o.clamp) {
-            once(io, o.said, 7, "the textures between passes could not be made; one pass runs");
-            ready = 1;
+            once(io, o.said, 7, "the textures between passes could not be made; NR skips the frame");
+            return false;
         }
     }
     // 8.1: the exposure source, on a linear HDR frame only. WhitePointSource 1 measures from a valid game exposure
@@ -688,8 +815,8 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
         io.retire(o.proxy);
         io.retire(o.keep);
     } else {
-        if (!o.proxy) o.proxy = io.make(Fmt::kFrame, w, h);
-        if (!o.keep) o.keep = io.make(Fmt::kFrame, w, h);
+        fit(o.proxy, Fmt::kFrame, w, h, cw, ch);
+        fit(o.keep, Fmt::kFrame, w, h, cw, ch);
         if (!o.proxy || !o.keep) {
             io.retire(o.proxy);
             io.retire(o.keep);
@@ -778,12 +905,12 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
     const bool light_m_needed = spatial || reduced;
     bool prep = pp.active() && io.has(kPrepBack);
     if (prep) {
-        if (!o.p_light) o.p_light = io.make(Fmt::kF32, w, h);
-        if (light_m_needed && !o.p_light_m) o.p_light_m = io.make(Fmt::kF32, model_w, model_h);
+        fit(o.p_light, Fmt::kF32, w, h, cw, ch);
+        if (light_m_needed) fit(o.p_light_m, Fmt::kF32, model_w, model_h, cmodel_w, cmodel_h);
         for (Surf* r : {&o.p_in, &o.p_out, &o.p_m})
-            if (!*r) *r = io.make(Fmt::kF32, model_w, model_h);
+            fit(*r, Fmt::kF32, model_w, model_h, cmodel_w, cmodel_h);
         if (ready > 1 && !il_on) for (Surf* r : {&o.p_scratch, &o.p_clamp})
-            if (!*r) *r = io.make(Fmt::kF32, model_w, model_h);
+            fit(*r, Fmt::kF32, model_w, model_h, cmodel_w, cmodel_h);
         if (!o.p_state) o.p_state = io.make(Fmt::kF32, 1, 1);
         prep = o.p_light && (!light_m_needed || o.p_light_m) && o.p_in && o.p_out && o.p_m && o.p_state &&
                (ready < 2 || il_on || (o.p_scratch && o.p_clamp));
@@ -855,8 +982,8 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
     // the frame is resampled bilinearly to the work extent and encoded there, instead of the full proxy area-resampled.
     const bool bilinear_first = !spatial && reduced && !super && s.downscale == 1;
     if (bilinear_first) {
-        if (!o.small_raw) o.small_raw = io.make(Fmt::kFrame, work_w, work_h);
-        if (!o.small_keep) o.small_keep = io.make(Fmt::kFrame, work_w, work_h);
+        fit(o.small_raw, Fmt::kFrame, work_w, work_h, cwork_w, cwork_h);
+        fit(o.small_keep, Fmt::kFrame, work_w, work_h, cwork_w, cwork_h);
         if (!o.small_raw || !o.small_keep) {
             once(io, o.said, 17, "the bilinear downscale's textures could not be made; NR skips the frame");
             return false;
@@ -1013,8 +1140,8 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
     if (fast_on && !fast_map) { io.retire(o.f_net); io.retire(o.f_ans); }
     if (il_on || fast_on || prep) {
         io.retire(o.answer);
-    } else if (!o.answer) {
-        o.answer = io.make(model_format, model_w, model_h);
+    } else {
+        fit(o.answer, model_format, model_w, model_h, cmodel_w, cmodel_h);
         if (!o.answer) {
             once(io, o.said, 2, "its textures could not be made; NR skips the frame");
             return false;
@@ -1022,10 +1149,11 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
     }
     if (fast_on) {
         const uint32_t lw = nr::fast::low(model_w), lh = nr::fast::low(model_h);
-        if (!o.f_in) o.f_in = io.make(Fmt::kHalf, model_w, model_h);
-        if (!o.f_out) o.f_out = io.make(Fmt::kHalf, model_w, model_h);
-        if (fast_map && !o.f_net) o.f_net = io.make(Fmt::kHalf, model_w, model_h);
-        if (fast_map && !o.f_ans) o.f_ans = io.make(Fmt::kHalf, model_w, model_h);
+        const uint32_t clw = nr::fast::low(cmodel_w), clh = nr::fast::low(cmodel_h);
+        fit(o.f_in, Fmt::kHalf, model_w, model_h, cmodel_w, cmodel_h);
+        fit(o.f_out, Fmt::kHalf, model_w, model_h, cmodel_w, cmodel_h);
+        if (fast_map) fit(o.f_net, Fmt::kHalf, model_w, model_h, cmodel_w, cmodel_h);
+        if (fast_map) fit(o.f_ans, Fmt::kHalf, model_w, model_h, cmodel_w, cmodel_h);
         bool made = o.f_in && o.f_out && (!fast_map || (o.f_net && o.f_ans));
         for (uint32_t i = nr::fast::kFbAdd; i < nr::fast::kImageCount; ++i) {
             const auto image = nr::fast::Image(i);
@@ -1037,7 +1165,7 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
             // at the model's extent kFbAdd RGBA16F, kFineH RG16F; else RGBA32F at quarter size
             const bool full = i <= nr::fast::kFineH;
             const Fmt fmt = image == nr::fast::kFineH ? Fmt::kRG16F : full ? Fmt::kHalf : Fmt::kF32;
-            if (!o.fast[i]) o.fast[i] = io.make(fmt, full ? model_w : lw, full ? model_h : lh);
+            fit(o.fast[i], fmt, full ? model_w : lw, full ? model_h : lh, full ? cmodel_w : clw, full ? cmodel_h : clh);
             made = made && o.fast[i];
         }
         if (!made) {
@@ -1049,6 +1177,18 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
                                                            : "Passes (fast) Feedback / Hybrid cannot run: no motion vectors (one network pass)");
         else if (o.fast_said > 0)
             o.fast_said = 0;
+        // (a dynamic resolution) the feedback history written at another model extent: resampled into this one (its quarter
+        // grid), as the RenoDX-style stage's
+        if (feedback && o.fast_history.valid && !o.latch && o.fast_lw && o.fast_lh &&
+            (o.fast_lw != model_w || o.fast_lh != model_h)) {
+            const uint32_t ow = nr::fast::low(o.fast_lw), oh = nr::fast::low(o.fast_lh);
+            const uint32_t nw = nr::fast::low(model_w), nh = nr::fast::low(model_h);
+            const bool carried = io.has_il() &&
+                flow_detail_carry_fast(io, o, ow, oh, nw, nh);
+            if (carried) o.fast_history.current ^= 1u;
+            else o.fast_history.valid = false;
+        }
+        o.fast_lw = model_w; o.fast_lh = model_h;
         // the history restarts where the network's does, and is not kept without feedback
         if (o.latch || o.fresh.empty() || o.fresh[0] || !feedback) o.fast_history.valid = false;
         nr::fast::Motion motion;
@@ -1106,8 +1246,10 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
     call.motion_texture_rect = f.motion_rect;
     call.motion_rect = spatial ? packed_rect : f.motion_rect;
     call.depth_inverted = (f.flags & (1u << 3)) != 0;
-    call.mv_x = spatial ? 1.0f : f.mv_x * (float(work_w) / float(w));
-    call.mv_y = spatial ? 1.0f : f.mv_y * (float(work_h) / float(h));
+    // the game's scale unchanged: the model reads it over the vectors' region (motion_rect) whatever its own
+    // extent (a WorkingScale factor here made the vectors WorkingScale times too short / long)
+    call.mv_x = spatial ? 1.0f : f.mv_x;
+    call.mv_y = spatial ? 1.0f : f.mv_y;
     call.noise_every_frame = s.noise_every_frame;
     call.proxy_curve = s.reversible_mode;
     Surf final_answer;   // the last pass's answer (9.3)
@@ -1129,13 +1271,14 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
         facts.fast_fallback = fb_missing;
         facts.fast_fallback_spatial = fb_missing && spatial && f.motion && f.fast_motion;
         facts.il_missing = il_missing;
+        facts.spatial_missing = layout.active && !s.frame_reuse && o.spatial_failed;   // (frame reuse: its own note)
         io.passes_begin(facts);
         if (il_on) {
             // Interleaved: every pass of a reset in order (= legacy), else this frame's pass on its input (the frame +
             // the earlier passes' moved increments) with its history made here, one frame old
             // (the preset's own surfaces; the other preset's go)
             const uint32_t preset = il_preset(s);
-            if (ready < requested || !il_ensure1(io, o.il1, model_w, model_h, ready, preset)) {
+            if (ready < requested || !il_ensure1(io, o.il1, model_w, model_h, ready, preset, cmodel_w, cmodel_h)) {
                 once(io, o.il_said, 2, "Passes (fast) Interleaved's textures could not be made; NR skips the frame");
                 all_ran = false;
             } else if (!flow_detail::il_run1(io, o, f, s, call, model_w, model_h, ready)) {
@@ -1267,7 +1410,7 @@ inline bool flow_run(FlowIo& io, FlowState& o, const FlowFrame& f, const Setting
     // Enlargement Classic (ours, Transfer 4): below the frame's extent the answer enlarged to it by its scaler; the
     // resolve composes that picture (its Transfer 4 branch). Without the program: the bilinear pair, composed so.
     if (s.transfer == 4 && reduced && !spatial && !super && !debug_raw && io.has(kClassicUp)) {
-        if (!o.classic) o.classic = io.make(Fmt::kFrame, w, h);
+        fit(o.classic, Fmt::kFrame, w, h, cw, ch);
         if (o.classic) {
             io.use(final_answer, Access::kRead);
             io.use(o.classic, Access::kWrite);

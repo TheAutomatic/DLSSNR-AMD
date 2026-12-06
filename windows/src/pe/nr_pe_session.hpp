@@ -21,8 +21,10 @@
 #include "nr_renodx.hpp"
 #include "nr_wilsjo2.hpp"
 #include "nr_ini_network.hpp"
+#include "nr_present_pieces.hpp"
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -42,7 +44,7 @@ class Session {
     // to be configured through the environment.
     explicit Session(std::string root);
     ~Session();
-    // The run's "session: N evaluations ran the network, M passed the frame through" line (once; the destructor
+    // The run's "session: N evaluations ran NR, M passed the frame through" line (once; the destructor
     // writes it otherwise). For a session left undestroyed at process exit.
     void log_totals();
 
@@ -112,6 +114,9 @@ class Session {
     struct Wilsjo2Frame {
         const nr::wilsjo2::Settings* settings{};
         bool hdr{};
+        // (the ReShade route: a member of a Bidirectional group on HDR10) the frame is PQ-coded whatever its format: the run
+        // converts it (PQ -> linear -> PQ) around the flow
+        bool pq{};
         Preprocess preprocess{};
         bool estimate_motion{};
         // the motion vectors come from a provider that runs (a bound texture whose provider is off is not one)
@@ -120,8 +125,15 @@ class Session {
         // .asi placement (frame reuse requires Present); DLSS's
         // pre-exposure as given
         bool asi{};
+        // the ReShade route's add-on: frame reuse runs around the flow at its Present too (Settings::frame_reuse)
+        bool reuse_host{};
         bool at_present = true, before_upscale = false;
         uint64_t present_id = 0;
+        // (the .asi's FrameReuse run) the game's exposure as DLSS got it - WhitePointSource 1 on a linear frame reads it, as
+        // the .asi's own flow does: the D3D12 route's resource (run_after makes it exposure_frame), the Vulkan route's image
+        ID3D12Resource* exposure = nullptr;
+        D3D12_RESOURCE_STATES exposure_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        ColourFrame exposure_frame{};   // (image null: none)
         float pre_exposure = 1.0f;
     };
 
@@ -163,6 +175,9 @@ class Session {
         // A history the caller made for this run (EngineFrame::history; RGBA16F at the network's size, in
         // UNORDERED_ACCESS): a wilsjo2 layer's Passes (fast) Interleaved pass.
         ID3D12Resource* history{};
+        // (the .asi, a dynamic resolution) the colour / output / history are textures of its own made for a range of sizes:
+        // the picture's extent in them (from the origin); 0: the textures' own (renodx_route::Frame::picture_*)
+        uint32_t picture_width{}, picture_height{};
     };
 
     ID3D12Resource* run(ID3D12Device* device, ID3D12GraphicsCommandList* list,
@@ -270,7 +285,7 @@ class Session {
         VkFormat format{VK_FORMAT_UNDEFINED};
         uint32_t width{}, height{};
         VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
-        VkImageUsageFlags usage{};   // where known (bridge12_twin)
+        VkImageUsageFlags usage{};   // where known (bridge12_twin, bridge11_twin)
     };
     using RawLookup = std::function<RawImage(ID3D12Resource*, D3D12_RESOURCE_STATES, bool colour)>;
     using RawRecorder = std::function<bool(VkCommandBuffer, const HostDevice&, const RawLookup&)>;
@@ -297,6 +312,9 @@ class Session {
     // A texture's twin as it will be used (made now if needed; its content only in a recording that uses it).
     RawImage bridge11_twin(IUnknown* device, IUnknown* texture);
     RawImage bridge11_image(IUnknown* texture, bool write);
+    // (between bridge11_begin and bridge11_submit) a further command buffer of the recording, begun, for an unsplit frame
+    // reuse network run's next part (PresentPieces::next_vk): submitted with it, after the one before, alone (null: none)
+    VkCommandBuffer bridge11_piece();
     bool bridge11_submit(std::function<bool()>* done);
     void bridge11_abandon();
     // The same on a D3D12 command list (the .asi's wilsjo2 style on the native runtime: its whole flow and its model
@@ -394,6 +412,10 @@ class Session {
         VkImage colour{}; VkImageLayout colour_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         VkFormat colour_format{VK_FORMAT_UNDEFINED};
         uint32_t width{}, height{};
+        // (the .asi, a dynamic resolution) the colour's / output's / history's image when larger than the picture (made for a
+        // range of sizes); 0: the picture's size
+        uint32_t colour_image_width{}, colour_image_height{}, output_image_width{}, output_image_height{};
+        uint32_t history_image_width{}, history_image_height{};
         VkImage motion{}; VkImageLayout motion_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         VkFormat motion_format{VK_FORMAT_UNDEFINED};
         uint32_t motion_width{}, motion_height{};
@@ -435,6 +457,17 @@ class Session {
     void set_vulkan_queue(VkQueue queue, uint32_t family);
     // The game's Vulkan device, known before the first run_vulkan (record_raw_vk records before it on the .asi route).
     void set_vulkan_handles(const DeviceHandles& handles);
+    // ReShade's Vulkan path, before anything of this Present is recorded in ReShade's list: frame reuse's parts waiting from
+    // the Present before run now, each in a list of the session's submitted on ReShade's `queue` (of `family`) - ReShade's
+    // own list cannot take a secondary list (its vkCmdExecuteCommands hook hands its depth add-on a null command list for
+    // it); the stages made from then on run such parts only so. Once a Present (`present` counts them).
+    void run_waiting_parts(uint64_t present, VkQueue queue, uint32_t family);
+    // The ReShade route (ReShade submits its effect list itself), just before a run entry (run_vulkan, run_renodx, run_after)
+    // whose list is ReShade's immediate one: an unsplit frame reuse network run in that run goes in parts - the first in
+    // ReShade's list, the others in lists of the session's which it submits right after the run on ReShade's queue (`queue`
+    // of `family`, Vulkan; `d3d12_queue`, a DIRECT one), each alone, once `flush` has submitted ReShade's list. For that run
+    // only; nothing (one recording, as before) without a flush.
+    void pieces_on_queue(VkQueue queue, uint32_t family, ID3D12CommandQueue* d3d12_queue, std::function<void()> flush);
     // The lock around every submit of ours on that queue (the builds' too), in place of the one set_vulkan_queue chose:
     // a D3D11 game's DXVK submission-queue lock (no flush: never the immediate context), as run_d3d11 takes it.
     void set_queue_lock(std::function<void()> lock, std::function<void()> unlock);
@@ -546,6 +579,7 @@ class Session {
         float wilsjo2_fast_passes = 0.f;
         bool wilsjo2_fast_fallback = false, wilsjo2_motion = false;
         uint8_t wilsjo2_il_missing = 0;   // Interleaved asked for and not run (nr::wilsjo2::FlowFacts::il_missing)
+        bool wilsjo2_spatial_missing = false;   // peripheral compression could not run (FlowFacts::spatial_missing)
         bool wilsjo2_fast_fallback_spatial = false;   // Feedback / Hybrid not run for peripheral compression
         // ... and what its flow did (the .asi's Present layers with FrameReuse run their flow here: their engine-data panel)
         bool wilsjo2_known = false, wilsjo2_hdr = false, wilsjo2_prep_outside = false, wilsjo2_prep_missing = false;

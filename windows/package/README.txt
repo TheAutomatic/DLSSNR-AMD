@@ -14,7 +14,7 @@ with DXVK (D3D9 cannot share a frame with another API). Vulkan games: NR runs on
 Requirements
 ------------
 - RDNA4: every network
-- RDNA3 and RDNA3.5: every network as well (CC_SMALL_FP8_OPTIMIZED at Quality), experimental (see
+- RDNA3 and RDNA3.5: every network as well, experimental (see
   "ACO Mode")
 - A recent AMD Software
 - Two packages: ...-x86_64.zip for 64-bit games (every route) and ...-i686.zip for 32-bit games
@@ -55,8 +55,8 @@ CC_SILVER_AARDWOLD_OPTIMIZED are this project's). The installer asks which one a
 (Enter = CC_SMALL_FP8; -Model <name>):
 
     CC_SMALL_FP8                   the default network of 310.9.16 (default)
-    CC_SMALL_FP8_OPTIMIZED         CC_SMALL_FP8 made faster, at three levels. RDNA4 (every level)
-                                   and RDNA3 / RDNA3.5 (Quality), with ACO Mode
+    CC_SMALL_FP8_OPTIMIZED         CC_SMALL_FP8 made faster, at three levels.
+                                   RDNA4 and RDNA3 / RDNA3.5, with ACO Mode
     CC_SILVER_AARDWOLD             the network of 310.8.0 (also preset 1 of 310.9.16)
     CC_SILVER_AARDWOLD_OPTIMIZED   CC_SILVER_AARDWOLD made faster, its picture very close to it.
                                    RDNA4 and RDNA3 / RDNA3.5, with ACO Mode
@@ -77,9 +77,7 @@ in int4. Performance: also fixed attention on the first full-resolution layers. 
 CC_SMALL_FP8_OPTIMIZED replaces CC_SMALL_FP8_EXPERIMENTAL of earlier versions. Its Optimized layers
 (in NR Control under the network, [CC_SMALL_FP8_OPTIMIZED] Layers) has three levels: Quality (default; also for Balanced); Performance:
 fixed attention on the first full-resolution layer and, at 4K-class resolutions, fewer keys in some
-attention heads; Ultra Performance: also int4 layers in the middle of the network. Performance and
-Ultra Performance run on
-RDNA4 (on RDNA3 and RDNA3.5 they are greyed out: "not on RDNA3 / RDNA3.5 yet"). Its weights are made at
+attention heads; Ultra Performance: also int4 layers in the middle of the network. Its weights are made at
 install too (from CC_SMALL_FP8's model), so it also needs the 310.9.16 nvngx_dlssnr.dll.
 
 LumeniteFX (optional, reshade-feeder routes only): motion vectors from LumeniteFX Kernel (by Afzaal
@@ -225,14 +223,30 @@ PreHistory / PostHistory): the network's own use of its previous frame - Pre, it
 previous answer; Post (0..1, 0 = off), the previous answer is blended into the new one. Both default to
 NVIDIA's behaviour (on / 1).
 
-Frame reuse (optional, off by default; optiscaler route, NR settings under the network, NRFrameReuse
-for RenoDX layers, FrameReuse for wilsjo2 layers, switchable in game): NR's network runs on every other
-frame and the frame in between is rebuilt from the NR frames before and after it along the game's
-motion vectors. The network's work is split over the two frames so every frame takes about the same
-GPU time, and every frame is shown two frames later, which adds latency. It runs at Present only and
-needs the game's motion vectors (depth is used when the game gives it); it does not run with
-Interleaved. Where it cannot run, the line under the switch says why and the layer's frame is left as
-it is. Not offered on the reshade-feeder routes.
+Frame reuse (optional, off by default; optiscaler and reshade-feeder routes, its own group in the NR settings, NRFrameReuse
+for RenoDX layers, FrameReuse for wilsjo2 layers, switchable in game): NR's network runs on part of the
+frames and the frames in between are rebuilt along the game's motion vectors. Mode (NRFrameReuseMode /
+FrameReuseMode): Bidirectional (the default) runs the network on every other frame, split over the two
+frames, and rebuilds the frame in between from the NR frames before and after it; every frame is shown
+two frames later. Bidirectional, unsplit runs the network whole on one frame; every frame is shown one
+frame later. Unidirectional adds no picture delay: each frame in between is rebuilt from the earlier NR
+frames only, less accurately in fast motion, newly revealed areas and translucent HUDs; Reused frames
+(NRFrameReuseFrames / FrameReuseFrames, 1-7) sets how many frames follow each NR frame. Unidirectional, split spreads
+the network's work over those frames; Unidirectional, unsplit runs it whole on one frame and shows the
+result at once. Even frame pacing (NRFrameReusePacing / FrameReusePacing, on by default, shown for both
+unsplit modes) holds the lighter frames so every frame reaches the screen at the same interval (best with
+Anti-Latency on); Vulkan games only, not on the reshade-feeder routes. With several passes, Unidirectional, split reuses pass
+1 only and runs the passes after it on every frame, with one more network working memory (about 0.2 GB
+at 1080p, 0.7 GB at 4K); the other modes reuse the whole stack. Bidirectional runs at the Present only,
+Unidirectional also before or after the upscaler. Frame reuse needs the game's motion vectors; it does
+not run on a layer with Passes (fast) Interleaved, and Bidirectional does not run beside an Interleaved
+layer. On the reshade-feeder routes it runs at the Present on DLSS5_Feed's motion vectors.
+
+Anti-Latency (optional, off by default; optiscaler and reshade-feeder routes, its own page in NR Control,
+[AntiLatency] Enabled, switchable in game): each frame starts just in time for the GPU, so finished frames no
+longer wait in a queue - lower latency whenever the GPU is the limit, with any NR setting and with NR off,
+about 1-2 % fewer frames per second; no effect when the CPU or a frame cap is the limit. Not recommended
+together with the game's or OptiScaler's own latency reduction (Reflex, XeLL, Anti-Lag 2, LatencyFleX).
 
 Interleaved (Passes (fast)): Depth disocclusion check (NRFastInterleavedDepthDisocclusion /
 FastInterleavedDepthDisocclusion, on by default) finds surfaces that have just come into view from the

@@ -102,6 +102,9 @@ struct Settings {
     // FrameReuse (ours, as a RenoDX layer's NRFrameReuse; the .asi's Present layers): NR on every other frame, the frames
     // between rebuilt from it along the game's motion vectors (nr_frame_reuse.hpp, around the whole flow)
     bool frame_reuse = false;
+    uint32_t frame_reuse_mode = 0;     // FrameReuseMode / FrameReuseFrames: as a RenoDX layer's NRFrameReuseMode / ...Frames
+    uint32_t frame_reuse_frames = 1;
+    bool frame_reuse_pacing = true;    // FrameReusePacing: as a RenoDX layer's NRFrameReusePacing
     // FastMethod as a RenoDX layer's NRFastMethod: 0 Interleaved, 1 Extrapolation, 2 Feedback, 3 Hybrid (the route's default),
     // 4 Edit strength
     uint32_t fast_method = fast::kDefaultMethod;
@@ -190,6 +193,33 @@ PassControls pass0_controls(const Settings& s);
 PassControls pass_controls(const Settings& s, uint32_t k);
 // Passes requested: Passes clamped to [1, 3], [1, 30] with UnlockPasses.
 uint32_t passes_requested(const Settings& s);
+
+// Unidirectional, split frame reuse with several passes (legacy) on a wilsjo2 layer, as nr::renodx::uni_stacked (unsplit: the
+// whole flow inside the frame reuse stage, as Bidirectional): pass 1's flow alone (its network in parts over the reused frames
+// in an activation arena of its own), and passes 2.. as a flow of their own on
+// every shown frame (pass k + 1's controls its pass k's, the preset only where pass k + 1 may take one; the debug view on the
+// last flow only)
+inline bool uni_stacked(const Settings& s) {
+    return s.frame_reuse && s.frame_reuse_mode == 1u && s.passes_mode == 0u && passes_requested(s) > 1u;
+}
+inline Settings first_pass_settings(Settings s) {
+    s.passes = 1;
+    s.debug_view = 0;
+    s.show_skin_mask = false;
+    return s;
+}
+inline Settings rest_pass_settings(const Settings& s) {
+    Settings r = s;
+    r.passes = passes_requested(s) - 1u;
+    const PassControls p = pass_controls(s, 1);
+    r.preset = p.preset; r.style = p.style; r.intensity = p.intensity; r.local_structure = p.local_structure;
+    r.local_tone = p.local_tone; r.skin_structure = p.skin_structure; r.auto_mask = p.auto_mask;
+    for (uint32_t k = 1; k < kMaxPasses; ++k) {
+        r.pass[k] = k + 1 < kMaxPasses ? s.pass[k + 1] : PassOverride{};
+        if (k + 1 > 2) r.pass[k].has_preset = false;
+    }
+    return r;
+}
 // FrameReuse (frame_reuse): its stage starts afresh when this says the settings differ (what the network makes changes)
 bool reuse_equal(const Settings& a, const Settings& b);
 // WorkingScale sanitised (non-finite 1, clamped to [0.25, 2]) and the work extent.
@@ -361,8 +391,8 @@ inline SpatialLayout spatial_layout(const Settings& s, uint32_t W, uint32_t H, f
     return done(true);
 }
 
-// NGX scales turn guide values into active-guide pixels. Spatial packing needs native pixels (ordinary NR keeps the
-// fork's work-size factor).
+// NGX scales turn guide values into active-guide pixels. Spatial packing needs native pixels (ordinary NR hands
+// the model the game's scale over the active-guide region).
 inline float native_motion_scale(float ngx_scale, uint32_t native_extent, uint32_t guide_extent) {
     return guide_extent ? ngx_scale * (float(native_extent) / float(guide_extent)) : ngx_scale;
 }
@@ -475,6 +505,9 @@ struct Image {
     // ours; ours are made at `mip` / `layer`
     VkImageView view{};
     uint32_t mip = 0, layer = 0;
+    // The image's own extent when it is larger than the picture it holds (width x height at its origin: a surface made at a
+    // dynamic resolution's capacity); 0: width / height. A read slot so: its programs told the picture's size (Stage::record)
+    uint32_t extent_w = 0, extent_h = 0;
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
 };
 

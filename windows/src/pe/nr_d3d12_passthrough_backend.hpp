@@ -30,6 +30,7 @@ struct PassthroughNetStatus {
     float fast_passes = 0.f;
     bool fast_fallback = false;
     uint8_t il_missing = 0;   // Passes (fast) Interleaved chosen and not run (renodx12::Stage::Facts::il_missing)
+    bool look_unmade = false;   // the look's images could not be made: NR did not run (renodx12::Stage::Facts::look_unmade)
     // The RenoDX stage's last frame (renodx12::Stage::facts), for NR Control's engine-data panel: on the passthrough
     // the Vulkan session's own facts are an older bridge frame's (or none)
     bool renodx_known = false;
@@ -104,6 +105,17 @@ public:
     // Frame reuse's even frames: the next record goes on in `tail` (a list of the caller's, executed after `cmd`) from
     // its dispatch `cut` (0 < cut < steps()); once. The network's dispatches per record of the network ready() settled on.
     virtual void split(ID3D12GraphicsCommandList* /*tail*/, uint32_t /*cut*/) {}
+    // ... and a further cut after the split's (unidirectional frame reuse: the network in N parts over N frames, each part
+    // a list of the caller's executed after the one before): from dispatch `cut` on in `tail`; once, after split().
+    virtual void split_more(ID3D12GraphicsCommandList* /*tail*/, uint32_t /*cut*/) {}
+    // ... and (once, with them) the parts are lists executed one right after another at this Present (an unsplit frame
+    // reuse network in parts): the record is timed as one run from its first part's start to its last part's end.
+    virtual void parts_now(bool /*now*/) {}
+    // The activation arena the next record runs in (once; then arena 0 again): 0 the network's, 1 a second one of the same
+    // size (made the first time it is asked for, zero; kept with the network's memory at that extent) - unidirectional
+    // frame reuse's first pass of a stack runs in parts there while the same network runs whole in arena 0 between the
+    // parts. Arena 1 that cannot be made: the record says why and records nothing.
+    virtual void arena(uint32_t /*which*/) {}
     virtual uint32_t steps() const { return 0; }
     // The caller destroyed this feature (model.cpp's release_feature): its history, latch and seed must go now.
     virtual void release_feature(uint64_t) {}
@@ -138,6 +150,17 @@ void retire_resource(IUnknown* resource);
 // next Present by submit_pending; `ticket`: its recording, which the frame's retirements wait for).
 uint32_t network_steps();
 void push_pending(ID3D12GraphicsCommandList* list, const nr::gpu::Ticket& ticket);
+// ... unsplit: its network in parts at the .asi's Present - frame_reuse12::Stage::Config::pieces / next_piece for a
+// record inside an UnsplitRun (`passes`: the network runs of its frame). The parts are the Present host's lists
+// (nr::pe::PresentPieces), booked, this frame's recordings; elsewhere (no host's lists) one part, said once.
+uint32_t unsplit_pieces();
+ID3D12GraphicsCommandList* unsplit_next_piece();
+struct UnsplitRun {
+    explicit UnsplitRun(uint32_t passes);
+    ~UnsplitRun();
+    UnsplitRun(const UnsplitRun&) = delete;
+    UnsplitRun& operator=(const UnsplitRun&) = delete;
+};
 // ... a frame's recording on the game's list (its rebuilt frames too: no network call of the passthrough's marks it):
 // what the frame reuse stage retires waits for it
 void note_recording(ID3D12GraphicsCommandList* list);

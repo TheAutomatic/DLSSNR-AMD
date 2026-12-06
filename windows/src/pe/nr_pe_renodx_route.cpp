@@ -42,6 +42,12 @@ CallNetSplit::CallNetSplit(const NetSplit* split) : previous(t_call_net_split) {
 CallNetSplit::~CallNetSplit() { t_call_net_split = previous; }
 const NetSplit* call_net_split() { return t_call_net_split; }
 namespace {
+thread_local uint32_t t_call_arena = 0;
+}  // namespace
+CallArena::CallArena(uint32_t arena) : previous(t_call_arena) { t_call_arena = arena; }
+CallArena::~CallArena() { t_call_arena = previous; }
+uint32_t call_arena() { return t_call_arena; }
+namespace {
 thread_local int t_call_network = -1;
 }  // namespace
 CallNetwork::CallNetwork(int network) : previous(t_call_network) { t_call_network = network; }

@@ -318,13 +318,14 @@ public:
         w_ = w; h_ = h;
         cmd->EndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2);
     }
-    void end(ID3D12GraphicsCommandList* cmd) {
+    // (`resolved`: the recording `cmd` is, when not the current one - an unsplit network's last part at the Present)
+    void end(ID3D12GraphicsCommandList* cmd, const nr::gpu::Ticket& resolved = {}) {
         if (!map_) return;
         cmd->EndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2 + 1);
         cmd->ResolveQueryData(heap_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * 2, 2, buf_, uint64_t(slot_) * 16);
         // The pair is the CPU's to read only once the recording that resolved it finished (the run itself may still be
         // queued, and reading a slot's old contents would be a sample of another run).
-        ticket_[slot_] = nr::gpu::current();
+        ticket_[slot_] = resolved ? resolved : nr::gpu::current();
     }
 
 private:
@@ -416,6 +417,8 @@ struct Wilsjo2Owner {
     // FrameReuse on the D3D12 passthrough: its stage around the flow here (nr_frame_reuse_d3d12.hpp, run_native_reuse;
     // the Vulkan session's ReuseFields)
     std::unique_ptr<nr::pe::d3d12_passthrough::frame_reuse12::Stage> reuse12, pair_reuse12;
+    bool reuse12_drs = false;   // (a dynamic resolution: the frame size has moved - unidirectional made for the whole range)
+    bool own_split = false;   // (its last frame: split beside another layer, on an arena of the layer's own)
     ID3D12Resource *group_linear=nullptr,*group_pq=nullptr;
     w2::Settings reuse_settings{};
     std::chrono::steady_clock::time_point alloc_retry_after{};
@@ -429,8 +432,13 @@ struct Wilsjo2Owner {
     // must not touch the game's own resources); NON_PIXEL_SHADER_RESOURCE between uses
     nr::Preprocess reuse_prep{};   // [Preprocess] its frame reuse last ran with (a change restarts it, as a setting's)
     w2::FlowState flow;
+    // unidirectional frame reuse with several passes on the passthrough (nr::wilsjo2::uni_stacked): passes 2.. as a flow of
+    // their own on every shown frame (their models at [1..], as in the stack)
+    w2::FlowState rest_flow;
     std::vector<nr::dlssnr::Feature*> models;      // pass k's at [k]
     std::map<ID3D12Resource*, bool> colour;        // our surfaces: colour-family (else read as a single-channel image)
+    // (a dynamic resolution) our surfaces made larger than the picture they hold: its size (FlowIo::resize)
+    std::map<ID3D12Resource*, std::pair<uint32_t, uint32_t>> picture;
     Wilsjo2VkOwner* vk = nullptr;                  // on the native runtime: the Vulkan flow's (run_bridged)
 };
 
@@ -496,7 +504,7 @@ class D3d12Io final : public w2::FlowIo {
 public:
     D3d12Io(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame* f,
             ID3D12Resource* target, bool before_upscale, uint32_t w, uint32_t h)
-        : cmd_(cmd), device_(device), o_(o), f_(f), before_(before_upscale), w_(w), h_(h) {
+        : cmd_(cmd), device_(device), o_(o), f_(f), before_(before_upscale), w_(w), h_(h), target_(target) {
         if (target) { frame_ = target->GetDesc().Format; track(target, kUav, true); }
         if (f) {
             if (f->depth) track(f->depth, f->depth_state, false);
@@ -512,9 +520,18 @@ public:
     }
     void retire(w2::Surf& s) override {
         auto* r = static_cast<ID3D12Resource*>(s.h);
-        if (r) { o_.colour.erase(r); states_.erase(r); }
+        if (r) { o_.colour.erase(r); o_.picture.erase(r); states_.erase(r); }
         ::nr::asi::retire(r);
         s = {};
+    }
+    // (a dynamic resolution) our surfaces may be larger than their pictures
+    bool sized() const override { return true; }
+    void resize(w2::Surf s, uint32_t w, uint32_t h) override {
+        auto* r = static_cast<ID3D12Resource*>(s.h);
+        if (!r) return;
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        if (uint64_t(w) < d.Width || h < d.Height) o_.picture[r] = {w, h};
+        else o_.picture.erase(r);
     }
     void use(w2::Surf s, w2::Access a) override {
         auto* r = static_cast<ID3D12Resource*>(s.h);
@@ -549,7 +566,16 @@ public:
                     auto* r = static_cast<ID3D12Resource*>(s.h);
                     if (!r) return w2::Image{};
                     const auto& st = state(r);
-                    return ::nr::asi::image_of(lookup(r, st.now, st.colour));
+                    w2::Image i = ::nr::asi::image_of(lookup(r, st.now, st.colour));
+                    // (a dynamic resolution) a surface larger than its picture - ours, or the frame in the .asi's copy made
+                    // for a range of sizes: the picture's size, the surface's as its extent
+                    uint32_t pw = 0, ph = 0;
+                    if (const auto p = o_.picture.find(r); p != o_.picture.end()) { pw = p->second.first; ph = p->second.second; }
+                    else if (r == target_ && w_ && h_) { pw = w_; ph = h_; }
+                    if (pw && ph && (i.width > pw || i.height > ph)) {
+                        i.extent_w = i.width; i.extent_h = i.height; i.width = pw; i.height = ph;
+                    }
+                    return i;
                 };
                 return fn(vk, *g_stage, image_of);
             });
@@ -573,7 +599,8 @@ public:
         return on;
     }
     bool stage_failed() const override { return nstage_ ? false : g_stage_retry.blocked(); }
-    w2::PassReady pass(uint32_t k, const w2::PassControls& pc, uint32_t mw, uint32_t mh) override {
+    w2::PassReady pass(uint32_t pass_k, const w2::PassControls& pc, uint32_t mw, uint32_t mh) override {
+        const uint32_t k = pass_k + first_pass;   // (the stack's pass: a flow of passes 2.. starts at 1)
         if (k < o_.models.size() && o_.models[k]) return w2::PassReady::kReady;
         int rc = 0;
         nr::dlssnr::Feature* m = nr::dlssnr::create_d3d12(device_, cmd_, nullptr, mw, mh, int(pc.preset), 1, controls_of(pc), &rc);
@@ -587,40 +614,58 @@ public:
         made_ = true;
         return w2::PassReady::kMade;
     }
-    void release_passes(size_t from) override {
+    void release_passes(size_t pass_from) override {
+        const size_t from = pass_from + first_pass;
         for (size_t k = from; k < o_.models.size(); ++k)
             if (o_.models[k]) nr::dlssnr::release_d3d12(o_.models[k]);
         o_.models.resize(std::min(from, o_.models.size()));
     }
     int network(const w2::NetCall& c) override {
         namespace route = nr::pe::renodx_route;
-        route::begin_run(rf_);
         // on the D3D12 flow the model's evaluate hands the call to the D3D12 passthrough (its network on the game's device)
         struct NativeCall {
             explicit NativeCall(bool on) : on_(on) { if (on_) nr::dlssnr::set_d3d12_native_call(true); }
             ~NativeCall() { if (on_) nr::dlssnr::set_d3d12_native_call(false); }
             bool on_;
         } native_call(nstage_ != nullptr);
+        {   // (a dynamic resolution) its input larger than the picture (our surfaces made for a range of sizes): the picture's extent
+            route::Frame rf = rf_;
+            if (auto* in = static_cast<ID3D12Resource*>(c.input.h)) {
+                const D3D12_RESOURCE_DESC d = in->GetDesc();
+                if (uint64_t(c.width) < d.Width || c.height < d.Height) { rf.picture_width = c.width; rf.picture_height = c.height; }
+            }
+            route::begin_run(rf);
+        }
         const auto rect = [](const w2::Rect& r) { nr::dlssnr::Rect o; o.x = r.x; o.y = r.y; o.width = r.width; o.height = r.height; return o; };
         route::HistoryRef hist;
         hist.d3d12 = c.history.h;   // (Interleaved: our resource, in UNORDERED_ACCESS)
         hist.raw = c.raw;
         hist.external = c.external_history;
         route::CallHistory history(hist);
+        route::CallArena arena(own_arena);   // (split frame reuse: a stack's pass 1, or its one pass beside another layer)
         // frame reuse's even frames: the calls before the cut here, the one with it split, the rest (and all after) there
         route::NetSplit ns;
         std::optional<route::CallNetSplit> net_split;
-        if (nstage_ && split_tail && cmd_ != split_tail) {
-            const uint32_t lo = c.pass * split_steps;
-            if (split_cut <= lo) cmd_ = split_tail;
-            else if (split_steps && split_cut < lo + split_steps) { ns.tail = split_tail; ns.cut = split_cut - lo; net_split.emplace(&ns); }
+        ID3D12GraphicsCommandList* after = nullptr;
+        if (nstage_ && split_tail) {
+            const uint32_t lo = c.pass * split_steps, n = 1u + uint32_t(split_more.size());
+            const auto cut_at = [&](uint32_t k) { return k ? split_more[k - 1].second : split_cut; };
+            const auto list_at = [&](uint32_t k) { return k ? split_more[k - 1].first : split_tail; };
+            while (split_next < n && cut_at(split_next) <= lo) cmd_ = list_at(split_next++);
+            while (split_steps && split_next < n && cut_at(split_next) < lo + split_steps) {
+                if (!after) { ns.tail = list_at(split_next); ns.cut = cut_at(split_next) - lo; }
+                else if (ns.more_count < 7u) { ns.more_tail[ns.more_count] = list_at(split_next); ns.more_cut[ns.more_count++] = cut_at(split_next) - lo; }
+                after = list_at(split_next++);
+            }
+            ns.now = split_now;
+            if (after) net_split.emplace(&ns);
         }
         const int result = nr::dlssnr::evaluate_d3d12(
-            cmd_, o_.models[c.pass], nullptr, static_cast<ID3D12Resource*>(c.input.h), static_cast<ID3D12Resource*>(c.depth.h),
+            cmd_, o_.models[c.pass + first_pass], nullptr, static_cast<ID3D12Resource*>(c.input.h), static_cast<ID3D12Resource*>(c.depth.h),
             static_cast<ID3D12Resource*>(c.motion.h), static_cast<ID3D12Resource*>(c.output.h), c.width, c.height,
             rect(c.depth_rect), rect(c.motion_rect), c.depth_inverted ? 1 : 0, c.reset ? 1 : 0,
             controls_of(c.controls, c.noise_every_frame, c.proxy_curve, c.last), c.mv_x, c.mv_y);
-        if (net_split) cmd_ = split_tail;   // (the call's rest went there: what follows it too)
+        if (after) cmd_ = after;   // (the call's rest went there: what follows it too)
         route::end_run();
         return result == int(NVSDK_NGX_Result_Success) ? 0 : 1;
     }
@@ -628,10 +673,11 @@ public:
         namespace route = nr::pe::renodx_route;
         style_.emplace(false);
         facts_.hdr = x.hdr; facts_.exposure = int(x.exposure); facts_.asked = x.asked; facts_.white = x.white;
-        facts_.history = x.history; facts_.mode = x.mode; facts_.passes = x.passes;
+        facts_.history = x.history; facts_.mode = x.mode; facts_.passes = x.passes + first_pass;   // (passes 2..: the stack's)
         facts_.pre_history = x.pre_history; facts_.noise_every_frame = x.noise_every_frame;
         facts_.prep_outside = x.prep_outside; facts_.prep_missing = x.prep_missing;
         facts_.fast_passes = x.fast_passes; facts_.fast_fallback = x.fast_fallback; facts_.fast_fallback_spatial = x.fast_fallback_spatial; facts_.il_missing = x.il_missing;
+        facts_.spatial_missing = x.spatial_missing;
         if (reuse_state) { facts_.reuse = reuse_state; facts_.reuse_note = reuse_ui; facts_.reuse_share = reuse_share; }
         if (history >= 0.f) facts_.history = history;   // (the network's history strength: evaluate_d3d12 reads it here)
         told_.emplace(&facts_);
@@ -687,7 +733,18 @@ private:
             transition(cmd_, r, st.now, want);
             st.now = want;
         });
-        const ImageOf image_of = [](w2::Surf s) { return native::image(static_cast<ID3D12Resource*>(s.h)); };
+        const ImageOf image_of = [this](w2::Surf s) {
+            auto* r = static_cast<ID3D12Resource*>(s.h);
+            w2::Image i = native::image(r);
+            // (a dynamic resolution: as the bridge's image_of - ours or the frame larger than the picture)
+            uint32_t pw = 0, ph = 0;
+            if (const auto p = o_.picture.find(r); r && p != o_.picture.end()) { pw = p->second.first; ph = p->second.second; }
+            else if (r && r == target_ && w_ && h_) { pw = w_; ph = h_; }
+            if (pw && ph && (i.width > pw || i.height > ph)) {
+                i.extent_w = i.width; i.extent_h = i.height; i.width = pw; i.height = ph;
+            }
+            return i;
+        };
         bool ok = false;
         try {
             ok = fn(VK_NULL_HANDLE, *nstage_, image_of);
@@ -716,6 +773,7 @@ private:
     const Wilsjo2Frame* f_;
     bool before_;
     uint32_t w_, h_;
+    ID3D12Resource* target_ = nullptr;   // the frame (its texture may be larger: the .asi's copy made for a range of sizes)
     DXGI_FORMAT frame_ = DXGI_FORMAT_UNKNOWN;
     bool made_ = false;
     std::map<ID3D12Resource*, State> states_;
@@ -738,6 +796,14 @@ public:
     // call, go into `split_tail` (the stage's second part), and so does everything this flow records after that point
     ID3D12GraphicsCommandList* split_tail = nullptr;
     uint32_t split_cut = 0, split_steps = 0;
+    // ... further parts (unidirectional frame reuse: from each cut on in its list), the next cut to reach
+    std::vector<std::pair<ID3D12GraphicsCommandList*, uint32_t>> split_more;
+    uint32_t split_next = 0;
+    bool split_now = false;   // (the parts run one after another at this Present: an unsplit network in parts)
+    // Unidirectional frame reuse with several passes (nr::wilsjo2::uni_stacked): the stack's pass this flow's pass 0 is (a
+    // flow of passes 2..: 1), and whether its network calls run in the network's second arena (pass 1's run in parts)
+    uint32_t first_pass = 0;
+    uint32_t own_arena = 0;   // (its network calls' arena: 0 the network's, k >= 1 the layer's own - split frame reuse)
 };
 
 // FrameReuse on an SDR frame where the D3D12 passthrough does not run the layer (the bridge; vkd3d-proton): the layer's
@@ -756,7 +822,8 @@ bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo
         o.flow = w2::FlowState{};
         o.own_flow = false;
     }
-    if (o.session && (o.session_w != w || o.session_h != h)) { nr::dlssnr::release_d3d12(o.session); o.session = nullptr; }
+    // (its NR feature kept across sizes: each evaluate carries its own - a dynamic resolution keeps the layer's state)
+    if (o.session) { o.session_w = w; o.session_h = h; }
     if (!o.session) {
         int rc = 0;
         o.session = nr::dlssnr::create_d3d12(device, cmd, nullptr, w, h, 0, 1, nr::dlssnr::Controls6{}, &rc);
@@ -770,6 +837,7 @@ bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo
     route::W2Present wp;
     wp.settings = &s; wp.hdr = f.hdr;
     wp.at_present = o.at_present; wp.before_upscale = before_upscale; wp.pre_exposure = f.pre_exposure;
+    wp.exposure = f.exposure; wp.exposure_state = uint32_t(f.exposure_state);   // (as the flow here reads it)
     route::CallW2Present present(&wp);
     route::CallStyle style(false);
     // what the flow here tells the route of its frame (D3d12Io::passes_begin / network)
@@ -777,6 +845,10 @@ bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo
     route::Frame rf;
     rf.before_upscale = before_upscale;
     rf.pre_exposure = f.pre_exposure;
+    {   // (a dynamic resolution) the .asi's copy made for a range of sizes: the picture's extent in it
+        const D3D12_RESOURCE_DESC td = target->GetDesc();
+        if (uint64_t(w) < td.Width || h < td.Height) { rf.picture_width = w; rf.picture_height = h; }
+    }
     route::begin_run(rf);
     // the guides in the state the model reads them in (as the .asi's RenoDX layers hand them)
     transition(cmd, f.depth, f.depth_state, kSrv);
@@ -785,6 +857,7 @@ bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo
     nr::dlssnr::evaluate_d3d12(cmd, o.session, nullptr, target, f.depth, f.motion, target, w, h, f.depth_rect, f.motion_rect,
                                (f.flags & (1u << 3)) ? 1 : 0, f.reset ? 1 : 0, nr::dlssnr::Controls6{}, sane(f.mv_x),
                                sane(f.mv_y));
+    cmd = nr::pe::present_tail(cmd);   // (its network in the Present host's parts: the guides go back in the last one)
     if (f.motion != f.depth) transition(cmd, f.motion, kSrv, f.motion_state);
     transition(cmd, f.depth, kSrv, f.depth_state);
     route::end_run();
@@ -810,7 +883,11 @@ bool float_frame(DXGI_FORMAT f) {
 // Tests (gates only): NR_TEST_W2_SESSION=1 runs every SDR frame's flow inside the session (where the passthrough does not
 // run the layer), frame reuse on or off - the session's flow byte-compared with the flow here
 bool test_session() {
-    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && (e[0] == '1' || e[0] == '2'); }();
+    return on;
+}
+bool test_session_any() {   // (NR_TEST_W2_SESSION=2: every frame, float frames too - gates only)
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && e[0] == '2'; }();
     return on;
 }
 }  // namespace
@@ -932,11 +1009,11 @@ std::string native_refusal(ID3D12GraphicsCommandList* cmd, ID3D12Device* device,
         if (ed.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && native::srv_format(ed.Format) == DXGI_FORMAT_UNKNOWN)
             return "the exposure texture's format is the bridge's";
     }
-    // While the passthrough's pieces are made - the programs, the network - the frames pass through with no NR (the
-    // bridge is neither run nor built for them); both are made at once. The bridge only where the passthrough will not run.
-    std::string why;
-    bool programs_building = false;
-    *stage = native::programs(device, &why, &programs_building);
+    // Identify the GPU and pass the canary via wilsjo2_ready() before native::programs() builds outer PAL ELF
+    // pipelines; otherwise Stage12::make() calls shared_archive() while arch() is still unknown, which previously
+    // defaulted to the RDNA4 archive and ran RDNA4 machine code on RDNA3 GPUs. While the passthrough's pieces are
+    // made - the canary, the programs, the network - frames pass through with no NR (the bridge is neither run nor
+    // built for them). Once the canary passes, programs and network build in parallel.
     uint32_t mw = w, mh = h;
     w2::flow_model_extent(s, w, h, o.flow, true, &mw, &mh);
     std::string nwhy;
@@ -946,6 +1023,13 @@ std::string native_refusal(ID3D12GraphicsCommandList* cmd, ID3D12Device* device,
     nr::pe::d3d12_passthrough::note_layer(nr::pe::renodx_route::call_layer());
     const bool net_ready = nr::pe::d3d12_passthrough::wilsjo2_ready(device, cmd, mw, mh, &nwhy, &building);
     if (!net_ready && !building) return nwhy;   // the passthrough will not run it: the bridge (passing states set `building`)
+    if (nr::pe::d3d12_passthrough::canary() != nr::pe::d3d12_passthrough::Canary::kHit) {
+        *waiting = true;
+        return nwhy;
+    }
+    std::string why;
+    bool programs_building = false;
+    *stage = native::programs(device, &why, &programs_building);
     if (!*stage) {
         if (programs_building) { *waiting = true; return why; }
         return why;   // the programs cannot be made: the bridge
@@ -965,6 +1049,13 @@ struct FlowExtras {
     uint32_t reuse_state = 0; const char* reuse_ui = ""; float reuse_share = -1.f; float history = -1.f;
     bool group_anchor = false;   // a frame reuse group's anchor run (every member, its own frame reuse on or not)
     ID3D12GraphicsCommandList* split_tail = nullptr; uint32_t split_cut = 0, split_steps = 0;
+    std::vector<std::pair<ID3D12GraphicsCommandList*, uint32_t>> split_more;   // (unidirectional: the further parts)
+    bool split_now = false;   // (the parts run one after another at this Present: an unsplit network in parts)
+    ID3D12GraphicsCommandList* last_part() const { return split_more.empty() ? split_tail : split_more.back().first; }
+    // the stacked arrangement (nr::wilsjo2::uni_stacked): pass 1's flow in the network's second arena; passes 2.. as a flow
+    // of their own (Wilsjo2Owner::rest_flow, its pass 0 the stack's pass 1)
+    uint32_t own_arena = 0;   // (0 the network's arena, k >= 1 the layer's own)
+    bool rest = false;
 };
 static bool run_flow(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame& f,
                      const w2::Settings& s, ID3D12Resource* target, uint32_t w, uint32_t h, bool before_upscale,
@@ -973,15 +1064,19 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
                              const w2::Settings& s, ID3D12Resource* target, uint32_t w, uint32_t h, bool before_upscale,
                              w2::Stage* nstage, native::Stage12* nimpl);
 
-bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame& f,
+bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame& f_in,
                  const w2::Settings& s, ID3D12Resource* target, uint32_t w, uint32_t h, bool before_upscale) {
+    // the image processed decides HDR (4.4: IsHDR and its format) - before the upscaler the colour, after it the output
+    Wilsjo2Frame processed = f_in;
+    processed.hdr = before_upscale ? f_in.hdr_before : f_in.hdr;
+    const Wilsjo2Frame& f = processed;
     gpu_uses.touch();
     w2::Stage* nstage = nullptr;
     native::Stage12* nimpl = nullptr;
     // The diagnostic session override applies to SDR. A selected reuse layer owns its HDR encoding.
     const bool sdr = !f.hdr && target && (o.at_present || !float_frame(target->GetDesc().Format));
     const bool reuse = s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering());
-    const bool in_session = (s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering()) || (test_session() && sdr));   // (where the passthrough does not run the layer)
+    const bool in_session = (s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering()) || (test_session() && (sdr || test_session_any())));   // (where the passthrough does not run the layer)
     if (!s.frame_reuse) {   // switched off (NR Control, live): the passthrough's stage goes, a failed one may be made again
         o.reuse12.reset();
         o.reuse_failed.clear(); o.reuse_note.clear(); o.reuse_said.clear(); o.reuse_ui.clear();
@@ -996,7 +1091,7 @@ bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Ow
             auto* age = nr::frame_pair::PresentAge::active;
             const bool group_bridge = age && age->group_bridge();
             const std::string why = group_bridge ? std::string("another layer of its frame reuse group runs on the Vulkan bridge")
-                                  : reuse && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE
+                                  : reuse && !(s.frame_reuse && nr::frame_reuse::mode_whole(s.frame_reuse_mode)) && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE
                                   ? std::string("frame reuse on a compute command list (its second part cannot follow it on this route)")
                                                  : native_refusal(cmd, device, o, f, s, target, w, h, &nstage, &nimpl, &waiting);
             if (!why.empty() && waiting) {   // the passthrough runs it once made; until then no NR, no bridge
@@ -1058,7 +1153,7 @@ static bool run_flow(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsj
         const bool decoded=wilsjo2_convert(cmd,device,target,nullptr,o.group_linear,w,h,true,true);
         transition(cmd,target,kSrv,kUav);
         if (!decoded || !run_flow(cmd,device,o,f,s,o.group_linear,w,h,before_upscale,nstage,nimpl,x)) return false;
-        auto* end=x.split_tail?x.split_tail:cmd;
+        auto* end=x.split_tail?x.last_part():cmd;
         transition(end,o.group_linear,kUav,kSrv); transition(end,target,kUav,kSrv);
         const bool encoded=wilsjo2_convert(end,device,o.group_linear,target,o.group_pq,w,h,false,true);
         transition(end,o.group_linear,kSrv,kUav); transition(end,target,kSrv,kUav);
@@ -1073,11 +1168,18 @@ static bool run_flow(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsj
     D3d12Io io(cmd, device, o, &f, target, before_upscale, w, h);
     if (nstage) io.go_native(nstage, nimpl);
     io.reuse_state = x.reuse_state; io.reuse_ui = x.reuse_ui; io.reuse_share = x.reuse_share; io.history = x.history;
-    io.split_tail = x.split_tail; io.split_cut = x.split_cut; io.split_steps = x.split_steps;
+    io.split_tail = x.split_tail; io.split_cut = x.split_cut; io.split_steps = x.split_steps; io.split_more = x.split_more;
+    io.split_now = x.split_now;
+    io.own_arena = x.own_arena; io.first_pass = x.rest ? 1u : 0u;
+    w2::FlowState& flow = x.rest ? o.rest_flow : o.flow;
     o.own_flow = true;
     w2::FlowFrame ff;
     ff.target = {target};
     ff.width = w; ff.height = h;
+    {   // (a dynamic resolution) the most the frame may be: its texture's allocation (the .asi's copy made for a range of sizes)
+        const D3D12_RESOURCE_DESC td = target->GetDesc();
+        ff.cap_w = uint32_t(td.Width); ff.cap_h = td.Height;
+    }
     const DXGI_FORMAT raw_fmt = io.frame_format();
     const DXGI_FORMAT uav_fmt = native::uav_format(raw_fmt);
     const DXGI_FORMAT format = uav_fmt != DXGI_FORMAT_UNKNOWN ? uav_fmt : raw_fmt;
@@ -1119,7 +1221,7 @@ static bool run_flow(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsj
     ff.preprocess = nr::dlssnr::preprocess_settings();
     ff.before_upscale = before_upscale;
     ff.at_present = o.at_present;
-    if (!nstage) return w2::flow_run(io, o.flow, ff, s, uint64_t(format));
+    if (!nstage) return w2::flow_run(io, flow, ff, s, uint64_t(format));
     {   // what the native route runs on, said once per change for this owner (no per-frame lines)
         static std::mutex m;
         const D3D12_RESOURCE_DESC td = target->GetDesc(), md = f.motion->GetDesc();
@@ -1147,8 +1249,10 @@ static bool run_flow(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsj
     }
     // the native route: timed (the stage's programs and the D3D12 network together, as the bridge's "network" time is)
     native::g_timing.begin(device, cmd, w, h);
-    const bool ran = w2::flow_run(io, o.flow, ff, s, uint64_t(format));
-    native::g_timing.end(cmd);
+    const bool ran = w2::flow_run(io, flow, ff, s, uint64_t(format));
+    // (an unsplit network in parts at this Present, x.split_now: the run ends in the last part)
+    ID3D12GraphicsCommandList* const timed_end = x.split_tail && x.split_now ? x.last_part() : cmd;
+    native::g_timing.end(timed_end, timed_end != cmd ? nr::pe::d3d12_direct::book(timed_end) : nr::gpu::Ticket{});
     if (ran && o.vk) {   // the bridge's own surfaces of this owner, no longer used
         wilsjo2_vk_release(o.vk);
         o.vk = nullptr;
@@ -1191,12 +1295,20 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
         if (o.reuse_note != reason) log("[nr] D3D12 wilsjo2 frame reuse: %s", reason.c_str());
         o.reuse_note = reason;
         nr::pe::control::layer_reuse_failed(layer, reason.c_str());
+        std::snprintf(nr::frame_reuse::last_blocked, sizeof nr::frame_reuse::last_blocked, "%s", reason.c_str());   // (the evaluate's log line says it)
         return false;
     };
-    if (!o.at_present) return refuse(nr::frame_reuse::placement);
-    if ((nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->interleaved_conflict) || (s.passes_mode == 1 && s.fast_method == 0)) return refuse(nr::frame_reuse::interleaved);
-    if ((nr::frame_pair::PresentAge::active ? nr::frame_pair::PresentAge::active->multiple : !alone) && !nr::frame_pair::PresentAge::terminal() && !nr::frame_pair::PresentAge::isolated()) return refuse(nr::frame_reuse::chain_busy);
-    if (const char* why = nr::pe::Session::delay_block()) return refuse(why);
+    if (!o.at_present && !nr::frame_reuse::mode_uni(s.frame_reuse_mode)) return refuse(nr::frame_reuse::placement);   // (unidirectional: every placement)
+    if ((!nr::frame_reuse::mode_uni(s.frame_reuse_mode) && nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->interleaved_conflict) ||
+        (s.passes_mode == 1 && s.fast_method == 0)) return refuse(nr::frame_reuse::interleaved);   // (the chain rule: bidirectional only)
+    const bool uni_mode = nr::frame_reuse::mode_uni(s.frame_reuse_mode);   // (unidirectional: nothing shown late; split: alone at its Present)
+    // (split beside another NR layer: its run in parts on an arena of the layer's own - below)
+    // (Bidirectional's run in parts too, not the chain's last nor a group's member, beside another layer - as the RenoDX backend's)
+    const bool own_split_wanted = (s.frame_reuse_mode == 1u && (nr::frame_pair::PresentAge::active ? nr::frame_pair::PresentAge::active->multiple : !alone)) ||
+        (s.frame_reuse_mode == 0u && nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->multiple &&
+         !nr::frame_pair::PresentAge::terminal() && !nr::frame_pair::PresentAge::active->gathering());
+    if (!uni_mode && (nr::frame_pair::PresentAge::active ? nr::frame_pair::PresentAge::active->multiple : !alone) && !nr::frame_pair::PresentAge::terminal() && !nr::frame_pair::PresentAge::isolated()) return refuse(nr::frame_reuse::chain_busy);
+    if (const char* why = uni_mode ? nullptr : nr::pe::Session::delay_block()) return refuse(why);
     if (!fr12::Stage::supports(view)) return refuse(nr::frame_reuse::unsupported_format);
     if (mview == DXGI_FORMAT_UNKNOWN || (f.depth && dview == DXGI_FORMAT_UNKNOWN))
         return refuse(nr::frame_reuse::guide_format);
@@ -1224,10 +1336,17 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
     }
     fr.reset = f.reset;
     bool flow_ok = true;
+    // the stacked arrangement (several passes, unidirectional): pass 1's flow alone inside the stage, its network in the
+    // network's second arena; passes 2.. after it on the shown frame (`rest_s`)
+    const bool stacked = w2::uni_stacked(s);
+    const w2::Settings anchor_s = stacked ? w2::first_pass_settings(s) : s;
     using Jobs=nr::frame_pair::ChainJobs<ID3D12GraphicsCommandList*,fr12::Frame>;
-    const uint32_t steps=std::max(1u,w2::passes_requested(s))*nr::pe::d3d12_passthrough::network_steps();
+    const uint32_t steps=std::max(1u,w2::passes_requested(anchor_s))*nr::pe::d3d12_passthrough::network_steps();
     const int chosen_model=nr::dlssnr::frame_network(), chosen_layer=nr::pe::renodx_route::call_layer();
-    auto anchor=[device,&o,f,s,w,h,before_upscale,nstage,nimpl,chosen_model,chosen_layer](ID3D12GraphicsCommandList*& list,const fr12::Frame& nf,
+    // (the unidirectional stage's further parts: the closure's own - a group keeps it past this frame's return; it has none)
+    const auto reuse_more = std::make_shared<std::vector<std::pair<ID3D12GraphicsCommandList*, uint32_t>>>();
+    const auto reuse_now = std::make_shared<bool>(false);   // (... and they run one after another now: Split::now)
+    auto anchor=[device,&o,f,s,anchor_s,stacked,own_split_wanted,w,h,before_upscale,nstage,nimpl,chosen_model,chosen_layer,reuse_more,reuse_now](ID3D12GraphicsCommandList*& list,const fr12::Frame& nf,
                     ID3D12GraphicsCommandList* tail,uint32_t cut,uint32_t gap) -> uint32_t {
         nr::pe::renodx_route::CallLayer row(chosen_layer);
         nr::pe::renodx_route::CallNetwork model(chosen_model);
@@ -1264,23 +1383,45 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
         FlowExtras x;
         x.reuse_state = s.frame_reuse?1u:0u; x.reuse_share = o.reuse_share;
         x.group_anchor = true;   // (an ordinary member converts the group's PQ anchor too)
-        if (gap>=2) x.history = 0.5f * s.history_strength;   // a history two frames old: half the layer's
+        // (split: a stack's pass 1, or its one pass beside another layer, on an arena of the layer's own; unsplit: whole, the
+        // network's)
+        x.own_arena = (stacked || own_split_wanted) && (s.frame_reuse_mode == 1u || s.frame_reuse_mode == 0u) ? uint32_t(std::max(1, chosen_layer)) : 0u;
+        if (a && a->gathering() && !a->group_whole && a->group_followed) x.own_arena = uint32_t(std::max(1, chosen_layer));   // (a split group with a layer after it)
+        if (gap>=2) x.history = (1.0f / float(gap)) * s.history_strength;   // a history N frames old: 1 / N of the layer's
         if (tail) {
             x.split_tail = tail;
             x.split_steps = nr::pe::d3d12_passthrough::network_steps();
             x.split_cut = cut;
+            x.split_more = *reuse_more;   // (unidirectional: the further parts, set by the stage's callback)
+            x.split_now = *reuse_now;
         }
-        const bool flow_ok = run_flow(list, device, o, g, s, nf.output.res, w, h, before_upscale, nstage, nimpl, x);
+        const bool flow_ok = run_flow(list, device, o, g, anchor_s, nf.output.res, w, h, before_upscale, nstage, nimpl, x);
         // (the answer's state back where the flow ended: the second part when it split)
-        transition(x.split_tail ? x.split_tail : list, nf.output.res, kUav, nf.output.state);
-        if(tail)list=tail;
-        return flow_ok ? std::max(1u, w2::passes_requested(s)) : nr::frame_pair::failed_calls;
+        transition(x.split_tail ? x.last_part() : list, nf.output.res, kUav, nf.output.state);
+        if(tail)list=x.last_part();
+        return flow_ok ? std::max(1u, w2::passes_requested(anchor_s)) : nr::frame_pair::failed_calls;
     };
     Jobs* jobs=nullptr;
     auto* age=nr::frame_pair::PresentAge::active;
     if ((!age || !age->gathering() || !age->paired || !s.frame_reuse) && o.pair_reuse12) o.pair_reuse12.reset();
     if (age && age->gathering()) {
         Jobs::Pair pair;
+        // (the other bidirectional kind in the group: as a unidirectional member)
+        const bool other_kind = s.frame_reuse && !nr::frame_reuse::mode_uni(s.frame_reuse_mode) && (s.frame_reuse_mode == 3u) != age->group_whole;
+        if (s.frame_reuse && (nr::frame_reuse::mode_uni(s.frame_reuse_mode) || other_kind)) {   // (unidirectional between bidirectional layers: refused - a group
+            // member that leaves the picture as it is, the group around it runs)
+            Jobs::add(device,unsigned(view),1u,uintptr_t(&o),
+                [](ID3D12GraphicsCommandList*& list,const fr12::Frame& nf,ID3D12GraphicsCommandList*,uint32_t,uint32_t) -> uint32_t {
+                    if (nf.colour.res == nf.output.res) return 0u;
+                    transition(list,nf.colour.res,nf.colour.state,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    transition(list,nf.output.res,nf.output.state,D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyResource(nf.output.res,nf.colour.res);
+                    transition(list,nf.output.res,D3D12_RESOURCE_STATE_COPY_DEST,nf.output.state);
+                    transition(list,nf.colour.res,D3D12_RESOURCE_STATE_COPY_SOURCE,nf.colour.state);
+                    return 0u;
+                });
+            return refuse(other_kind ? nr::frame_reuse::bidi_kinds : nr::frame_reuse::uni_between);
+        }
         if (age->paired && s.frame_reuse) {
             fr12::Stage::Config cfg; cfg.device=device;cfg.width=w;cfg.height=h;cfg.frame_format=view;
             cfg.motion_width=mw;cfg.motion_height=mh;cfg.depth_width=std::max(1u,dw);cfg.depth_height=std::max(1u,dh);
@@ -1293,24 +1434,57 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
                 return kernel->render_pair(c,odd,even,run);
             };
         }
-        jobs=Jobs::add(device,unsigned(view),steps,uintptr_t(&o),anchor,std::move(pair));
+        // (its own arena - a split group with a layer after it - part of its identity: a change starts the stage afresh)
+        const bool group_own = !age->group_whole && age->group_followed;
+        jobs=Jobs::add(device,unsigned(view),steps,uintptr_t(&o)^uintptr_t(group_own ? 1u : 0u),anchor,std::move(pair));
         if (!jobs || !jobs->ready) return true;
     }
+    // the guides' grid: the largest rect seen at this extent (a dynamic resolution's smaller one resampled into it)
+    uint32_t gmw = mw, gmh = mh, gdw = std::max(1u, dw), gdh = std::max(1u, dh);
+    // (a dynamic resolution) the game's whole range: the vectors' texture (the guides' allocation)
+    const D3D12_RESOURCE_DESC cap_md = f.motion ? f.motion->GetDesc() : D3D12_RESOURCE_DESC{};
+    const uint32_t cap_w = (std::max)(w, uint32_t(cap_md.Width)), cap_h = (std::max)(h, uint32_t(cap_md.Height));
     if (o.reuse12) {
         const auto& k = o.reuse12->config();
-        if (k.width != w || k.height != h || k.frame_format != view || k.motion_width != mw || k.motion_height != mh ||
-            k.depth_width != std::max(1u,dw) || k.depth_height != std::max(1u,dh) || k.context != bool(f.depth) || k.scrgb != (f.hdr && view==DXGI_FORMAT_R16G16B16A16_FLOAT) || k.batch_only!=bool(jobs && age->paired))
+        const bool same_size = k.width == w && k.height == h;
+        // (unidirectional: a frame inside the size it was made for - a dynamic resolution - is recorded as it is)
+        const bool fits = !k.two_sided && w <= (std::max)(k.cap_width, k.width) && h <= (std::max)(k.cap_height, k.height);
+        if (!same_size) o.reuse12_drs = true;
+        if (same_size || fits) {
+            gmw = std::max(gmw, k.motion_width); gmh = std::max(gmh, k.motion_height);
+            gdw = std::max(gdw, k.depth_width); gdh = std::max(gdh, k.depth_height);
+        }
+        if ((!same_size && !fits) || k.frame_format != view || k.motion_width < mw || k.motion_height < mh ||
+            k.depth_width < std::max(1u,dw) || k.depth_height < std::max(1u,dh) || k.context != bool(f.depth) || k.scrgb != (f.hdr && (view==DXGI_FORMAT_R16G16B16A16_FLOAT || view==DXGI_FORMAT_R32G32B32A32_FLOAT || view==DXGI_FORMAT_R11G11B10_FLOAT)) || k.batch_only!=bool(jobs && age->paired) ||
+            k.two_sided != !nr::frame_reuse::mode_uni(s.frame_reuse_mode) || (k.two_sided && k.delay != (s.frame_reuse_mode != 3u)) ||
+            (!k.two_sided && (k.period != std::clamp(s.frame_reuse_frames, 1u, 7u) + 1u || k.uni_whole != (s.frame_reuse_mode == 2u))))
             o.reuse12.reset();
     }
     if (!o.reuse12) {
         fr12::Stage::Config k;
         k.device = device;
         k.width = w; k.height = h; k.frame_format = view;
-        k.motion_width = mw; k.motion_height = mh; k.depth_width = std::max(1u,dw); k.depth_height = std::max(1u,dh); k.context = f.depth != nullptr;
+        if (o.reuse12_drs && nr::frame_reuse::mode_uni(s.frame_reuse_mode)) {   // (the size moves: unidirectional made for the game's whole range)
+            k.cap_width = cap_w; k.cap_height = cap_h;
+            gmw = std::max(gmw, cap_w); gmh = std::max(gmh, cap_h);
+            if (f.depth) { gdw = std::max(gdw, cap_w); gdh = std::max(gdh, cap_h); }
+        }
+        k.motion_width = gmw; k.motion_height = gmh; k.depth_width = gdw; k.depth_height = gdh; k.context = f.depth != nullptr;
         k.two_sided = true;
-        k.scrgb = f.hdr && view==DXGI_FORMAT_R16G16B16A16_FLOAT; k.batch_only=jobs && age->paired;
-        k.delay = true;
+        // (its HDR flag on any float view: linear HDR, the rules on a PQ-coded copy)
+        k.scrgb = f.hdr && (view==DXGI_FORMAT_R16G16B16A16_FLOAT || view==DXGI_FORMAT_R32G32B32A32_FLOAT || view==DXGI_FORMAT_R11G11B10_FLOAT);
+        k.batch_only=jobs && age->paired;
+        k.delay = s.frame_reuse_mode != 3u;   // (Bidirectional, unsplit: the network whole on its frame, one frame late)
         k.stay_fixed = 6.0f;   // (a translucent HUD over a moving world may change a little in place)
+        if (nr::frame_reuse::mode_uni(s.frame_reuse_mode)) {   // unidirectional: no picture delay, NR on 1 frame of reused + 1
+            k.two_sided = false; k.period = std::clamp(s.frame_reuse_frames, 1u, 7u) + 1u; k.display_filter = false;
+            k.uni_whole = s.frame_reuse_mode == 2u;   // single-frame: the network whole on its frame (1: split)
+            k.delay = true;
+        }
+        if (nr::frame_reuse::mode_whole(s.frame_reuse_mode)) {   // unsplit: its network in parts where the host offers them
+            k.pieces = [] { return nr::pe::d3d12_passthrough::unsplit_pieces(); };
+            k.next_piece = [] { return nr::pe::d3d12_passthrough::unsplit_next_piece(); };
+        }
         std::string err;   // (its images count as the processing's memory: nr_frame_reuse_d3d12.cpp)
         o.reuse12 = fr12::Stage::make(k, [](IUnknown* r) { nr::pe::d3d12_passthrough::retire_resource(r); }, &err);
         if (!o.reuse12) {
@@ -1320,14 +1494,24 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
         }
         o.reuse_settings = s;
         o.reuse_frames = 0; o.reuse_logged = {}; o.reuse_window = {}; o.reuse_share = -1.f;
-        log("[nr] frame reuse (D3D12, wilsjo2 layer %d) at %ux%u, format %d, guides %ux%u / %ux%u: NR on 1 frame of 2 (%llu MiB)%s",
-            nr::pe::renodx_route::call_layer(), w, h, int(view), mw, mh, dw, dh, (unsigned long long)(o.reuse12->image_bytes() >> 20),
-            "; even frames: the network split over two frames, each rebuilt frame made from the NR frames before and "
-                   "after it, every frame shown two frames later");
+        log("[nr] frame reuse (D3D12, wilsjo2 layer %d) at %ux%u, format %d, guides %ux%u / %ux%u: NR on 1 frame of %u (%llu MiB)%s",
+            nr::pe::renodx_route::call_layer(), w, h, int(view), mw, mh, dw, dh,
+            nr::frame_reuse::mode_uni(s.frame_reuse_mode) ? std::clamp(s.frame_reuse_frames, 1u, 7u) + 1u : 2u,
+            (unsigned long long)(o.reuse12->image_bytes() >> 20),
+            nr::frame_reuse::mode_uni(s.frame_reuse_mode) && s.frame_reuse_mode == 2u ? "; unidirectional, unsplit: the network whole on that frame, which shows its answer at "
+                      "once; the frames after it shown at once with that answer's change carried along the game's vectors"
+            : nr::frame_reuse::mode_uni(s.frame_reuse_mode) ? "; unidirectional, split: the network split over that many frames, every frame shown at once with "
+                      "the newest finished NR frame's change carried along the game's vectors"
+            : s.frame_reuse_mode == 3u ? "; Bidirectional, unsplit: the network whole on that frame, each rebuilt frame made from the NR "
+                      "frames before and after it, every frame shown one frame later"
+            : "; even frames: the network split over two frames, each rebuilt frame made from the NR frames before and "
+                      "after it, every frame shown two frames later");
     } else if (!w2::reuse_equal(o.reuse_settings, s)) {
         o.reuse12->reset();
         o.reuse_settings = s;
     }
+    if (own_split_wanted != o.own_split) { o.reuse12->flush(); o.reuse12->reset(); }   // (its parts' arena changes: afresh)
+    o.own_split = own_split_wanted;
     {   // [Preprocess] changed: as a setting's change, afresh
         const nr::Preprocess b = nr::dlssnr::preprocess_settings();
         const nr::Preprocess& a = o.reuse_prep;
@@ -1342,10 +1526,16 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
     const auto paired=[&](ID3D12GraphicsCommandList*& c,fr12::Frame* odd,fr12::Frame& even,ID3D12GraphicsCommandList* tail,float share){
         return jobs->record_pair(c,odd,even,tail,share);
     };
+    // (unsplit: the network's parts at the .asi's Present - the flow's passes, all in this record)
+    const nr::pe::d3d12_passthrough::UnsplitRun piece_run(std::max(1u, w2::passes_requested(anchor_s)));
     const auto r=jobs && age->paired ? o.reuse12->record_batch(cmd,fr,paired) : o.reuse12->record(cmd,fr,[&](ID3D12GraphicsCommandList* list,const fr12::Frame& nf) {
         const auto split=o.reuse12->split();
-        if (jobs) return jobs->record(list,nf,split.tail,split.share,o.reuse12->gap());
-        const uint32_t n=anchor(list,nf,split.tail,uint32_t(std::lround(double(split.share)*steps)),o.reuse12->gap());
+        if (jobs) return jobs->record(list,nf,split.tail,split.tail?split.share:1.f,o.reuse12->gap());   // (no second part: all of it here)
+        reuse_more->clear();
+        *reuse_now = split.now;
+        for (uint32_t r = 0; r < split.rest_count; ++r)
+            reuse_more->push_back({split.rest[r], uint32_t(std::lround((split.cuts ? double(split.cuts[r + 1]) : double(split.share) * double(r + 2)) * steps))});
+        const uint32_t n=anchor(list,nf,split.tail,uint32_t(std::lround(double(split.cuts ? split.cuts[0] : split.share)*steps)),o.reuse12->gap());
         flow_ok=n!=nr::frame_pair::failed_calls && n!=0;
         return n;
     });
@@ -1372,6 +1562,15 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
         o.reuse_logged = st;
     }
     if (!r.ok) return refuse(o.flow.reuse_failure ? o.flow.reuse_failure : nr::frame_reuse::anchor_error);
+    if (stacked && !jobs) {
+        // the stacked arrangement's passes 2..: a flow of their own on the frame the stage shows (the target, in place),
+        // whole, in the network's first arena every frame (their own histories)
+        const w2::Settings rest_s = w2::rest_pass_settings(s);
+        FlowExtras x;
+        x.reuse_state = 1u; x.reuse_share = o.reuse_share;
+        x.rest = true;
+        if (!run_flow(cmd, device, o, f, rest_s, target, w, h, before_upscale, nstage, nimpl, x)) flow_ok = false;
+    }
     return !r.completed || flow_ok;
 }
 
@@ -1773,6 +1972,8 @@ bool wilsjo2_inspect(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D1
             d.t1 = image_of(lookup(after, kSrv, true));
             d.u0 = image_of(lookup(target, kUav, true));
             if (!d.t0.format || !d.t1.format || !d.u0.format) return false;
+            for (w2::Image* i : {&d.t0, &d.t1})   // (a dynamic resolution: the region of a larger copy - Stage::record says so)
+                if (i->width > w || i->height > h) { i->extent_w = i->width; i->extent_h = i->height; i->width = w; i->height = h; }
             d.constants.mode = w2::kInspect;
             d.constants.width = w;
             d.constants.height = h;

@@ -19,11 +19,14 @@
 #include "nr_d3d12_shot.hpp"      // the NR screenshot's readback pair
 #include "nr_screenshot.hpp"
 #include "nr_pe_log.hpp"
+#include "nr_pe_stats.hpp"   // (a frame reuse group's member counts)
 #include "nr_pe_session.hpp"   // g_motion_without_depth_now
+#include "nr_present_pieces.hpp"   // an unsplit network's parts at the .asi's Present
 #include <windows.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -191,6 +194,12 @@ struct Backend {
     // and its stage, keyed by everything a change of takes a new one).
     struct RenodxEntry {
         std::unique_ptr<renodx12::Stage> stage;
+        // Unidirectional frame reuse with a stack (renodx::uni_stacked): `stage` runs pass 1 alone inside the frame reuse
+        // stage (its network in the network's second arena), `rest` passes 2.. whole on every shown frame; `rest_for`:
+        // the stage it was made beside (made again with it)
+        std::unique_ptr<renodx12::Stage> rest;
+        const renodx12::Stage* rest_for = nullptr;
+        bool own_split = false;   // (its last frame: split with one pass beside another layer - an arena of the layer's own)
         uint32_t stack = 0;
         uint32_t w = 0, h = 0, nw = 0, nh = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -198,9 +207,14 @@ struct Backend {
         float scale = 1.0f;
         bool follow = false;
         uint32_t applied_w = 0, applied_h = 0, pending_w = 0, pending_h = 0, pending_frames = 0;
+        std::string spatial;   // NRSpatialCompression: the layout the stage was made for ("" inactive)
         // NRFrameReuse around the stage (nr_frame_reuse_d3d12.hpp; the Vulkan session's RenoDXEntry fields): made at
         // the frame's extent, format and guide sizes; its images retire through the backend's watermark when it goes
         std::unique_ptr<frame_reuse12::Stage> reuse, pair_reuse;
+        // (a dynamic resolution) the frame size has moved: unidirectional frame reuse made for the game's whole range (the
+        // vectors' texture), a frame inside it recorded as it is
+        bool reuse_drs = false;
+        bool drs = false;   // (a dynamic resolution) the frame size has moved: its RenoDX stage made for the whole range, resized in place
         nr::renodx::Settings reuse_settings{};
         std::chrono::steady_clock::time_point alloc_retry_after{};
         std::string reuse_failed, reuse_note, reuse_ui;
@@ -710,6 +724,47 @@ constexpr uint64_t kUnnamedStack = 0xFFFFFFu;
 // the stage; it starts afresh when they come back. `two_sided`: the even-frames conditions (the Present, one NR layer,
 // frame generation off or followed, HUD FIX off) - each rebuilt frame made from the NR frames before and after it.
 constexpr uint32_t kReusePassingSaid = 30;   // frames
+// An unsplit network run's parts at the .asi's Present (the Vulkan session's PresentPieces): lists of the host's
+// (nr::pe::PresentPieces::next_d3d12) executed one after another - short separate GPU jobs - about kPieceMs of the
+// GPU's time each from the network's own measured time (a pass's, times the passes), at most Stage::kMaxPieces; whole
+// until it is measured. The parts are booked with the direct state and are this frame's recordings (frame_done).
+// t_piece_run: set around the stage's record (its feature and passes).
+struct PieceRun { bool on = false; uint64_t feature = 0; uint32_t passes = 1; };
+thread_local PieceRun t_piece_run;
+constexpr float kPieceMs = 2.0f;
+uint32_t direct_pieces() {
+    nr::pe::PresentPieces* const p = nr::pe::t_present_pieces;
+    if (!p || !p->next_d3d12 || !t_piece_run.on) {
+        static bool said = false;
+        if (!said) {   // (once: where the run's list is not one NR or its host executes)
+            said = true;
+            nr::pe::log("[nr] frame reuse (unsplit, D3D12): a network run here goes in one GPU job - its list is not one NR "
+                        "executes (a game's command list, DLSS-G's evaluate)");
+        }
+        return 1u;
+    }
+    if (!p->staged) return 1u;   // (no present held to put between the parts: whole, as the Vulkan session's runs)
+    const float ms = g.current_network() ? g.current_network()->status().gpu_ms * float((std::max)(1u, t_piece_run.passes)) : 0.f;
+    if (!(ms > 0.f)) return 1u;
+    const uint32_t n = std::clamp(uint32_t(std::ceil(ms / kPieceMs)), 1u, frame_reuse12::Stage::kMaxPieces);
+    static bool said = false;
+    if (n > 1 && !said) {   // (once: the first run in parts)
+        said = true;
+        nr::pe::log("[nr] frame reuse (unsplit, D3D12): the network runs in %u parts here, each its own GPU job", n);
+    }
+    return n;
+}
+ID3D12GraphicsCommandList* direct_next_piece() {
+    nr::pe::PresentPieces* const p = nr::pe::t_present_pieces;
+    if (!p || !p->next_d3d12 || !t_piece_run.on) return nullptr;
+    ID3D12GraphicsCommandList* const l = p->next_d3d12();
+    if (!l) return nullptr;
+    ++p->parts;
+    p->last_d3d12 = l;
+    if (const nr::gpu::Ticket t = nr::pe::d3d12_direct::book(l))
+        g.recordings.push_back({int64_t(g.frames), t_piece_run.feature, t});   // (the frame is done once its parts are)
+    return l;
+}
 frame_reuse12::Stage* reuse_stage(Backend::RenodxEntry& e, ID3D12Device* device, const nr::renodx::Settings& s,
                                   const renodx12::Frame& rf, DXGI_FORMAT sf, DXGI_FORMAT df, uint32_t w, uint32_t h,
                                   bool neutral, bool scrgb, const char* blocked) {
@@ -745,24 +800,53 @@ frame_reuse12::Stage* reuse_stage(Backend::RenodxEntry& e, ID3D12Device* device,
     const uint32_t mw = rf.motion_w, mh = rf.motion_h;
     const uint32_t dw = !rf.depth ? 1u : rf.depth_w ? rf.depth_w : uint32_t(rf.depth->GetDesc().Width);
     const uint32_t dh = !rf.depth ? 1u : rf.depth_h ? rf.depth_h : rf.depth->GetDesc().Height;
+    // the guides' grid: the largest rect seen at this extent (a dynamic resolution's smaller one resampled into it)
+    uint32_t gmw = mw, gmh = mh, gdw = dw, gdh = dh;
+    // (a dynamic resolution) the game's whole range: the vectors' texture (the guides' allocation)
+    const D3D12_RESOURCE_DESC cap_md = rf.motion ? rf.motion->GetDesc() : D3D12_RESOURCE_DESC{};
+    const uint32_t cap_w = (std::max)(w, uint32_t(cap_md.Width)), cap_h = (std::max)(h, uint32_t(cap_md.Height));
     if (e.reuse) {
         const auto& k = e.reuse->config();
-        if (k.width != w || k.height != h || k.frame_format != sf || k.motion_width != mw || k.motion_height != mh ||
-            k.depth_width != dw || k.depth_height != dh || k.context != depth_ok || k.scrgb != scrgb || k.batch_only!=batch)
+        const bool same_size = k.width == w && k.height == h;
+        // (unidirectional: a frame inside the size it was made for - a dynamic resolution - is recorded as it is)
+        const bool fits = !k.two_sided && w <= (std::max)(k.cap_width, k.width) && h <= (std::max)(k.cap_height, k.height);
+        if (!same_size) e.reuse_drs = true;
+        if (same_size || fits) {
+            gmw = std::max(gmw, k.motion_width); gmh = std::max(gmh, k.motion_height);
+            gdw = std::max(gdw, k.depth_width); gdh = std::max(gdh, k.depth_height);
+        }
+        if ((!same_size && !fits) || k.frame_format != sf || k.motion_width < mw || k.motion_height < mh ||
+            k.depth_width < dw || k.depth_height < dh || k.context != depth_ok || k.scrgb != scrgb || k.batch_only!=batch ||
+            k.two_sided != !nr::frame_reuse::mode_uni(s.frame_reuse_mode) || (k.two_sided && k.delay != (s.frame_reuse_mode != 3u)) ||
+            (!k.two_sided && (k.period != std::clamp(s.frame_reuse_frames, 1u, 7u) + 1u || k.uni_whole != (s.frame_reuse_mode == 2u))))
             e.reuse.reset();
     }
     if (!e.reuse) {
         frame_reuse12::Stage::Config k;
         k.device = device;
         k.width = w; k.height = h; k.frame_format = sf;
-        k.motion_width = mw; k.motion_height = mh; k.depth_width = dw; k.depth_height = dh;
+        if (e.reuse_drs && nr::frame_reuse::mode_uni(s.frame_reuse_mode)) {   // (the size moves: unidirectional made for the game's whole range)
+            k.cap_width = cap_w; k.cap_height = cap_h;
+            gmw = std::max(gmw, cap_w); gmh = std::max(gmh, cap_h);
+            if (rf.depth) { gdw = std::max(gdw, cap_w); gdh = std::max(gdh, cap_h); }
+        }
+        k.motion_width = gmw; k.motion_height = gmh; k.depth_width = gdw; k.depth_height = gdh;
         k.two_sided = true;
         k.scrgb = scrgb; k.batch_only=batch;
         k.context = depth_ok;
         // the even frames with it (the Vulkan session's `even` = bidi + delay): the network split over two frames, every
         // frame shown two frames later
-        k.delay = true;
+        k.delay = s.frame_reuse_mode != 3u;   // (Bidirectional, unsplit: the network whole on its frame, one frame late)
         k.stay_fixed = 6.0f;   // (a translucent HUD over a moving world may change a little in place)
+        if (nr::frame_reuse::mode_uni(s.frame_reuse_mode)) {   // unidirectional: no picture delay, NR on 1 frame of reused + 1
+            k.two_sided = false; k.period = std::clamp(s.frame_reuse_frames, 1u, 7u) + 1u; k.display_filter = false;
+            k.uni_whole = s.frame_reuse_mode == 2u;   // single-frame: the network whole on its frame (1: split)
+            k.delay = true;
+        }
+        if (nr::frame_reuse::mode_whole(s.frame_reuse_mode)) {   // unsplit: its network in parts where the host offers them
+            k.pieces = [] { return direct_pieces(); };
+            k.next_piece = [] { return direct_next_piece(); };
+        }
         std::string err;   // (its images count as the RenoDX processing's memory: nr_frame_reuse_d3d12.cpp)
         e.reuse = frame_reuse12::Stage::make(k, [](IUnknown* r) { retire(r); }, &err);
         if (!e.reuse) {
@@ -776,10 +860,17 @@ frame_reuse12::Stage* reuse_stage(Backend::RenodxEntry& e, ID3D12Device* device,
         }
         e.reuse_settings = s;
         e.reuse_frames = 0; e.reuse_logged = {}; e.reuse_window = {}; e.reuse_share = -1.f;
-        nr::pe::log("[nr] frame reuse (D3D12) at %ux%u, format %d, guides %ux%u / %ux%u: NR on 1 frame of 2 (%llu MiB)%s", w, h,
-                    int(sf), mw, mh, dw, dh, (unsigned long long)(e.reuse->image_bytes() >> 20),
-                    "; even frames: the network split over two frames, each rebuilt frame made from the NR frames "
-                                "before and after it, every frame shown two frames later");
+        nr::pe::log("[nr] frame reuse (D3D12) at %ux%u, format %d, guides %ux%u / %ux%u: NR on 1 frame of %u (%llu MiB)%s", w, h,
+                    int(sf), mw, mh, dw, dh, nr::frame_reuse::mode_uni(s.frame_reuse_mode) ? std::clamp(s.frame_reuse_frames, 1u, 7u) + 1u : 2u,
+                    (unsigned long long)(e.reuse->image_bytes() >> 20),
+            nr::frame_reuse::mode_uni(s.frame_reuse_mode) && s.frame_reuse_mode == 2u ? "; unidirectional, unsplit: the network whole on that frame, which shows its answer at "
+                      "once; the frames after it shown at once with that answer's change carried along the game's vectors"
+            : nr::frame_reuse::mode_uni(s.frame_reuse_mode) ? "; unidirectional, split: the network split over that many frames, every frame shown at once with "
+                      "the newest finished NR frame's change carried along the game's vectors"
+            : s.frame_reuse_mode == 3u ? "; Bidirectional, unsplit: the network whole on that frame, each rebuilt frame made from the NR "
+                      "frames before and after it, every frame shown one frame later"
+            : "; even frames: the network split over two frames, each rebuilt frame made from the NR frames before and "
+                      "after it, every frame shown two frames later");
     } else if (!nr::pe::Session::reuse_settings_equal(e.reuse_settings, s)) {
         e.reuse->reset();
         e.reuse_settings = s;
@@ -789,6 +880,7 @@ frame_reuse12::Stage* reuse_stage(Backend::RenodxEntry& e, ID3D12Device* device,
 
 bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES color_state,
                   D3D12_RESOURCE_STATES output_state) {
+    nr::frame_reuse::last_blocked[0] = 0;
     if (!f.renodx_settings) return fallback_for(f.feature, "the RenoDX route without its frame (no settings)");
     // frame reuse's second part waits for the next Present (submit_pending): no NR records anywhere else before it ran
     // (a layer moved off the Present while one waits: its frame passes through once)
@@ -848,6 +940,10 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         if (++e.pending_frames >= renodx::kContractDebounceFrames) { e.applied_w = nw; e.applied_h = nh; e.pending_frames = 0; }
         else { nw = e.applied_w; nh = e.applied_h; }
     }
+    // NRSpatialCompression (Session::renodx_extent's): the network on the packed grid, its model extent
+    const renodx::SpatialLayout spatial = renodx::spatial_layout(s, w, h, nw, nh);
+    if (spatial.active) { nw = spatial.model_w; nh = spatial.model_h; }
+    const std::string spatial_sig = spatial.active ? spatial.signature : std::string();
 
     std::string why;
     // NR off (NeuralUplift): the stage copies the frame through and never calls the network - none is needed, none
@@ -862,25 +958,52 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
     }
     note_network(g.current_network()->name());
 
-    // The network's extent changed with the frame's staying (Model resolution, or NRFollowInputRes after its debounce):
-    // the networks are kept per extent, so this feature's history there is from before - restart it as below.
-    const bool net_resized = e.stage && (e.nw != nw || e.nh != nh);
-    if (!e.stage || e.w != w || e.h != h || e.nw != nw || e.nh != nh || e.format != sf ||
-        e.hdr != f.renodx_hdr_flag || e.present != f.renodx_present) {
+    const auto stage_config = [&] {
         renodx12::Stage::Config c;
         c.device = f.device;
         c.shaders = widen(nr::pe::module_folder()) + L"\\dlssnr-amd\\shaders\\renodx";
         c.width = w; c.height = h;
         c.nr_width = nw; c.nr_height = nh;
+        if (e.drs && !spatial.active) {   // (made for the game's whole range: the vectors' texture; the NR extent in proportion + a tile)
+            const D3D12_RESOURCE_DESC cmd_ = f.motion ? f.motion->GetDesc() : D3D12_RESOURCE_DESC{};
+            c.cap_width = (std::max)(w, uint32_t(cmd_.Width)); c.cap_height = (std::max)(h, uint32_t(cmd_.Height));
+            if (nw == w && nh == h) { c.cap_nr_width = c.cap_width; c.cap_nr_height = c.cap_height; }
+            else {
+                c.cap_nr_width = (std::max)(nw, uint32_t((uint64_t(nw) * c.cap_width + w - 1) / w) + 8u);
+                c.cap_nr_height = (std::max)(nh, uint32_t((uint64_t(nh) * c.cap_height + h - 1) / h) + 8u);
+            }
+        }
         c.frame_format = sf;
         c.hdr_flag = f.renodx_hdr_flag != 0;
         c.present = uint32_t(f.renodx_present);
         c.settings = s;
         c.feature = f.feature;
+        if (spatial.active) c.spatial = spatial;
+        return c;
+    };
+    // (a dynamic resolution) the same kind of stage at another size: resized in place inside the range it was made for;
+    // the first move marks the feature - its next stage is made for the whole range
+    const bool same_kind = e.stage && e.format == sf && e.hdr == f.renodx_hdr_flag && e.present == f.renodx_present &&
+                           e.spatial == spatial_sig;
+    if (same_kind && (e.w != w || e.h != h || e.nw != nw || e.nh != nh)) {
+        // (the stack's passes 2.. - split's `rest` - resized with it: they run at this size too)
+        if (e.stage->resize(w, h, nw, nh) && (!e.rest || e.rest->resize(w, h, nw, nh))) { e.w = w; e.h = h; e.nw = nw; e.nh = nh; }
+        else e.drs = true;
+    }
+    if (!e.stage || e.w != w || e.h != h || e.nw != nw || e.nh != nh || e.format != sf ||
+        e.hdr != f.renodx_hdr_flag || e.present != f.renodx_present || e.spatial != spatial_sig) {
+        const renodx12::Stage::Config c = stage_config();
         // Only an object that existed: on the first make there is nothing to retire, and a null entry would be logged
         // as a replaced stage later.
+        // (frame reuse's answers belong to that stage's histories - but a remake for the frame's size only (a dynamic
+        // resolution) keeps unidirectional frame reuse: unsplit has nothing left to run; split's parts still to run are
+        // dropped - they would run on the replaced stage - and its schedule starts again)
+        const bool size_only = e.stage && e.format == sf && e.hdr == f.renodx_hdr_flag && e.present == f.renodx_present &&
+                               e.spatial == spatial_sig && (e.w != w || e.h != h);
         if (e.stage) g.renodx_retired.push_back({int64_t(g.frames), g.uses_now(), "key", std::move(e.stage)});   // released once its frame's recording is done
-        e.reuse.reset();   // (frame reuse's answers belong to that stage's histories)
+        if (size_only && e.reuse && !e.reuse->config().two_sided) {
+            if (!e.reuse->config().uni_whole) e.reuse->flush();
+        } else e.reuse.reset();
         auto made = renodx12::Stage::make(c, &why);
         if (made) made->set_retire([](IUnknown* r) { retire(r); });   // released on the backend's watermark
         if (made) {
@@ -890,27 +1013,45 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         e.stage = std::move(made);
         e.w = w; e.h = h; e.nw = nw; e.nh = nh; e.format = sf;
         e.hdr = f.renodx_hdr_flag; e.present = f.renodx_present;
-        nr::pe::log("[nr] the RenoDX route (D3D12): feature #%u at %ux%u (network %ux%u)", unsigned(f.feature), w, h, nw, nh);
+        e.spatial = spatial_sig;
+        nr::pe::log("[nr] the RenoDX route (D3D12): feature #%u at %ux%u (network %ux%u%s)", unsigned(f.feature), w, h, nw,
+                    nh, spatial.active ? ", peripheral compression" : "");
     }
-    if (!e.stage->set(s)) {
+    // Unidirectional frame reuse with a stack: the stage set to pass 1 alone (renodx::uni_stacked)
+    const bool stacked = renodx::uni_stacked(s);
+    if (!e.stage->set(stacked ? renodx::first_pass_settings(s) : s)) {
         // Relative <-> absolute units (NRLinearUnitNits, NRSourceEncoding): a stage made with the new settings
         // takes the frame now (the Vulkan route retires the old one and waits a frame; the bridge is never used here).
         if (e.stage) g.renodx_retired.push_back({int64_t(g.frames), g.uses_now(), "set", std::move(e.stage)});
         e.reuse.reset();
-        renodx12::Stage::Config c;
-        c.device = f.device;
-        c.shaders = widen(nr::pe::module_folder()) + L"\\dlssnr-amd\\shaders\\renodx";
-        c.width = w; c.height = h;
-        c.nr_width = nw; c.nr_height = nh;
-        c.frame_format = sf;
-        c.hdr_flag = f.renodx_hdr_flag != 0;
-        c.present = uint32_t(f.renodx_present);
-        c.settings = s;
-        c.feature = f.feature;
+        const renodx12::Stage::Config c = stage_config();
         e.stage = renodx12::Stage::make(c, &why);
         if (e.stage) e.stage->set_retire([](IUnknown* r) { retire(r); });
         if (e.stage) e.stage->set_completed([](uint64_t f) { return frame_done(int64_t(f)); });
         if (!e.stage) return fallback_for(f.feature, "the RenoDX route: " + why);
+        if (stacked) e.stage->set(renodx::first_pass_settings(s));
+    }
+    // ... and passes 2.. a stage of their own beside it (the stack's pass k + 1 its pass k), made with it, gone with the
+    // arrangement
+    if (e.rest && (!stacked || e.rest_for != e.stage.get())) {
+        g.renodx_retired.push_back({int64_t(g.frames), g.uses_now(), "rest", std::move(e.rest)});
+        e.rest_for = nullptr;
+    }
+    if (stacked && !e.rest) {
+        e.rest = renodx12::Stage::make(stage_config(), &why);
+        if (!e.rest) return fallback_for(f.feature, "the RenoDX route: " + why);
+        e.rest->set_retire([](IUnknown* r) { retire(r); });
+        e.rest->set_completed([](uint64_t f) { return frame_done(int64_t(f)); });
+        e.rest_for = e.stage.get();
+    }
+    if (e.rest && !e.rest->set(renodx::rest_pass_settings(s))) {
+        g.renodx_retired.push_back({int64_t(g.frames), g.uses_now(), "set", std::move(e.rest)});
+        e.rest = renodx12::Stage::make(stage_config(), &why);
+        if (!e.rest) return fallback_for(f.feature, "the RenoDX route: " + why);
+        e.rest->set_retire([](IUnknown* r) { retire(r); });
+        e.rest->set_completed([](uint64_t f) { return frame_done(int64_t(f)); });
+        e.rest_for = e.stage.get();
+        e.rest->set(renodx::rest_pass_settings(s));
     }
 
     renodx12::Frame rf;
@@ -918,10 +1059,11 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
     rf.colour_state = color_state;
     rf.output = f.output;
     rf.output_state = output_state;
-    // A frame or network extent change restarts the feature's history: the networks here are kept per extent, and
-    // one taken up again within 250 ms (net's stale rule) would blend the history it had before. (The bridge's
-    // Session::run_renodx does not reset on these; see the dx01 notes.)
-    rf.reset = f.reset != 0 || resized(f.feature, w, h) || net_resized;
+    // The game's reset only: a frame or network extent change is the stage's resize (its look history, Interleaved / fast
+    // feedback and frame reuse carried); the network's history restarts by itself on another extent (the net's feature
+    // owners: a feature that moved to another network starts afresh there)
+    rf.reset = f.reset != 0;
+    resized(f.feature, w, h);   // (said in the log)
     rf.after_upscale = f.renodx_after_upscale != 0;
     rf.fast_motion_available = f.renodx_fast_motion != 0;
     rf.motion = f.motion;
@@ -978,34 +1120,62 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
     ID3D12GraphicsCommandList* net_cmd = f.cmd;
     ID3D12GraphicsCommandList* net_tail = nullptr;
     uint32_t net_cut = 0, net_pass = 0, net_steps = 0;
-    const auto net = [&](uint32_t, uint64_t, const nr::D3d12NetControls& controls, NetTemporal nt,
+    // every cut in order (the two-sided stage: net_tail at net_cut; the unidirectional one: N - 1), the next to reach
+    ID3D12GraphicsCommandList* net_part[8]{}; uint32_t net_at[8]{}, net_n = 0, net_next = 0;
+    bool net_now = false;   // (the parts are the host's lists executed at this Present: Split::now - timed as one run)
+    // The stacked arrangement this frame (renodx::uni_stacked with frame reuse running): pass 1 in the network's second
+    // arena inside frame reuse, passes 2.. (the rest stage: `pass_offset` 1) in its first; each pass on the history of
+    // its place in the stack
+    bool stacked_run = false;
+    uint32_t pass_offset = 0;
+    // (split with one pass beside another NR layer: its run in parts on an arena of the layer's own - set below)
+    bool own_split = false;
+    const auto net = [&](uint32_t kk, uint64_t, const nr::D3d12NetControls& controls, NetTemporal nt,
                          ID3D12Resource* in, ID3D12Resource* out) {
         nt.motion_f16 = true;
+        if (stacked_run) nt.feature = stack_feature(named, kk + pass_offset);
         nr::D3d12NetControls c = controls;
         // Frame reuse: a history two frames old (after a rebuilt frame) is followed half as strongly (the Vulkan session's)
-        if (in_reuse && reuse->gap() >= 2u) c.history_strength = 0.5f * (c.history_strength >= 0.f ? c.history_strength : 1.f);
+        if (in_reuse && reuse->gap() >= 2u) c.history_strength = (1.0f / float(reuse->gap())) * (c.history_strength >= 0.f ? c.history_strength : 1.f);
         g.current_network()->controls(c);
         g.current_network()->temporal(nt);
         nwhy = "";
         const LinearFrame lin{in, in->GetGPUVirtualAddress(), nw, nh, bytes};
         const LinearFrame lout{out, out->GetGPUVirtualAddress(), nw, nh, bytes};
-        bool split_here = false;
-        if (net_tail && net_cmd != net_tail) {   // the passes before the cut here, the one with it split, the rest there
+        ID3D12GraphicsCommandList* after = nullptr;   // the passes before a cut in the part before it, a pass with cuts split
+        if (net_tail) {
             const uint32_t lo = net_pass * net_steps;
-            if (net_cut <= lo) net_cmd = net_tail;
-            else if (net_cut < lo + net_steps) { g.current_network()->split(net_tail, net_cut - lo); split_here = true; }
+            while (net_next < net_n && net_at[net_next] <= lo) net_cmd = net_part[net_next++];
+            while (net_next < net_n && net_at[net_next] < lo + net_steps) {
+                if (!after) g.current_network()->split(net_part[net_next], net_at[net_next] - lo);
+                else g.current_network()->split_more(net_part[net_next], net_at[net_next] - lo);
+                after = net_part[net_next++];
+            }
         }
+        if (net_tail && net_now) g.current_network()->parts_now(true);
         ++net_pass;
+        // (split: its run in parts on an arena of the layer's own - a stack's pass 1, or its one pass beside another layer;
+        // unsplit: whole, the network's)
+        if ((stacked_run || own_split) && in_reuse && (s.frame_reuse_mode == 1u || s.frame_reuse_mode == 0u))
+            g.current_network()->arena(uint32_t(std::max(1, f.layer)));
         const bool ok = g.current_network()->record(net_cmd, lin, lout, &nwhy);
-        if (split_here) net_cmd = net_tail;
+        if (after) net_cmd = after;
         return ok;
     };
     using Jobs=nr::frame_pair::ChainJobs<ID3D12GraphicsCommandList*,frame_reuse12::Frame>;
     Jobs* jobs=nullptr;
     auto* age=nr::frame_pair::PresentAge::active;
     if ((!age || !age->gathering() || !age->paired || !s.frame_reuse) && e.pair_reuse) e.pair_reuse.reset();
+    // (a frame reuse group that cannot run after all: the members counted as run at their calls go back to passed)
+    const auto group_broken = [&] {
+        if (!age) return;
+        for (int l : age->group_counted) nr::pe::stats::reclassify(l, "frame reuse: Waiting for the other frame reuse layers");
+        age->group_counted.clear();
+    };
     if (age && age->gathering()) {
+        if (!age->group_index) age->group_counted.clear();
         if (!s.nr_enabled) {   // (NR off: the group's frames pass - the Vulkan session's rule)
+            group_broken();
             g_reuse_state.store(2); g_reuse_share.store(-1.f);
             { std::lock_guard<std::mutex> lock(g_facts_lock); g_reuse_ui = "Waiting for the other frame reuse layers"; }
             note_backend_produced(false); return true;
@@ -1013,6 +1183,31 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         const bool depth_ok = rf.depth && depth_view_format(rf.depth->GetDesc().Format) != DXGI_FORMAT_UNKNOWN;
         if (rf.depth && !depth_ok) return fallback_for(f.feature, std::string("frame reuse: ") + nr::frame_reuse::depth_format);
         Jobs::Pair pair;
+        // (unidirectional between bidirectional layers: refused - a group member that leaves the picture as it is, the
+        // group around it runs)
+        const bool other_kind = s.frame_reuse && !nr::frame_reuse::mode_uni(s.frame_reuse_mode) &&
+                                (s.frame_reuse_mode == 3u) != age->group_whole;   // (the other bidirectional kind: as a unidirectional member)
+        if (s.frame_reuse && (nr::frame_reuse::mode_uni(s.frame_reuse_mode) || other_kind)) {
+            jobs=Jobs::add(f.device,uint32_t(sf),1u,uintptr_t(&e),
+                [](ID3D12GraphicsCommandList*& cmd,const frame_reuse12::Frame& a,ID3D12GraphicsCommandList*,uint32_t,uint32_t) -> uint32_t {
+                    if (a.colour.res == a.output.res) return 0u;
+                    D3D12_RESOURCE_BARRIER b[2]; UINT n = 0;
+                    if (a.colour.state != D3D12_RESOURCE_STATE_COPY_SOURCE) transition(b[n++], a.colour.res, a.colour.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    if (a.output.state != D3D12_RESOURCE_STATE_COPY_DEST) transition(b[n++], a.output.res, a.output.state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    if (n) cmd->ResourceBarrier(n, b);
+                    cmd->CopyResource(a.output.res, a.colour.res);
+                    n = 0;
+                    if (a.colour.state != D3D12_RESOURCE_STATE_COPY_SOURCE) transition(b[n++], a.colour.res, D3D12_RESOURCE_STATE_COPY_SOURCE, a.colour.state);
+                    if (a.output.state != D3D12_RESOURCE_STATE_COPY_DEST) transition(b[n++], a.output.res, D3D12_RESOURCE_STATE_COPY_DEST, a.output.state);
+                    if (n) cmd->ResourceBarrier(n, b);
+                    return 0u;
+                });
+            e.reuse_ui = other_kind ? nr::frame_reuse::bidi_kinds : nr::frame_reuse::uni_between;
+            g_reuse_state.store(2); g_reuse_share.store(-1.f);
+            std::snprintf(nr::frame_reuse::last_blocked, sizeof nr::frame_reuse::last_blocked, "%s", e.reuse_ui.c_str());
+            { std::lock_guard<std::mutex> lock(g_facts_lock); g_reuse_ui = e.reuse_ui; }
+            note_backend_produced(false); return true;
+        }
         if(age->paired && s.frame_reuse) {
             frame_reuse12::Stage::Config cfg;
             cfg.device=f.device;cfg.width=w;cfg.height=h;cfg.frame_format=sf;
@@ -1033,8 +1228,11 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         const uint32_t steps=network->steps();
         auto* device=f.device;
         const int chosen=nr::dlssnr::frame_network();
-        jobs=Jobs::add(device,uint32_t(sf),passes*steps,uintptr_t(stage)^uintptr_t(network.get()),
-            [network,stage,rf,nw,nh,bytes,steps,s,device,chosen](ID3D12GraphicsCommandList*& cmd,const frame_reuse12::Frame& a,
+        // (a split group with a layer after it at this Present: this member's network on an arena of its own - the Vulkan
+        // session's group_own)
+        const uint32_t own_arena=!age->group_whole && age->group_followed ? uint32_t(std::max(1, f.layer)) : 0u;
+        jobs=Jobs::add(device,uint32_t(sf),passes*steps,uintptr_t(stage)^uintptr_t(network.get())^uintptr_t(own_arena ? 1u : 0u),
+            [network,stage,rf,nw,nh,bytes,steps,s,device,chosen,own_arena](ID3D12GraphicsCommandList*& cmd,const frame_reuse12::Frame& a,
                                          ID3D12GraphicsCommandList* tail,uint32_t cut,uint32_t gap) {
                 auto& override=nr::frame_pair::PresentAge::active->net_override;
                 struct RestoreChoice { int& value; int old; ~RestoreChoice(){value=old;} } restore{override,override};
@@ -1061,6 +1259,7 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
                     const bool split=tail && cmd!=tail && cut>start && cut<start+steps;
                     if (tail && cut<=start)cmd=tail;
                     if (split)network->split(tail,cut-start);
+                    if (own_arena)network->arena(own_arena);
                     const char* reason="";
                     const bool ok=network->record(cmd,{in,in->GetGPUVirtualAddress(),nw,nh,bytes},
                                                      {out,out->GetGPUVirtualAddress(),nw,nh,bytes},&reason);
@@ -1069,9 +1268,12 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
                 });
                 return stage->record_ok() ? count : nr::frame_pair::failed_calls;
             },std::move(pair));
-        if (!jobs || !jobs->ready) {
-            note_backend_produced(false); return true;
+        if (!jobs || !jobs->ready) {   // (its part taken: its NR runs in the group at the last member's call - run)
+            const bool added = jobs && jobs->members.size() == size_t(age->group_index) + 1u;
+            if (added) age->group_counted.push_back(std::max(0, f.layer)); else group_broken();
+            note_backend_produced(added); return true;
         }
+        age->group_counted.clear();
     }
     nr::pe::d3d12_direct::Scope direct_scope(f.cmd);
     // RenoDX's NR screenshot (nr_pe_session.cpp run_renodx, the same rules): the final picture - OptiScaler's finished
@@ -1140,12 +1342,26 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
     for (const auto& [k, other] : g.renodx)
         if (&other != &e && other.used.time_since_epoch().count() && now - other.used < std::chrono::seconds(5)) alone = false;
     const bool neutral = f.renodx_present && (s.present_guides == 2u || !f.motion);
-    const char* blocked = !f.renodx_present ? nr::frame_reuse::placement
-                        : s.present_guides==2 ? nr::frame_reuse::guides_off
-                        : age && age->interleaved_conflict ? nr::frame_reuse::interleaved
-                        : (nr::frame_pair::PresentAge::active ? nr::frame_pair::PresentAge::active->multiple : !alone) && !nr::frame_pair::PresentAge::terminal() && !nr::frame_pair::PresentAge::isolated() ? nr::frame_reuse::chain_busy : nr::pe::Session::delay_block();
+    own_split = s.frame_reuse_mode == 1u && !stacked && (nr::frame_pair::PresentAge::active ? nr::frame_pair::PresentAge::active->multiple : !alone);
+    // (Bidirectional's run in parts, not the chain's last nor a group's member, beside another layer: its own arena too - a
+    // later layer's network would overwrite the scratch its second part continues from; the Vulkan session's bidi_own)
+    if (s.frame_reuse_mode == 0u && nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->multiple &&
+        !nr::frame_pair::PresentAge::terminal() && !nr::frame_pair::PresentAge::active->gathering())
+        own_split = true;
+    // (unidirectional: at the Present and on the upscaler's output - as the Vulkan session's)
+    const bool uni_placed = nr::frame_reuse::mode_uni(s.frame_reuse_mode);   // (every placement: before the upscaler too, on its jittered input)
+    const char* blocked = !f.renodx_present && !uni_placed ? nr::frame_reuse::placement
+                        : f.renodx_present && s.present_guides==2 ? nr::frame_reuse::guides_off
+                        : !uni_placed && age && age->interleaved_conflict ? nr::frame_reuse::interleaved   // (unidirectional: nothing late)
+                        : !uni_placed && (nr::frame_pair::PresentAge::active ? nr::frame_pair::PresentAge::active->multiple : !alone) && !nr::frame_pair::PresentAge::terminal() && !nr::frame_pair::PresentAge::isolated() ? nr::frame_reuse::chain_busy
+                        : uni_placed ? nullptr : nr::pe::Session::delay_block();
     if (s.frame_reuse) {
-        reuse = reuse_stage(e, f.device, s, rf, sf, df, w, h, neutral, f.renodx_present == 3, blocked);
+        // (linear HDR - the rules on a PQ-coded copy - as the RenoDX stage reads the frame: scRGB at the Present, before / after
+        // the upscaler its format, HDR flag and NRSourceEncoding; the Vulkan session's rule)
+        reuse = reuse_stage(e, f.device, s, rf, sf, df, w, h, neutral,
+                            f.renodx_present ? f.renodx_present == 3
+                                             : nr::renodx::frame_units(s, nr::pe::vulkan_format_of(sf), f.renodx_hdr_flag).mode == 1u,
+                            blocked);
     } else {   // switched off (NR Control, live): the stage and its memory go; on again starts afresh
         if (e.reuse) {
             nr::pe::log("[nr] frame reuse (D3D12) switched off: its %llu MiB go once the GPU is done with them",
@@ -1155,10 +1371,14 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         e.reuse_note.clear(); e.reuse_said.clear(); e.reuse_failed.clear(); e.reuse_ui.clear();
     }
     if (reuse && e.reuse_epoch!=(jobs?jobs->epoch:0)) { reuse->reset(); e.reuse_epoch=jobs?jobs->epoch:0; }
+    if (reuse && own_split != e.own_split) { reuse->flush(); reuse->reset(); }   // (its parts' arena changes: afresh)
+    e.own_split = own_split;
     uint32_t reuse_state = !s.frame_reuse ? 0u : reuse ? 1u : 2u;
     uint32_t ran = 0;
-    int next_late=0;
+    int next_late=0, shown_late=0;
     bool stage_ok = true, net_ok = false, touched = false, delayed = false;
+    stacked_run = stacked && reuse && e.rest;
+    ID3D12GraphicsCommandList* end_cmd = f.cmd;   // (where the frame's end goes: the last part of a network run in parts)
     if (reuse && s.nr_enabled) {
         frame_reuse12::Frame fr;
         fr.colour = {f.color, color_state, sf, w, h};
@@ -1194,10 +1414,13 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         });
         const auto paired=[&](ID3D12GraphicsCommandList*& cmd,frame_reuse12::Frame* odd,frame_reuse12::Frame& even,
                               ID3D12GraphicsCommandList* tail,float share){stage_net=true;return jobs->record_pair(cmd,odd,even,tail,share);};
+        // (an unsplit network's parts at the .asi's Present: direct_pieces / direct_next_piece, for this record)
+        struct PieceRunOn { PieceRunOn(uint64_t feature, uint32_t passes) { t_piece_run = {true, feature, passes}; }
+                            ~PieceRunOn() { t_piece_run = {}; } } piece_run(f.feature, (std::max)(1u, passes));
         const auto r=jobs && age->paired ? reuse->record_batch(f.cmd,fr,paired) : reuse->record(f.cmd, fr, [&](ID3D12GraphicsCommandList* cmd, const frame_reuse12::Frame& nf) {
             if (jobs) {
                 const auto split=reuse->split();
-                const auto n=jobs->record(cmd,nf,split.tail,split.share,reuse->gap());
+                const auto n=jobs->record(cmd,nf,split.tail,split.tail?split.share:1.f,reuse->gap());   // (no second part: all of it here)
                 stage_net=n!=0;
                 return n;
             }
@@ -1218,25 +1441,42 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
             // the even frames: the network split where the stage says (its share of every pass's dispatches together),
             // the stage going on in the second part after it
             const frame_reuse12::Stage::Split sp = reuse->split();
-            net_cmd = cmd; net_pass = 0; net_tail = sp.tail;
+            net_cmd = cmd; net_pass = 0; net_tail = sp.tail; net_now = sp.now;
             if (sp.tail) {
                 net_steps = std::max(1u, g.current_network()->steps());
-                const uint32_t total = std::max(1u, passes) * net_steps;
-                net_cut = uint32_t(std::lround(double(sp.share) * total));
+                const uint32_t total = (stacked_run ? 1u : std::max(1u, passes)) * net_steps;   // (stacked: pass 1 alone)
+                net_cut = uint32_t(std::lround(double(sp.cuts ? sp.cuts[0] : sp.share) * total));
+                net_part[0] = sp.tail; net_at[0] = net_cut; net_n = 1; net_next = 0;
+                for (uint32_t r = 0; r < sp.rest_count && net_n < 8; ++r, ++net_n) {
+                    net_part[net_n] = sp.rest[r];
+                    net_at[net_n] = uint32_t(std::lround((sp.cuts ? double(sp.cuts[r + 1]) : double(sp.share) * double(r + 2)) * total));
+                }
                 r2.cmd_now = [&] { return net_cmd; };
             }
             in_reuse = true;
             const uint32_t n = e.stage->record(cmd, r2, net);
             in_reuse = false;
-            net_tail = nullptr; net_cmd = f.cmd;
+            net_tail = nullptr; net_cmd = f.cmd; net_n = net_next = 0; net_now = false;
             stage_ran_ok = e.stage->record_ok();
             stage_net = e.stage->net_ran();
             stage_touched = e.stage->cmd_touched();
             return stage_ran_ok ? n : nr::frame_pair::failed_calls;
         });
+        if (r.last) end_cmd = r.last;   // (its network in parts: the frame's end in the last one)
         if (!r.ok) {   // (as the Vulkan session: the row says so; the stage starts afresh next frame)
             reuse_state = 2u; e.reuse_ui = nr::frame_reuse::anchor_error;
             nr::pe::control::layer_reuse_failed(f.layer,nr::frame_reuse::anchor_error);
+        } else if (stacked_run) {
+            // the stacked arrangement's passes 2..: the rest stage on the frame frame reuse shows (in place), whole, on the
+            // network's first arena every frame (their own histories; NRChainedHistory off: the stage restarts them)
+            renodx12::Frame rest = rf;
+            rest.colour = f.output; rest.colour_state = output_state;
+            rest.output = f.output; rest.output_state = output_state;
+            rest.cmd_now = {};
+            pass_offset = 1;
+            e.rest->record(end_cmd, rest, net);
+            pass_offset = 0;
+            stage_ran_ok = stage_ran_ok && e.rest->record_ok();
         }
         if (jobs) {age->group_written=r.ok;age->group_share=e.reuse_share;}
         reuse->set_tail_marks({});
@@ -1255,8 +1495,8 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         net_ok = r.completed && stage_net;
         touched = true;   // (the stage's copies are in the list either way)
         (void)stage_touched;
-        next_late=r.next_late;
-        delayed = r.shown_late != 0;   // (even frames: shown two frames later)
+        next_late=r.next_late; shown_late=r.shown_late;
+        delayed = r.shown_late != 0;   // (shown later: two frames, one for Bidirectional, unsplit)
         // NR Control's share of frames with NR (windows of 60 frames) and the log's counts (the Vulkan session's)
         if ((e.reuse_frames + 1) % 60 == 0) {
             const frame_reuse12::Stage::Stats st = reuse->stats();
@@ -1296,18 +1536,24 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         touched = e.stage->cmd_touched();
     }
     // frame generation's inputs follow a Present whose frames are shown later (nr_asi_hudcap.cpp; Session::frames_delay)
-    if (f.renodx_present) nr::pe::Session::note_frames_delayed(s.frame_reuse && delayed ? 2 : 0, s.frame_reuse ? next_late : 0);
+    if (f.renodx_present) nr::pe::Session::note_frames_delayed(s.frame_reuse && delayed ? shown_late : 0, s.frame_reuse ? next_late : 0);
     g_reuse_state.store(reuse_state);
+    std::snprintf(nr::frame_reuse::last_blocked, sizeof nr::frame_reuse::last_blocked, "%s",
+                  reuse_state == 2u ? e.reuse_ui.c_str() : "");   // (the evaluate's log line says it)
     g_reuse_share.store(reuse_state == 1u ? e.reuse_share : -1.f);
     { std::lock_guard<std::mutex> l(g_facts_lock); g_reuse_ui = reuse_state == 2u ? e.reuse_ui : std::string(); }
+    // (a network run in parts: the slot read and the capture's copy waited for once the last part has run)
+    const nr::gpu::Ticket end_ticket = end_cmd != f.cmd ? nr::pe::d3d12_direct::book(end_cmd) : nr::gpu::Ticket{};
     if (timed) {
-        f.cmd->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4 + 1);
-        f.cmd->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4, 2, g.stamps, uint64_t(ts) * 32);
+        if (end_ticket) g.stamp_uses[ts] = end_ticket;
+        end_cmd->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4 + 1);
+        end_cmd->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4, 2, g.stamps, uint64_t(ts) * 32);
     }
     if (capture) {
         // (with frame reuse only a frame NR ran on; two-sided, its output is the frame before's picture: the request waits)
         if (stage_ok && net_ok && !delayed) {
-            capture->pair.copy(f.cmd, f.output, output_state, 1);
+            if (end_ticket) capture->ticket = end_ticket;
+            capture->pair.copy(end_cmd, f.output, output_state, 1);
             // HDR stays HDR (nr_pe_session.cpp's rule): PQ codes as they are, scRGB (1.0 = 80 nits) to PQ; SDR as display
             // codes. OptiScaler's finished picture is the back buffer: a float format is scRGB, 10 bits PQ when judged HDR.
             const bool pq = sf == DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -1370,6 +1616,7 @@ void release_renodx_feature_internal(uint64_t feature, bool clear_latch) {
     g.feature_extent.erase(feature);   // (Session::release_feature)
     if (auto it = g.renodx.find(feature); it != g.renodx.end()) {
         if (it->second.stage) g.renodx_retired.push_back({int64_t(g.frames), g.uses_now(), "feature", std::move(it->second.stage)});
+        if (it->second.rest) g.renodx_retired.push_back({int64_t(g.frames), g.uses_now(), "feature", std::move(it->second.rest)});
         g.renodx.erase(it);
     }
     for (const auto& net : {g.network,g.split_network}) if (net) {
@@ -1586,7 +1833,9 @@ bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& f) {
     // Frame reuse on a COMPUTE list (DLSS-G's evaluate through Streamline): its second part is a DIRECT list run on the
     // Present's queue, with no order against this compute list - the Vulkan bridge runs it there (its second part a
     // secondary of the compute family inside this list)
-    if (renodx && reuse_request && f.cmd->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    // (unsplit: its whole stage in this list, nothing after it - runs here)
+    if (renodx && reuse_request && f.cmd->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+        !(f.renodx_settings && f.renodx_settings->frame_reuse && nr::frame_reuse::mode_whole(f.renodx_settings->frame_reuse_mode)))
         return fail_fallback("frame reuse on a compute command list (its second part cannot follow it on this route)");
     if (renodx) {
         g.booking = nr::pe::d3d12_direct::book(f.cmd);
@@ -1825,7 +2074,13 @@ bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& f) {
     // recording (it runs at the next Present, after this list's recording may have finished)
     auto* const tail = static_cast<ID3D12GraphicsCommandList*>(f.split_tail);
     const bool split = tail && tail != f.cmd && f.split_cut > 0 && f.split_cut < g.current_network()->steps();
-    const nr::gpu::Ticket tail_ticket = split ? nr::pe::d3d12_direct::book(tail) : nr::gpu::Ticket{};
+    // ... and its further parts (unidirectional frame reuse): the writeback in the last one
+    std::vector<std::pair<ID3D12GraphicsCommandList*, uint32_t>> more_parts;
+    if (split)
+        for (unsigned k = 0; k < f.split_more_count && k < 7u; ++k)
+            if (f.split_more_tail[k]) more_parts.push_back({static_cast<ID3D12GraphicsCommandList*>(f.split_more_tail[k]), f.split_more_cut[k]});
+    ID3D12GraphicsCommandList* const last_part = more_parts.empty() ? tail : more_parts.back().first;
+    const nr::gpu::Ticket tail_ticket = split ? nr::pe::d3d12_direct::book(last_part) : nr::gpu::Ticket{};
     if (split && !tail_ticket) return fail_fallback("frame reuse's second part could not be booked");
     // Acquire all outer descriptor slots before emitting the first barrier or dispatch so any failure leaves `cmd` clean.
     if (!g.outer_pool) return fail_fallback("outer descriptor pool is not built");
@@ -1847,6 +2102,11 @@ bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& f) {
     g.booking = ticket;
     g.recordings.push_back({int64_t(g.frames), f.feature, g.booking});
     if (split) g.recordings.push_back({int64_t(g.frames), f.feature, tail_ticket});   // (the frame's second recording)
+    if (split && !more_parts.empty()) {   // (the parts before the last one)
+        g.recordings.push_back({int64_t(g.frames), f.feature, nr::pe::d3d12_direct::book(tail)});
+        for (size_t k = 0; k + 1 < more_parts.size(); ++k)
+            g.recordings.push_back({int64_t(g.frames), f.feature, nr::pe::d3d12_direct::book(more_parts[k].first)});
+    }
 
     s_in.write_srv_tex(f.device, b_in_tex, f.color, sf, 0, 1);
     s_in.write_buf(b_in_buf, g.lin_in, in.bytes);
@@ -1909,10 +2169,13 @@ bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& f) {
 
         // the network (both in UNORDERED_ACCESS, and left so); split: on in the second part after the cut
         if (split) g.current_network()->split(tail, f.split_cut);
+        for (const auto& m : more_parts) g.current_network()->split_more(m.first, m.second);
+        if (split && f.split_now) g.current_network()->parts_now(true);   // (an unsplit network in parts at this Present)
+        g.current_network()->arena(f.net_arena);   // (a wilsjo2 layer's pass 1 of stacked passes: its own arena)
         net_ok = g.current_network()->record(cmd, in, out, &nwhy);
         std::optional<nr::pe::d3d12_direct::Scope> tail_scope;
-        ID3D12GraphicsCommandList* const wc = split ? tail : cmd;   // (the writeback's list)
-        if (split) tail_scope.emplace(tail);
+        ID3D12GraphicsCommandList* const wc = split ? last_part : cmd;   // (the writeback's list)
+        if (split) tail_scope.emplace(last_part);
 
         // writeback: lin_out -> output (the input copied straight back when the network recorded nothing)
         n = 0;
@@ -2023,6 +2286,17 @@ void push_pending(ID3D12GraphicsCommandList* list, const nr::gpu::Ticket& ticket
     if (ticket) g.recordings.push_back({int64_t(g.frames), 0u, ticket});
 }
 
+uint32_t unsplit_pieces() {
+    std::lock_guard<std::recursive_mutex> l(g_owner_lock);
+    return direct_pieces();
+}
+ID3D12GraphicsCommandList* unsplit_next_piece() {
+    std::lock_guard<std::recursive_mutex> l(g_owner_lock);
+    return direct_next_piece();
+}
+UnsplitRun::UnsplitRun(uint32_t passes) { t_piece_run = {true, 0u, (std::max)(1u, passes)}; }   // (no feature of the backend's)
+UnsplitRun::~UnsplitRun() { t_piece_run = {}; }
+
 void retire_resource(IUnknown* resource) {
     if (!resource) return;
     std::lock_guard<std::recursive_mutex> l(g_owner_lock);
@@ -2062,6 +2336,7 @@ PassthroughNetStatus backend_net_status() {
         s.renodx_feed = g_last_facts.feed;
         s.renodx_exposure_texture = g_last_facts.exposure_texture;
         s.renodx_divisor = g_last_facts.divisor;
+        s.look_unmade = g_last_facts.look_unmade;
         s.reuse_note = g_reuse_ui;
     }
     s.reuse = g_reuse_state.load();

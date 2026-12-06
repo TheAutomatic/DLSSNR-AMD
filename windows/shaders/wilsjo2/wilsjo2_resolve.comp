@@ -13,8 +13,8 @@ void main() {
     if (outside(p)) return;
     // R0 - R2
     const vec2 uv = pixel_uv(p);
-    const vec4 Ps = textureLod(t0, uv, 0.0);
-    const vec4 Ms = textureLod(t1, uv, 0.0);
+    const vec4 Ps = textureLod(t0, tuv0(uv), 0.0);
+    const vec4 Ms = textureLod(t1, tuv1(uv), 0.0);
     const bool passthrough = cb.Passthrough != 0u;
     vec3 P = passthrough ? Ps.rgb : srgb_decode(Ps.rgb);
     vec3 M = passthrough ? Ms.rgb : srgb_decode(Ms.rgb);
@@ -39,7 +39,7 @@ void main() {
         return;
     }
     // R7
-    const ivec2 ps = textureSize(t0, 0);
+    const ivec2 ps = tsize0();
     const bool small = uint(ps.x) != cb.Width || uint(ps.y) != cb.Height;
     // R8: the resize field, below the frame's extent
     if ((cb.Transfer == 3u || cb.Transfer == 4u) && (uint(ps.x) < cb.Width || uint(ps.y) < cb.Height)) {
@@ -125,8 +125,8 @@ void main() {
     if ((rm == 2u || rm == 4u) && cb.ModelWorkScale > 0.0 && cb.ModelWorkScale < 0.999 && cb.ReplaceDetailStrength > 0.0) {
         const float k = clamp(round(1.0 / cb.ModelWorkScale), 1.0, 4.0);
         const vec2 tap = vec2(k / float(cb.Width), k / float(cb.Height));
-        const vec3 nb = textureLod(t2, uv + vec2(tap.x, 0.0), 0.0).rgb + textureLod(t2, uv - vec2(tap.x, 0.0), 0.0).rgb +
-                        textureLod(t2, uv + vec2(0.0, tap.y), 0.0).rgb + textureLod(t2, uv - vec2(0.0, tap.y), 0.0).rgb;
+        const vec3 nb = textureLod(t2, tuv2(uv + vec2(tap.x, 0.0)), 0.0).rgb + textureLod(t2, tuv2(uv - vec2(tap.x, 0.0)), 0.0).rgb +
+                        textureLod(t2, tuv2(uv + vec2(0.0, tap.y)), 0.0).rgb + textureLod(t2, tuv2(uv - vec2(0.0, tap.y)), 0.0).rgb;
         const float blur = luma(O + nb / N) / 5.0;
         const float contrast = (YO - blur) / (max(YO, blur) + 0.001953125);
         R = R * exp2(clamp(cb.ReplaceDetailStrength, 0.0, 2.0) * clamp(contrast, -1.0, 1.0));

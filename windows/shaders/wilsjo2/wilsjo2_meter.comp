@@ -10,7 +10,7 @@ void main() {
     const uvec2 g = gl_WorkGroupID.xy;
     const uvec2 l = gl_LocalInvocationID.xy;
     const uint lane = l.y * 8u + l.x;
-    const ivec2 size = textureSize(t0, 0);
+    const ivec2 size = tsize0();
     const uint fw = uint(size.x), fh = uint(size.y);
     // The tile's pixels: [tx0, endX) x [ty0, endY), at least one.
     const uint tx0 = (g.x * fw) / 64u, tx1 = ((g.x + 1u) * fw) / 64u;

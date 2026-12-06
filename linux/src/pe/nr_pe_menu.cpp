@@ -21,6 +21,7 @@
 
 #include "MinHook.h"
 #include "imgui.h"
+#include "imgui_internal.h"   // (tests: GetItemFlags, NR_CONTROL_CLICKS)
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_dx12.h"
 #include "imgui_impl_vulkan.h"
@@ -129,6 +130,71 @@ void trace_drawn() {
     trace("drawn", d ? d->TotalVtxCount : -1, d ? d->CmdListsCount : -1);
 }
 
+// NR_CONTROL_CLICKS=<menu frame>:<item>;... (tests): a left click on an item by its name, where it was drawn on the last
+// frame (nr_control_ui.hpp test_mark: a key's name, "<key>=<value>" for a list's value, "AntiLatency.Enabled",
+// "NeuralRendering", "page=<n>", "layer=<n>"; "a|b": the first of them drawn), pressed three frames in place of the
+// game's mouse; each in the log, with "(greyed)" when the item was disabled
+struct TestClicks {
+    struct Mark { float x = 0, y = 0; bool greyed = false; uint64_t frame = ~0ull; };
+    std::map<std::string, Mark> marks;
+    std::vector<std::pair<uint64_t, std::string>> plan;
+    size_t next = 0;
+    int held = -1;   // frames the press has left (-1: none)
+    float x = 0, y = 0;
+    TestClicks() {
+        const char* e = std::getenv("NR_CONTROL_CLICKS");
+        const std::string s = e ? e : "";
+        for (size_t p = 0; p < s.size();) {
+            size_t q = s.find(';', p);
+            if (q == std::string::npos) q = s.size();
+            const std::string item = s.substr(p, q - p);
+            if (const size_t c = item.find(':'); c != std::string::npos)
+                plan.push_back({std::strtoull(item.c_str(), nullptr, 10), item.substr(c + 1)});
+            p = q + 1;
+        }
+        if (!plan.empty()) nr::control_ui::test_mark_hook() = &TestClicks::mark;
+    }
+    static void mark(const char* key, int value, const char* section);
+    // the mouse of this frame: the press in place of the game's while one runs
+    bool mouse(float& mx, float& my, bool& left) {
+        if (held < 0 && next < plan.size() && g_drawn >= plan[next].first) {
+            const std::string want = plan[next++].second;
+            const Mark* m = nullptr;
+            std::string name;
+            for (size_t p = 0; p <= want.size();) {
+                size_t q = want.find('|', p);
+                if (q == std::string::npos) q = want.size();
+                const auto it = marks.find(want.substr(p, q - p));
+                if (!m && it != marks.end() && it->second.frame + 1 == g_drawn) { m = &it->second; name = it->first; }
+                p = q + 1;
+            }
+            char t[240];
+            if (m) {
+                x = m->x; y = m->y; held = 3;
+                std::snprintf(t, sizeof t, "NR_CONTROL_CLICKS at menu frame %llu: %s at %.0f, %.0f%s",
+                              static_cast<unsigned long long>(g_drawn), name.c_str(), double(x), double(y), m->greyed ? " (greyed)" : "");
+            } else {
+                std::snprintf(t, sizeof t, "NR_CONTROL_CLICKS at menu frame %llu: %s not drawn on the last frame - no click",
+                              static_cast<unsigned long long>(g_drawn), want.c_str());
+            }
+            say(t);
+        }
+        if (held < 0) return false;
+        mx = x; my = y; left = held > 0; --held;
+        return true;
+    }
+};
+TestClicks g_clicks;
+void TestClicks::mark(const char* key, int value, const char* section) {
+    std::string n = section ? std::string(section) + "." + key : std::string(key);
+    if (value >= 0) n += "=" + std::to_string(value);
+    Mark& m = g_clicks.marks[n];
+    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    m.x = .5f * (a.x + b.x); m.y = .5f * (a.y + b.y);
+    m.greyed = (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) != 0;
+    m.frame = g_drawn;
+}
+
 bool open_at_start() {
     const char* e = std::getenv("NR_CONTROL_OPEN");
     return e && e[0] == '1';
@@ -197,8 +263,11 @@ struct Input {
         if (open) {
             const float sx = s->client_w ? float(width) / float(s->client_w) : 1.f;
             const float sy = s->client_h ? float(height) / float(s->client_h) : 1.f;
-            io.AddMousePosEvent(float(s->mouse_x) * sx, float(s->mouse_y) * sy);
-            for (int b = 0; b < 3; ++b) io.AddMouseButtonEvent(b, (s->buttons >> b) & 1u);
+            float mx = float(s->mouse_x) * sx, my = float(s->mouse_y) * sy;
+            bool test_left = false;
+            const bool test = g_clicks.mouse(mx, my, test_left);   // (tests: NR_CONTROL_CLICKS)
+            io.AddMousePosEvent(mx, my);
+            for (int b = 0; b < 3; ++b) io.AddMouseButtonEvent(b, test ? b == 0 && test_left : ((s->buttons >> b) & 1u) != 0);
             const int32_t wheel = s->wheel;
             if (wheel != wheel_seen) io.AddMouseWheelEvent(0.f, float(wheel - wheel_seen) / 120.f);
             // The press that opened the menu is not ImGui's: End is its keyboard navigation's "scroll to the bottom"
@@ -793,11 +862,11 @@ struct Menu {
 
     // The pages of the sidebar (OptiScaler's menu's layout): the status, the chain and the selected layer, the settings
     // for every layer, the tools. NR_CONTROL_PAGE=<name> (tests) opens one.
-    enum Page { kChain, kLayer, kNetwork, kPreprocess, kHudFix, kHotkeys, kScreenshot, kCompare, kDiagnostics, kMenu,
-                kStatus, kPages };
+    enum Page { kChain, kLayer, kNetwork, kPreprocess, kHudFix, kAntiLatency, kHotkeys, kScreenshot, kCompare, kDiagnostics,
+                kMenu, kStatus, kPages };
     int page = [] {
-        static const char* const names[] = {"chain", "layer", "network", "preprocess", "hudfix", "hotkeys", "screenshot",
-                                            "compare", "diagnostics", "menu", "status"};
+        static const char* const names[] = {"chain", "layer", "network", "preprocess", "hudfix", "antilatency", "hotkeys",
+                                            "screenshot", "compare", "diagnostics", "menu", "status"};
         const char* e = std::getenv("NR_CONTROL_PAGE");
         if (std::getenv("NR_CONTROL_HOTKEYS_OPEN")) return int(kHotkeys);
         for (int i = 0; e && i < kPages; ++i) if (!std::strcmp(e, names[i])) return i;
@@ -849,7 +918,9 @@ struct Menu {
         nr::control_ui::info_bar(nr::control_ui::info_line(g_api_name, nr::pe::vkdevice::gpu_name(), nr::pe::vkdevice::driver_name()));
         // NR on / off for this run: the same as NRToggleKey ([RenoDX] NeuralUplift: on or off at the start)
         bool on = !s || !s->route || nr::dlssnr::nr_on_now();
-        if (ImGui::Checkbox(tr("Neural Rendering"), &on)) nr::pe::request_nr_toggle();
+        if (ImGui::Checkbox(tr("Neural Rendering"), &on))
+            nr::pe::request_nr_toggle(!(ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)));
+        nr::control_ui::test_mark("NeuralRendering");
         ImGui::SameLine();
         const std::string key = ini.get("RenoDX", "NRToggleKey", "F6");
         ImGui::TextDisabled(tr("on / off for this run%s%s%s"), key.empty() ? "" : " (", key.c_str(), key.empty() ? "" : ")");
@@ -877,8 +948,8 @@ struct Menu {
         const std::vector<nr::control_ui::ChainRow> layer_rows = chain.legacy() ? std::vector<nr::control_ui::ChainRow>{chain.legacy_row()}
                                                                                 : chain.layers();
         const char* const labels[kPages] = {NR_N("NR chain"), NR_N("Layer settings"), NR_N("Network"), NR_N("Preprocess"),
-                                            NR_N("HUD FIX"), NR_N("Hotkeys"), NR_N("Screenshot"), NR_N("Compare"),
-                                            NR_N("Diagnostics"), NR_N("NR Control"), NR_N("Status")};
+                                            NR_N("HUD FIX"), NR_N("Anti-Latency"), NR_N("Hotkeys"), NR_N("Screenshot"),
+                                            NR_N("Compare"), NR_N("Diagnostics"), NR_N("NR Control"), NR_N("Status")};
         // [NRControl] Layers off: no NR chain page; the one layer's page is "NR settings" (its choices and settings)
         const bool many = chain.many();
         for (int i = 0; i < kPages; ++i) {
@@ -893,11 +964,13 @@ struct Menu {
                     else std::snprintf(label, sizeof label, "%s", tr("NR settings"));
                     ImGui::PushID(int(k));
                     if (ImGui::Selectable(label, chosen)) { chain.layer = r.number; page = kLayer; }
+                    nr::control_ui::test_mark("layer", r.number);
                     ImGui::PopID();
                 }
                 continue;
             }
             if (ImGui::Selectable(tr(labels[i]), page == i)) page = i;
+            nr::control_ui::test_mark("page", i);
         }
         // what runs, at the sidebar's foot: the upscaling factor, frame generation's multiplier (presents a game frame,
         // measured), NR's layers and networks
@@ -934,6 +1007,15 @@ struct Menu {
         ImGui::SameLine();
         ImGui::BeginChild("##page", ImVec2(0, body), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         nr::control_ui::paged() = true;
+        {   // Anti-Latency and even frame pacing as the DLL last said (the page; the layer page's Frame reuse group)
+            nr::control_ui::LatencyMenu& lm = nr::control_ui::latency_now();
+            lm = nr::control_ui::LatencyMenu{};
+            if (s && s->latency_updated && uint32_t(GetTickCount64()) - s->latency_updated < 1500u) {
+                lm.fresh = true; lm.al_state = s->al_state; lm.pace_state = s->pace_state; lm.presents = s->pace_presents;
+                lm.period_ms = s->al_period_ms; lm.latency_ms = s->al_latency_ms; lm.hold_ms = s->pace_hold_ms;
+                lm.hold_frames = s->pace_hold_frames;
+            }
+        }
         switch (page) {
             case kStatus: draw_status_page(s); break;
             case kChain:
@@ -956,6 +1038,7 @@ struct Menu {
                 nr::control_ui::draw_hudfix(ini, hm);
                 break;
             }
+            case kAntiLatency: nr::control_ui::draw_anti_latency(ini, nr::control_ui::latency_now()); break;
             case kNetwork:
                 nr::control_ui::draw_network_options(ini, s, nr::control_ui::NetworkOptions{});
                 // What the game hands NR, and who covers what it does not (the DLL's lines, nr_engine_panel.hpp)
@@ -1666,6 +1749,7 @@ struct D3D12Overlay {
 // hooked to know it (watch_queues).
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 ExecuteFn g_execute = nullptr;
+std::atomic<void*> g_queue_hook_fn{nullptr};
 std::atomic<ExecuteObserver> g_execute_observer{nullptr};   // on_execute
 thread_local ID3D12CommandQueue* t_last_direct = nullptr;
 thread_local ID3D12CommandQueue* t_last_seen = nullptr;
@@ -2128,7 +2212,14 @@ void watch_queues(ID3D12Device* device) {
             MH_CreateHook(fn, reinterpret_cast<void*>(&execute_hook), reinterpret_cast<void**>(&g_execute)) != MH_OK ||
             MH_EnableHook(fn) != MH_OK)
             say("ExecuteCommandLists could not be hooked; no menu over D3D12 swap chains");
+        else
+            g_queue_hook_fn.store(fn, std::memory_order_release);
     });
+}
+
+bool queue_hooked(void* target) {
+    void* const fn = g_queue_hook_fn.load(std::memory_order_acquire);
+    return fn != nullptr && (!target || fn == target);
 }
 
 void on_d3d12_present(D3D12PresentHook hook) { g_d3d12_hook.store(hook); }
