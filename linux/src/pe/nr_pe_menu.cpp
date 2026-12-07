@@ -255,6 +255,14 @@ struct Input {
         if (open_hit && mods_held && !(open && io.WantTextInput) && !taking) {
             open = !open;
             toggled = true;
+            log("[nr] NR Control: MenuKey requested the menu %s", open ? "open" : "closed");
+        } else if (open_hit) {
+            static bool blocked_said = false;
+            if (!blocked_said) {
+                blocked_said = true;
+                log("[nr] NR Control: MenuKey (vk=0x%02X, mods=0x%X) ignored (mods_held=%d, want_text=%d, taking=%d)",
+                    open_vk, open_mods, mods_held ? 1 : 0, (open && io.WantTextInput) ? 1 : 0, taking ? 1 : 0);
+            }
         }
         if (open && esc_hit && !io.WantTextInput && !taking) open = false;   // Esc
         s->menu_open = open ? 1 : 0;
@@ -1792,7 +1800,7 @@ template <class T> void let_go_idle(std::map<void*, Kept<T>>& m, std::chrono::st
 // queue. Not let go by time: a swap chain that stops presenting (a minimised game) and presents again from a thread
 // that executed nothing would have no other way to its queue. Let go when a swap chain is made again at the same
 // address, when its queue's device is removed, and the oldest beyond kCreatedKept (a game making chain after chain).
-struct CreatedQueue { IDXGISwapChain* sc; ID3D12CommandQueue* queue; };
+struct CreatedQueue { IDXGISwapChain* sc; HWND hwnd; ID3D12CommandQueue* queue; };
 std::mutex g_created_mutex;
 std::vector<CreatedQueue> g_created;   // oldest first
 constexpr size_t kCreatedKept = 8;
@@ -1804,13 +1812,92 @@ bool queue_removed(ID3D12CommandQueue* q) {
 }
 ID3D12CommandQueue* created_queue(IDXGISwapChain* sc) {   // AddRef'd; null: not seen made
     std::lock_guard<std::mutex> g(g_created_mutex);
-    for (auto it = g_created.begin(); it != g_created.end(); ++it) {
-        if (it->sc != sc) continue;
-        if (queue_removed(it->queue)) { it->queue->Release(); g_created.erase(it); return nullptr; }
-        it->queue->AddRef();
-        return it->queue;
+    for (auto it = g_created.begin(); it != g_created.end();) {
+        if (queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); continue; }
+        if (sc && it->sc == sc) { it->queue->AddRef(); return it->queue; }
+        ++it;
     }
     return nullptr;
+}
+// The queues swap chains for this window were made with (each AddRef'd).
+std::vector<ID3D12CommandQueue*> created_queues_for_window(HWND hwnd) {
+    std::vector<ID3D12CommandQueue*> out;
+    if (!hwnd) return out;
+    std::lock_guard<std::mutex> g(g_created_mutex);
+    for (auto it = g_created.begin(); it != g_created.end();) {
+        if (queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); continue; }
+        if (it->hwnd == hwnd && std::find(out.begin(), out.end(), it->queue) == out.end()) {
+            it->queue->AddRef();
+            out.push_back(it->queue);
+        }
+        ++it;
+    }
+    return out;
+}
+// Whether queue `q` belongs to device `target` - the same object, or (a proxy device, Streamline's) the native device
+// under it: the one this queue's menu overlay heap reports (`lock_held`: g_mutex held, g_d3d12 readable), else a
+// one-descriptor heap made on the queue's device on the same adapter.
+bool queue_on_device(ID3D12CommandQueue* q, ID3D12Device* target, bool lock_held) {
+    if (!q || !target) return false;
+    ID3D12Device* owner = nullptr;
+    if (FAILED(q->GetDevice(IID_PPV_ARGS(&owner))) || !owner) return false;
+    if (owner == target) { owner->Release(); return true; }
+    bool ok = false;
+    if (lock_held) {
+        const auto it = g_d3d12.find(q);
+        if (it != g_d3d12.end() && it->second.overlay && it->second.overlay->rtvs) {
+            ID3D12Device* nat = nullptr;
+            ok = SUCCEEDED(it->second.overlay->rtvs->GetDevice(IID_PPV_ARGS(&nat))) && nat == target;
+            release(nat);
+        }
+    }
+    if (!ok && owner->GetDeviceRemovedReason() == S_OK && target->GetDeviceRemovedReason() == S_OK) {
+        const LUID la = owner->GetAdapterLuid(), lb = target->GetAdapterLuid();
+        if (la.LowPart == lb.LowPart && la.HighPart == lb.HighPart) {
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 1;
+            ID3D12DescriptorHeap* heap = nullptr;
+            if (SUCCEEDED(owner->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
+                ID3D12Device* nat = nullptr;
+                ok = SUCCEEDED(heap->GetDevice(IID_PPV_ARGS(&nat))) && nat == target;
+                release(nat);
+                heap->Release();
+            }
+        }
+    }
+    owner->Release();
+    return ok;
+}
+
+// The swap chain's device as interface T, checked: what GetDevice hands back answers QueryInterface for T itself (a
+// wrapper that ignores the asked IID and hands out another interface is not taken for it). AddRef'd; null otherwise.
+template <class T>
+T* swapchain_get_device_checked(IDXGISwapChain* sc) {
+    if (!sc) return nullptr;
+    T* raw = nullptr;
+    if (FAILED(sc->GetDevice(IID_PPV_ARGS(&raw))) || !raw) return nullptr;
+    IUnknown* const unk = static_cast<IUnknown*>(raw);
+    T* verified = nullptr;
+    if (FAILED(unk->QueryInterface(IID_PPV_ARGS(&verified))) || !verified) {
+        if (verified) verified->Release();
+        verified = nullptr;
+    }
+    unk->Release();
+    return verified;
+}
+// Whether a and b are one COM object (the same IUnknown).
+bool same_com_object(IUnknown* a, IUnknown* b) {
+    if (a == b) return a != nullptr;
+    if (!a || !b) return false;
+    IUnknown* ua = nullptr;
+    IUnknown* ub = nullptr;
+    const bool ok = SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ua))) &&
+                    SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ub))) &&
+                    ua && ua == ub;
+    if (ua) ua->Release();
+    if (ub) ub->Release();
+    return ok;
 }
 
 // The menu over this swap chain's back buffer, before its Present. Never throws.
@@ -1852,7 +1939,7 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
     const auto said = [sc, known](const char* api) {
         DXGI_SWAP_CHAIN_DESC desc{};
         sc->GetDesc(&desc);
-        say(std::string("drawn over ") + (known ? "the game's own " : "a ") + api + " swap chain, " + std::to_string(desc.BufferDesc.Width) + "x" +
+        say(std::string("ready to draw over ") + (known ? "the game's own " : "a ") + api + " swap chain, " + std::to_string(desc.BufferDesc.Width) + "x" +
             std::to_string(desc.BufferDesc.Height) + ", DXGI format " + std::to_string(int(desc.BufferDesc.Format)) +
             ": " + encoding_of(sc, desc.BufferDesc.Format).name);
     };
@@ -1870,22 +1957,29 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
                 if (FAILED(known->QueryInterface(IID_PPV_ARGS(&q12)))) q12 = nullptr;
             }
             if (!d11 && !q12) { t_inside = false; return; }
-        } else if (FAILED(sc->GetDevice(IID_PPV_ARGS(&d11))) || !d11) {
-            release(d11);
-            if ((FAILED(sc->GetDevice(IID_PPV_ARGS(&q12))) || !q12) && SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d12dev))) &&
-                d12dev) {
-                release(q12);
+        } else if (!(d11 = swapchain_get_device_checked<ID3D11Device>(sc))) {
+            if (!(q12 = swapchain_get_device_checked<ID3D12CommandQueue>(sc)) &&
+                (d12dev = swapchain_get_device_checked<ID3D12Device>(sc))) {
                 // the queue it was made with (frame generation's presenting thread may execute nothing), else the
                 // direct queue this thread executed on last
-                if ((q12 = created_queue(sc))) {
-                    ID3D12Device* owner = nullptr;
-                    if (FAILED(q12->GetDevice(IID_PPV_ARGS(&owner))) || owner != d12dev) release(q12);
-                    release(owner);
-                }
-                if (ID3D12CommandQueue* last = q12 ? nullptr : last_direct_queue()) {
-                    ID3D12Device* owner = nullptr;
-                    if (SUCCEEDED(last->GetDevice(IID_PPV_ARGS(&owner))) && owner == d12dev) { q12 = last; q12->AddRef(); }
-                    release(owner);
+                if ((q12 = created_queue(sc)) && !queue_on_device(q12, d12dev, menu_here)) release(q12);
+                if (ID3D12CommandQueue* last = q12 ? nullptr : last_direct_queue())
+                    if (queue_on_device(last, d12dev, menu_here)) { q12 = last; q12->AddRef(); }
+                if (!q12) {   // a queue a swap chain for this window was made with - only when exactly one is this device's
+                    DXGI_SWAP_CHAIN_DESC wd{};
+                    if (SUCCEEDED(sc->GetDesc(&wd)) && wd.OutputWindow) {
+                        const auto cands = created_queues_for_window(wd.OutputWindow);
+                        ID3D12CommandQueue* unique = nullptr;
+                        bool ambiguous = false;
+                        for (ID3D12CommandQueue* c : cands) {
+                            if (queue_on_device(c, d12dev, menu_here)) {
+                                if (!unique) unique = c;
+                                else ambiguous = true;
+                            }
+                        }
+                        if (unique && !ambiguous) { q12 = unique; q12->AddRef(); }
+                        for (ID3D12CommandQueue* c : cands) c->Release();
+                    }
                 }
                 release(d12dev);
                 if (!q12) {   // no frame executed on this thread yet: next Present
@@ -2087,7 +2181,7 @@ void install_now() {
     std::string list;
     for (const auto& a : apis) list += (list.empty() ? "" : ", ") + a;
     if (!targets[0].used) { say("Present was not hooked; no menu"); return; }
-    say("End opens the menu (DXGI's Present hooked; probed with " + list + " swap chains)");
+    say("DXGI Present hooks installed ([NRControl] MenuKey defaults to End; probed with " + list + " swap chains)");
     nr::pe::control::start_input();   // its keys from now on, not from NR's first evaluate
 }
 
@@ -2114,6 +2208,15 @@ const VkPresentInfoKHR* vulkan_present(VkInstance instance, VkPhysicalDevice phy
     static thread_local VkPresentInfoKHR result;
     if (!info || info->swapchainCount != 1 || !info->pImageIndices || info->pImageIndices[0] >= images.size()) return nullptr;
     auto& o = g_vulkan[sc];
+    // a present that waits on the menu's own semaphore is the one the menu has just drawn on (a second call down the
+    // same present): not drawn again
+    if (o && info->pWaitSemaphores) {
+        for (uint32_t wi = 0; wi < info->waitSemaphoreCount; ++wi) {
+            const VkSemaphore ws = info->pWaitSemaphores[wi];
+            for (const auto& s : o->submits)
+                if (s.done && s.done == ws) return nullptr;
+        }
+    }
     bool submitted_frame = false;
     try {
         nr::pe::control::start_input();
@@ -2227,18 +2330,21 @@ void on_d3d12_shown(D3D12ShownHook hook) { g_d3d12_shown.store(hook); }
 void note_swapchain_queue(IDXGISwapChain* swap_chain, ID3D12CommandQueue* queue) {
     if (!swap_chain || !queue) return;
     {   // where DXGI hands out the swap chain's queue (Windows' own DXGI) no record is needed
-        ID3D12CommandQueue* own = nullptr;
-        const bool handed = SUCCEEDED(swap_chain->GetDevice(IID_PPV_ARGS(&own))) && own;
+        ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(swap_chain);
+        const bool handed = own && same_com_object(own, queue);
         release(own);
         if (handed) return;
     }
+    HWND hwnd = nullptr;
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (SUCCEEDED(swap_chain->GetDesc(&sd))) hwnd = sd.OutputWindow;
     std::lock_guard<std::mutex> g(g_created_mutex);
     for (auto it = g_created.begin(); it != g_created.end();)
         if (it->sc == swap_chain || queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); }
         else ++it;
     while (g_created.size() >= kCreatedKept) { g_created.front().queue->Release(); g_created.erase(g_created.begin()); }
     queue->AddRef();
-    g_created.push_back({swap_chain, queue});
+    g_created.push_back({swap_chain, hwnd, queue});
 }
 void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame) {
     if (!swap_chain || !device) return;

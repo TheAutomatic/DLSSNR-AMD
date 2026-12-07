@@ -164,7 +164,8 @@ Transfer transfer_mode(VkFormat format) {
         case VK_FORMAT_R32G32B32A32_SFLOAT: return Transfer::Identical;
         // Only an *_SRGB frame needs the private UNORM image: a UNORM frame's own
         // blit is the same UNORM <-> float conversion, without the two copies.
-        case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: return Transfer::Encoded;
+        case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+            return Transfer::Encoded;
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM:
         case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
@@ -211,6 +212,7 @@ VkFormat encoded_format(VkFormat format) {
     switch(format) {
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
         case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         default: return format;
     }
 }
@@ -1387,7 +1389,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     const VkFormat unorm = encoded_format(config.colour_format);
     impl_->transfer = transfer;
     impl_->round_u8 = config.colour_format == VK_FORMAT_R8G8B8A8_UNORM || config.colour_format == VK_FORMAT_R8G8B8A8_SRGB ||
-                      config.colour_format == VK_FORMAT_B8G8R8A8_UNORM || config.colour_format == VK_FORMAT_B8G8R8A8_SRGB;
+                      config.colour_format == VK_FORMAT_B8G8R8A8_UNORM || config.colour_format == VK_FORMAT_B8G8R8A8_SRGB ||
+                      config.colour_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 || config.colour_format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
     impl_->colour_format = config.colour_format;
     const auto root = std::filesystem::canonical(config.root);
     // An installed copy keeps everything it loads in dlssnr-amd/ beside the DLL:
@@ -1780,7 +1783,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         // format (NR_OUT0_NOFORMAT), which Vulkan 1.3 allows for a format with
         // STORAGE_WRITE_WITHOUT_FORMAT.
         const bool store_matches_blit = impl_->round_u8 || config.colour_format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-            config.colour_format == VK_FORMAT_R16G16B16A16_UNORM || config.colour_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+            config.colour_format == VK_FORMAT_R16G16B16A16_UNORM || config.colour_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+            config.colour_format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
         VkFormatProperties3 f3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
         VkFormatProperties2 f2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &f3};
         vkGetPhysicalDeviceFormatProperties2(host.physical, unorm, &f2);

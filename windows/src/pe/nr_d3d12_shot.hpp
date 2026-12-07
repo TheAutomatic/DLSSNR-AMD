@@ -4,7 +4,7 @@
 //   - the Present layers (nr_asi_main.cpp PresentShot): our own list, signalled on our own fence;
 //   - the D3D12 passthrough (nr_d3d12_passthrough_backend.cpp): the game's list, finished when its recording ticket is.
 // A buffer the GPU may still write is never released here: that is the caller's decision.
-#include "nr_pe_interop.hpp"   // vulkan_format_of
+#include "nr_pe_interop.hpp"   // vulkan_colour_format_of
 #include "nr_screenshot.hpp"
 #include <windows.h>
 #include <d3d12.h>
@@ -23,7 +23,7 @@ struct Readback {
     // `desc`: the source texture's description with Width / Height set to the region read (from texel 0, 0). False:
     // the request has already ended (fail / abandon) with its reason.
     bool prepare(ID3D12Device* device, D3D12_RESOURCE_DESC desc) {
-        if (!nr::pe::screenshot::readable(nr::pe::vulkan_format_of(desc.Format))) {
+        if (!nr::pe::screenshot::readable(nr::pe::vulkan_colour_format_of(desc.Format))) {
             nr::pe::screenshot::fail("unsupported_present", "the frame's format cannot be read back");
             return false;
         }
@@ -88,7 +88,7 @@ struct Readback {
         if (FAILED(rb[1]->Map(0, &all, &m[1]))) { rb[0]->Unmap(0, nullptr); return false; }
         nr::pe::screenshot::Pair pair;
         pair.width = w; pair.height = h; pair.row_pitch = fp.Footprint.RowPitch;
-        pair.format = nr::pe::vulkan_format_of(format);
+        pair.format = nr::pe::vulkan_colour_format_of(format);
         pair.hdr_mode = hdr; pair.linear_unit_nits = unit_nits;
         pair.pre = m[0]; pair.post = m[1];
         pair.bytes = uint64_t(fp.Footprint.RowPitch) * h;

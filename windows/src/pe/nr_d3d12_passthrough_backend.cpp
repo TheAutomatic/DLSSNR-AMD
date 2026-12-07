@@ -14,6 +14,7 @@
 #include "nr_d3d12_passthrough_net.hpp"
 #include "nr_d3d12_outer_elf.hpp"
 #include "nr_d3d12_direct_state.hpp"
+#include "nr_pe_d3d12split.hpp"   // Streamline proxies unwrapped
 #include "nr_renodx_d3d12.hpp"   // the RenoDX stage on this route
 #include "nr_frame_reuse_d3d12.hpp"   // NRFrameReuse around it
 #include "nr_d3d12_shot.hpp"      // the NR screenshot's readback pair
@@ -1282,7 +1283,7 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
     std::unique_ptr<PendingShot> capture;
     const bool final_frame = f.renodx_present != 0 || f.renodx_finished != 0;
     if (!shot_pending() && s.nr_enabled && !nr::frame_pair::Observation::current && nr::pe::screenshot::wants_final() && final_frame && f.renodx_clean) {
-        if (nr::pe::vulkan_format_of(sf) != nr::pe::vulkan_format_of(df)) {
+        if (nr::pe::vulkan_colour_format_of(sf) != nr::pe::vulkan_colour_format_of(df)) {
             nr::pe::screenshot::fail("unsupported_present", "the frame's input and output formats differ");
         } else if (!g.booking) {
             nr::pe::screenshot::fail("unsupported_present", "the frame's command list cannot be followed to its end");
@@ -1360,7 +1361,7 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
         // the upscaler its format, HDR flag and NRSourceEncoding; the Vulkan session's rule)
         reuse = reuse_stage(e, f.device, s, rf, sf, df, w, h, neutral,
                             f.renodx_present ? f.renodx_present == 3
-                                             : nr::renodx::frame_units(s, nr::pe::vulkan_format_of(sf), f.renodx_hdr_flag).mode == 1u,
+                                             : nr::renodx::frame_units(s, nr::pe::vulkan_colour_format_of(sf), f.renodx_hdr_flag).mode == 1u,
                             blocked);
     } else {   // switched off (NR Control, live): the stage and its memory go; on again starts afresh
         if (e.reuse) {
@@ -1558,13 +1559,13 @@ bool renodx_frame(const nr::dlssnr::D3d12BackendFrame& f, D3D12_RESOURCE_STATES 
             // codes. OptiScaler's finished picture is the back buffer: a float format is scRGB, 10 bits PQ when judged HDR.
             const bool pq = sf == DXGI_FORMAT_R10G10B10A2_UNORM;
             const bool linear = sf == DXGI_FORMAT_R16G16B16A16_FLOAT || sf == DXGI_FORMAT_R32G32B32A32_FLOAT ||
-                                sf == DXGI_FORMAT_R11G11B10_FLOAT;
+                                sf == DXGI_FORMAT_R11G11B10_FLOAT || sf == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
             capture->hdr = f.renodx_present ? uint8_t(f.renodx_present == 2 ? 2 : f.renodx_present == 3 ? 1 : 0)
                                             : uint8_t(linear ? 1 : pq && f.renodx_hdr_flag ? 2 : 0);
             capture->meta = std::string("path=") + (f.renodx_present ? "present" : "optiscaler-finished-picture") +
                             "\ncomparison=final-picture-before-after-nr\nroute=d3d12-passthrough\nstack=" +
                             std::to_string(passes) + "\nwidth=" + std::to_string(w) + "\nheight=" + std::to_string(h) +
-                            "\nsource_format=" + std::to_string(int(nr::pe::vulkan_format_of(sf))) +
+                            "\nsource_format=" + std::to_string(int(nr::pe::vulkan_colour_format_of(sf))) +
                             "\nhdr_mode=" + std::to_string(capture->hdr) + "\n";
             capture->deliver = true;
             nr::pe::screenshot::recorded();
@@ -1630,6 +1631,11 @@ void release_renodx_feature_internal(uint64_t feature, bool clear_latch) {
 }  // namespace
 
 bool ensure_backend(ID3D12Device* device, std::string* why) {
+    device = nr::pe::split::unwrap_d3d12_object(device);
+    if (!device) {
+        if (why) *why = "no D3D12 device";
+        return false;
+    }
     if (g.device != device) {
         drop_device();
         device->AddRef();
@@ -1667,7 +1673,9 @@ bool wilsjo2_ready(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, uint32_
     if (!enabled()) { y = "the D3D12 passthrough is off (dlssnr-amd.ini [D3D12Passthrough] Enabled = 0)"; return false; }
     if (!device || !cmd) { y = "no device or command list"; return false; }
     // Canary runs before installing Direct state hooks, so unsupported adapters or failed canaries never leave hooks behind.
-    on_device(device);   // the canary, once
+    ID3D12Device* const real_dev = nr::pe::split::unwrap_d3d12_object(device);
+    if (!real_dev) { y = "no device or command list"; return false; }
+    on_device(real_dev);   // the canary, once
     const Canary c = canary();
     if (c != Canary::kHit) {
         if (building && (c == Canary::kNotRun || c == Canary::kRunning)) *building = true;
@@ -1677,14 +1685,14 @@ bool wilsjo2_ready(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, uint32_
     }
     // A list state not known yet (the hooks came after its Reset) waits rather than falling back to the bridge.
     bool wait_reset = false;
-    if (!nr::pe::d3d12_direct::ready(device, cmd, &y, &wait_reset)) {
+    if (!nr::pe::d3d12_direct::ready(real_dev, cmd, &y, &wait_reset)) {
         if (building && wait_reset) *building = true;
         else maybe_evict_idle_backend();
         y = "the command list's state is not known (" + y + ")";
         return false;
     }
-    if (!ensure_backend(device, &y)) { maybe_evict_idle_backend(); return false; }
-    if (!g.current_network()->ready(device, w, h, &y)) {
+    if (!ensure_backend(real_dev, &y)) { maybe_evict_idle_backend(); return false; }
+    if (!g.current_network()->ready(real_dev, w, h, &y)) {
         const bool is_building = g.current_network()->building();
         if (building) *building = is_building;
         if (!is_building) maybe_evict_idle_backend();
@@ -1709,13 +1717,18 @@ bool copy_depth_r32(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12
                     ID3D12Resource* dst, std::string* why) {
     if (!enabled()) { if (why) *why = "the D3D12 passthrough is off"; return false; }
     if (!device || !cmd || !src || !dst) { if (why) *why = "depth copy: missing device, list, or texture"; return false; }
-    on_device(device);
+    ID3D12Device* const real_dev = nr::pe::split::unwrap_d3d12_object(device);
+    ID3D12GraphicsCommandList* const real_cmd = nr::pe::split::unwrap_d3d12_object(cmd);
+    if (!real_dev || !real_cmd) { if (why) *why = "depth copy: missing device, list, or texture"; return false; }
+    on_device(real_dev);
     const Canary c = canary();
     if (c != Canary::kHit) {
         if (why) *why = std::string("canary ") + (c == Canary::kFail ? status().canary : canary_name(c));
         return false;
     }
-    if (!nr::pe::d3d12_direct::ready(device, cmd, why)) return false;
+    if (!nr::pe::d3d12_direct::ready(real_dev, cmd, why)) return false;
+    device = real_dev;
+    cmd = real_cmd;
     if (!ensure_backend(device, why)) return false;
     if (!g.outer_rs || !g.k_copy_depth_r32.pso) {
         if (why) *why = "copy_depth_r32 outer kernel is not built";
@@ -1765,8 +1778,14 @@ bool copy_depth_r32(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12
     return true;
 }
 
-bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& f) {
-    if (!f.device || !f.cmd || !f.color || !f.output) return false;
+bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& raw_f) {
+    if (!raw_f.device || !raw_f.cmd || !raw_f.color || !raw_f.output) return false;
+    nr::dlssnr::D3d12BackendFrame f = raw_f;
+    f.device = nr::pe::split::unwrap_d3d12_object(raw_f.device);
+    f.cmd = nr::pe::split::unwrap_d3d12_object(raw_f.cmd);
+    if (f.split_tail)
+        f.split_tail = nr::pe::split::unwrap_d3d12_object(static_cast<ID3D12GraphicsCommandList*>(f.split_tail));
+    if (!f.device || !f.cmd) return false;
     note_layer(f.layer);   // (which layers run here: frame reuse's even frames need one)
     const auto color_state = static_cast<D3D12_RESOURCE_STATES>(f.color_state);
     const auto output_state = static_cast<D3D12_RESOURCE_STATES>(f.output_state);
@@ -1821,7 +1840,7 @@ bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& f) {
         return fallback(std::string("canary ") + (c == Canary::kFail ? status().canary : canary_name(c)));
     }
     bool wait_reset = false;
-    if (!nr::pe::d3d12_direct::ready(f.device, f.cmd, &why, &wait_reset)) {
+    if (!nr::pe::d3d12_direct::ready(f.device, raw_f.cmd, &why, &wait_reset)) {
         if (f.waiting && wait_reset) return wait("the command list's state is not known (" + why + ")");
         return fail_fallback("the command list's state is not known (" + why + ")");
     }
@@ -2310,8 +2329,15 @@ void submit_pending(ID3D12CommandQueue* queue) {
         if (g.pending_tails.empty() || !queue) return;
         lists.swap(g.pending_tails);
     }
-    std::vector<ID3D12CommandList*> v(lists.begin(), lists.end());
-    queue->ExecuteCommandLists(UINT(v.size()), v.data());
+    ID3D12CommandQueue* real_q = nr::pe::split::unwrap_d3d12_object(queue);
+    if (!real_q) {
+        for (auto* l : lists) l->Release();
+        return;
+    }
+    std::vector<ID3D12CommandList*> v(lists.size());
+    for (size_t i = 0; i < lists.size(); ++i)
+        v[i] = nr::pe::split::unwrap_d3d12_object(static_cast<ID3D12CommandList*>(lists[i]));
+    real_q->ExecuteCommandLists(UINT(v.size()), v.data());
     for (auto* l : lists) l->Release();
 }
 

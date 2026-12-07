@@ -12,6 +12,7 @@
 #include "nr_d3d12_direct_state.hpp"
 #include "nr_d3d12_passthrough.hpp"
 #include "nr_d3d12_passthrough_backend.hpp"
+#include "nr_pe_d3d12split.hpp"
 #include "nr_frame_reuse_d3d12.hpp"
 
 #include "nr_frame_pair.hpp"
@@ -224,6 +225,8 @@ void sweep_retired_stages() {
 // Ready on `device`: the stage; else null and why (making them is started on the first call).
 w2::Stage* programs(ID3D12Device* device, std::string* why, bool* building = nullptr) {
     if (building) *building = false;
+    device = nr::pe::split::unwrap_d3d12_object(device);
+    if (!device) { if (why) *why = "no D3D12 device"; return nullptr; }
     std::lock_guard<std::mutex> l(g_programs.m);
     if (g_programs.state == 2 && g_programs.device == device) return g_programs.stage.get();
     if (g_programs.state == 3 && g_programs.device == device) { *why = "its D3D12 programs: " + g_programs.why; return nullptr; }
@@ -279,6 +282,8 @@ w2::Stage* programs(ID3D12Device* device, std::string* why, bool* building = nul
 }
 // Standalone Present/utility callers wait briefly if the background loader just started so frame 1 stays on Direct.
 w2::Stage* programs_wait(ID3D12Device* device, std::string* why) {
+    device = nr::pe::split::unwrap_d3d12_object(device);
+    if (!device) { if (why) *why = "no D3D12 device"; return nullptr; }
     if (w2::Stage* st = programs(device, why)) return st;
     std::unique_lock<std::mutex> l(g_programs.m);
     g_programs.cv.wait_for(l, std::chrono::milliseconds(250), [&] {
@@ -979,6 +984,16 @@ bool run_bridged(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Ow
 }  // namespace
 
 namespace {
+// Whether the device can store to format `f` through a typed UAV (R9G9B9E5 and others cannot everywhere).
+bool typed_uav_store(ID3D12Device* device, DXGI_FORMAT f) {
+    if (!device || f == DXGI_FORMAT_UNKNOWN) return false;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+    fs.Format = f;
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs))) return false;
+    return (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
+           (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+}
+
 // ---- the D3D12 passthrough: the flow in the game's list, its programs D3D12 compute, its network the D3D12 passthrough's ----
 // Whether this run takes it: "" yes; else why not (the run takes the bridge). Decided before anything
 // of the run is recorded, so a frame's NR runs once, on one route.
@@ -1002,7 +1017,8 @@ std::string native_refusal(ID3D12GraphicsCommandList* cmd, ID3D12Device* device,
     for (auto [r, what] : {std::pair<ID3D12Resource*, const char*>{target, "frame"}, {f.depth, "depth"}, {f.motion, "motion"}})
         if (std::string y = readable(r, what); !y.empty()) return y;
     const D3D12_RESOURCE_DESC td = target->GetDesc();
-    if (!(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || native::uav_format(td.Format) == DXGI_FORMAT_UNKNOWN)
+    const DXGI_FORMAT uf = native::uav_format(td.Format);
+    if (!(td.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || !typed_uav_store(device, uf))
         return "the frame cannot be written by a compute shader (no UAV)";
     if (f.exposure) {
         const D3D12_RESOURCE_DESC ed = f.exposure->GetDesc();
@@ -1126,11 +1142,13 @@ bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Ow
     o.capture_layer = false;
     if (in_session && !nstage) return run_in_session(cmd, device, o, f, s, target, w, h, before_upscale);   // (vkd3d-proton)
     if (o.session) { nr::dlssnr::release_d3d12(o.session); o.session = nullptr; }
-    if (reuse && nstage) return run_native_reuse(cmd, device, o, f, s, target, w, h, before_upscale, nstage, nimpl);
+    ID3D12GraphicsCommandList* const native_cmd = nstage ? nr::pe::split::unwrap_d3d12_object(cmd) : cmd;
+    ID3D12Device* const native_dev = nstage ? nr::pe::split::unwrap_d3d12_object(device) : device;
+    if (reuse && nstage) return run_native_reuse(native_cmd, native_dev, o, f, s, target, w, h, before_upscale, nstage, nimpl);
     if (o.reuse12) o.reuse12.reset();   // (switched off: its images retire through the watermark)
     if (o.at_present) nr::pe::Session::note_frames_delayed(0);   // (this Present's frames on time)
     FlowExtras x;
-    return run_flow(cmd, device, o, f, s, target, w, h, before_upscale, nstage, nimpl, x);
+    return run_flow(native_cmd, native_dev, o, f, s, target, w, h, before_upscale, nstage, nimpl, x);
 }
 
 // The flow here on `target` (in place, UNORDERED_ACCESS), on the bridge's vkd3d-proton or the D3D12 passthrough (`nstage`).
@@ -1605,6 +1623,9 @@ std::optional<bool> run_direct_utility(
     if (is_vkd3d_device(device)) return std::nullopt;
     std::string why;
     if (!nr::pe::d3d12_direct::ready(device, cmd, &why)) return std::nullopt;
+    device = nr::pe::split::unwrap_d3d12_object(device);
+    cmd = nr::pe::split::unwrap_d3d12_object(cmd);
+    if (!device || !cmd) return std::nullopt;
     w2::Stage* st = native::programs_wait(device, &why);
     native::Stage12* impl = st ? native::programs_impl() : nullptr;
     if (!st || !impl) return std::nullopt;
@@ -1646,18 +1667,18 @@ bool direct_srv_ok(ID3D12Resource* r) {
            native::srv_format(d.Format) != DXGI_FORMAT_UNKNOWN;
 }
 
-bool direct_uav_ok(ID3D12Resource* r) {
+bool direct_uav_ok(ID3D12Device* device, ID3D12Resource* r) {
     if (!r) return false;
     const D3D12_RESOURCE_DESC d = r->GetDesc();
     return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 &&
            (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
-           native::uav_format(d.Format) != DXGI_FORMAT_UNKNOWN;
+           typed_uav_store(device, native::uav_format(d.Format));
 }
 }  // namespace
 
 bool wilsjo2_convert(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* source,
                      ID3D12Resource* original, ID3D12Resource* target, uint32_t w, uint32_t h, bool to_linear, bool direct_only) {
-    if (direct_srv_ok(source) && direct_uav_ok(target) && (to_linear || direct_srv_ok(original))) {
+    if (direct_srv_ok(source) && direct_uav_ok(device, target) && (to_linear || direct_srv_ok(original))) {
         const w2::Mode mode = to_linear ? w2::kFinishedToLinear : w2::kFinishedToPq;
         if (const auto r = run_direct_utility(
                 cmd, device, "HDR10 conversion", {mode},
@@ -1713,7 +1734,7 @@ bool hudfix_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const Hu
                   uint32_t source, bool show_mask) {
     ID3D12Resource* alpha_res = r.alpha ? r.alpha : r.back;
     ID3D12Resource* ref_res = r.hudless ? r.hudless : r.back;
-    if (direct_srv_ok(r.back) && direct_uav_ok(r.frame) && direct_uav_ok(r.stats) && direct_srv_ok(alpha_res) &&
+    if (direct_srv_ok(r.back) && direct_uav_ok(device, r.frame) && direct_uav_ok(device, r.stats) && direct_srv_ok(alpha_res) &&
         direct_srv_ok(ref_res)) {
         const std::vector<w2::Mode> run_modes = (source == 2 || source == 5)
             ? std::vector<w2::Mode>{w2::kHudClear, w2::kHudCount, w2::kHudCompose}
@@ -1795,7 +1816,7 @@ bool hudfix_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const Hu
 
 bool hudfix_select_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* frame,
                          ID3D12Resource* hudless, ID3D12Resource* stats, ID3D12Resource* out, uint32_t w, uint32_t h) {
-    if (direct_srv_ok(frame) && direct_srv_ok(hudless) && direct_uav_ok(stats) && direct_uav_ok(out)) {
+    if (direct_srv_ok(frame) && direct_srv_ok(hudless) && direct_uav_ok(device, stats) && direct_uav_ok(device, out)) {
         if (const auto res = run_direct_utility(
                 cmd, device, "HUD FIX select", {w2::kHudClear, w2::kHudCount, w2::kHudCompose},
                 {{frame, kUav}, {hudless, kUav}, {stats, kUav}, {out, kUav}},
@@ -1868,7 +1889,7 @@ bool wilsjo2_fg_delta(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D
                       ID3D12Resource* after, ID3D12Resource* zero, ID3D12Resource* stats, ID3D12Resource* out, uint32_t w,
                       uint32_t h) {
     if (direct_srv_ok(hudless) && direct_srv_ok(before) && direct_srv_ok(after) && direct_srv_ok(zero) &&
-        direct_uav_ok(out) && direct_uav_ok(stats)) {
+        direct_uav_ok(device, out) && direct_uav_ok(device, stats)) {
         if (const auto res = run_direct_utility(
                 cmd, device, "FG HUD-less delta", {w2::kHudCompose},
                 {{hudless, kUav}, {before, kUav}, {after, kUav}, {zero, kUav}, {out, kUav}, {stats, kUav}},
@@ -1928,7 +1949,7 @@ bool wilsjo2_fg_delta(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D
 bool wilsjo2_inspect(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* before, ID3D12Resource* after,
                      ID3D12Resource* target, uint32_t w, uint32_t h, uint32_t compare, float split, float zoom, bool swap,
                      bool apply_model) {
-    if (direct_srv_ok(before) && direct_srv_ok(after) && direct_uav_ok(target)) {
+    if (direct_srv_ok(before) && direct_srv_ok(after) && direct_uav_ok(device, target)) {
         if (const auto res = run_direct_utility(
                 cmd, device, "NR comparison", {w2::kInspect},
                 {{before, kSrv}, {after, kSrv}, {target, kUav}},

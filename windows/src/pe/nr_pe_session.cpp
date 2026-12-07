@@ -6048,7 +6048,8 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
                             colour.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
             const bool linear = colour.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
                                 colour.format == VK_FORMAT_R32G32B32A32_SFLOAT ||
-                                colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+                                colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                                colour.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
             capture->pair.hdr_mode = rf.present ? (rf.present == 2 ? 2 : rf.present == 3 ? 1 : 0)
                                                 : linear ? 1 : pq && rf.hdr_flag ? 2 : 0;
             capture->pair.linear_unit_nits = 80.0f;

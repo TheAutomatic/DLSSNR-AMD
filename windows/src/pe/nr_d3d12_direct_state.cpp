@@ -726,24 +726,26 @@ void STDMETHODCALLTYPE hk_queue_execute(ID3D12CommandQueue* q, UINT n, ID3D12Com
 }
 
 bool restore_direct_state(ID3D12GraphicsCommandList* cmd) {
-    const DirectListState* s = direct_state_of(cmd);
+    ID3D12GraphicsCommandList* const real_cmd = nr::pe::split::unwrap_d3d12_object(cmd);
+    if (!real_cmd) return false;
+    const DirectListState* s = direct_state_of(real_cmd);
     if (!s || !s->valid || s->unknown_flags != 0) return false;
 
     ++t_in_direct_record;
     t_in_direct_restore = true;
     const DirectRootArgs& r = s->compute_root;
     if (r.rs_set && r.rs) {
-        cmd->SetComputeRootSignature(r.rs);
+        real_cmd->SetComputeRootSignature(r.rs);
         for (UINT i = 0; i < 64; ++i) {
             if (r.mask & (1ull << i)) {
                 switch (r.kind[i]) {
                 case 1:
                     g_host_table_replays.fetch_add(1, std::memory_order_relaxed);
-                    cmd->SetComputeRootDescriptorTable(i, {r.value[i]});
+                    real_cmd->SetComputeRootDescriptorTable(i, {r.value[i]});
                     break;
-                case 2: cmd->SetComputeRootConstantBufferView(i, r.value[i]); break;
-                case 3: cmd->SetComputeRootShaderResourceView(i, r.value[i]); break;
-                case 4: cmd->SetComputeRootUnorderedAccessView(i, r.value[i]); break;
+                case 2: real_cmd->SetComputeRootConstantBufferView(i, r.value[i]); break;
+                case 3: real_cmd->SetComputeRootShaderResourceView(i, r.value[i]); break;
+                case 4: real_cmd->SetComputeRootUnorderedAccessView(i, r.value[i]); break;
                 default: break;
                 }
             }
@@ -753,7 +755,7 @@ bool restore_direct_state(ID3D12GraphicsCommandList* cmd) {
                     const UINT start = UINT(__builtin_ctzll(dm));
                     UINT count = 0;
                     while (start + count < 64 && (dm & (1ull << (start + count)))) ++count;
-                    cmd->SetComputeRoot32BitConstants(i, count, &(*r.const_vals[i])[start], start);
+                    real_cmd->SetComputeRoot32BitConstants(i, count, &(*r.const_vals[i])[start], start);
                     const uint64_t run = (count == 64) ? ~0ull : ((1ull << count) - 1ull);
                     dm &= ~(run << start);
                 }
@@ -762,12 +764,12 @@ bool restore_direct_state(ID3D12GraphicsCommandList* cmd) {
     }
     if (s->so_last && s->so_set && s->state_object) {
         ID3D12GraphicsCommandList* cl4 = nullptr;
-        if (SUCCEEDED(cmd->QueryInterface(kIID_List4, reinterpret_cast<void**>(&cl4))) && cl4) {
+        if (SUCCEEDED(real_cmd->QueryInterface(kIID_List4, reinterpret_cast<void**>(&cl4))) && cl4) {
             reinterpret_cast<PFN_CL_SetPso1>((*reinterpret_cast<void***>(cl4))[75])(cl4, s->state_object);
             cl4->Release();
         }
     } else if (s->pso_set && s->pso) {
-        cmd->SetPipelineState(s->pso);
+        real_cmd->SetPipelineState(s->pso);
     }
     t_in_direct_restore = false;
     --t_in_direct_record;
@@ -806,7 +808,7 @@ bool install_core_method(void* obj, unsigned slot, Fn detour, Fn* real, const ch
 template <class Fn>
 bool install_list_method(void** clvt, unsigned slot, Fn detour, Fn* real, const char* name,
                          std::vector<std::function<void()>>& undo, std::string* why) {
-    return install_core_method_fn(nr::pe::split::orig_list_method(clvt, slot), detour, real, name, undo, why);
+    return install_core_method_fn(nr::pe::split::unwrap_peer_list_method(clvt, slot), detour, real, name, undo, why);
 }
 
 }  // namespace
@@ -821,6 +823,8 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
         if (why) *why = "direct state hooks: null device";
         return false;
     }
+    dev = nr::pe::split::unwrap_d3d12_object(dev);
+    cl = nr::pe::split::unwrap_d3d12_object(cl);
     if (g_failed_device.load(std::memory_order_acquire) == dev) {
         if (why) *why = "direct state hooks previously failed on this device";
         return false;
@@ -859,8 +863,8 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
     void** clvt = *reinterpret_cast<void***>(cl);
     void** qvt = *reinterpret_cast<void***>(temp_q);
     void** dvt = *reinterpret_cast<void***>(dev);
-    void* close_fn = nr::pe::split::orig_list_method(clvt, 9);
-    void* reset_fn = nr::pe::split::orig_list_method(clvt, 10);
+    void* close_fn = nr::pe::split::unwrap_peer_list_method(clvt, 9);
+    void* reset_fn = nr::pe::split::unwrap_peer_list_method(clvt, 10);
 
     bool ok = true;
     ok = ok && install_core_method_fn(cavt[8], &hk_ca_reset, &real_ca_reset, "Allocator::Reset", undo, why);
@@ -889,7 +893,7 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
     ok = ok && install_list_method(clvt, 39, &hk_cl_set_compute_srv, &real_cl_set_compute_srv, "SetComputeRootShaderResourceView", undo, why);
     ok = ok && install_list_method(clvt, 41, &hk_cl_set_compute_uav, &real_cl_set_compute_uav, "SetComputeRootUnorderedAccessView", undo, why);
     ok = ok && install_list_method(clvt, 59, &hk_cl_exec_indirect, &real_cl_exec_indirect, "ExecuteIndirect", undo, why);
-    void* cl_rel_fn = nr::pe::split::orig_list_method(clvt, 2);
+    void* cl_rel_fn = nr::pe::split::unwrap_peer_list_method(clvt, 2);
     if (ok && cl_rel_fn != g_hooked_ca_release_fn) {
         ok = install_core_method_fn(cl_rel_fn, &hk_cl_release, &real_cl_release, "CommandList::Release", undo, why);
         if (ok) g_hooked_cl_release_fn = cl_rel_fn;
@@ -898,7 +902,7 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
     ID3D12GraphicsCommandList* cl4 = nullptr;
     if (ok && SUCCEEDED(cl->QueryInterface(kIID_List4, reinterpret_cast<void**>(&cl4))) && cl4) {
         void** vt4 = *reinterpret_cast<void***>(cl4);
-        ok = install_core_method_fn(nr::pe::split::orig_list_method(vt4, 75), &hk_cl_set_pso1, &real_cl_set_pso1, "SetPipelineState1", undo, why);
+        ok = install_core_method_fn(nr::pe::split::unwrap_peer_list_method(vt4, 75), &hk_cl_set_pso1, &real_cl_set_pso1, "SetPipelineState1", undo, why);
         cl4->Release();
     }
 
@@ -910,7 +914,7 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
         dev4->Release();
     }
 
-    ok = ok && install_core_method_fn(nr::pe::split::orig_queue_execute(qvt), &hk_queue_execute, &real_queue_execute, "ExecuteCommandLists", undo, why);
+    ok = ok && install_core_method_fn(nr::pe::split::unwrap_peer_queue_execute(qvt), &hk_queue_execute, &real_queue_execute, "ExecuteCommandLists", undo, why);
     if (ok && qvt[2] != g_hooked_ca_release_fn && qvt[2] != g_hooked_cl_release_fn) {
         ok = install_core_method_fn(qvt[2], &hk_queue_release, &real_queue_release, "CommandQueue::Release", undo, why);
     }
@@ -955,11 +959,25 @@ void refresh_peer() {
 
 void note_command_signature(ID3D12CommandSignature* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc) {
     register_direct_cmd_sig(sig, desc);
+    ID3D12CommandSignature* const real_sig = nr::pe::split::unwrap_d3d12_object(sig);
+    if (real_sig && real_sig != sig) register_direct_cmd_sig(real_sig, desc);
 }
 
 bool ready(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string* why, bool* waiting_reset) {
     if (waiting_reset) *waiting_reset = false;
-    if (!install_hooks(dev, cl, why)) return false;
+    dev = nr::pe::split::unwrap_d3d12_object(dev);
+    ID3D12GraphicsCommandList* const real_cl = nr::pe::split::unwrap_d3d12_object(cl);
+    if (!install_hooks(dev, real_cl, why)) return false;
+    if (!cl) {
+        if (why) *why = "null command list";
+        return false;
+    }
+    bool outer_cut_active = false;
+    if (*reinterpret_cast<void***>(cl) && nr::pe::split::is_split_list(cl, &outer_cut_active) && outer_cut_active) {
+        if (why) *why = "the command list has an active bridge cut";
+        return false;
+    }
+    cl = real_cl;
     if (!cl) {
         if (why) *why = "null command list";
         return false;
@@ -973,13 +991,46 @@ bool ready(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string* why, b
     }
     // The bridge's split patches any command list class it is given, a wrapper's too (as 0.0.9: the bridge cuts such
     // lists). Direct follows a list's state through D3D12's own methods, so a split-patched class qualifies only when
-    // the Close / Reset split replaced are D3D12's; a wrapper's list goes to the bridge.
-    void* const close_fn = split_vt ? nr::pe::split::orig_list_method(vt, 9) : (vt ? vt[9] : nullptr);
-    void* const reset_fn = split_vt ? nr::pe::split::orig_list_method(vt, 10) : (vt ? vt[10] : nullptr);
-    if (!vt || ((close_fn != g_hooked_cl_close_fn || reset_fn != g_hooked_cl_reset_fn) &&
-                (!in_d3d12_core_module(close_fn) || !in_d3d12_core_module(reset_fn)))) {
+    // the Close / Reset under it are D3D12's (or ours): a Streamline proxy list is unwrapped above, a peer's vtable
+    // hooks are looked through by its CUX_OrigD3D12ListMethod export; any other wrapper's list goes to the bridge.
+    if (!vt) {
         if (why) *why = "the command list vtable is wrapped outside D3D12 module";
         return false;
+    }
+    void* close_fn = split_vt ? nr::pe::split::orig_list_method(vt, 9) : vt[9];
+    void* reset_fn = split_vt ? nr::pe::split::orig_list_method(vt, 10) : vt[10];
+    if (close_fn != g_hooked_cl_close_fn || reset_fn != g_hooked_cl_reset_fn) {
+        struct PeerVtCache {
+            void** vt = nullptr;
+            void* raw_close = nullptr;
+            void* raw_reset = nullptr;
+        };
+        thread_local PeerVtCache tl_peer[4]{};
+        thread_local unsigned tl_peer_next = 0;
+        bool cached = false;
+        for (const auto& e : tl_peer) {
+            if (e.vt == vt && e.raw_close == vt[9] && e.raw_reset == vt[10]) {
+                cached = true;
+                break;
+            }
+        }
+        if (!cached) {
+            auto core_or_hooked = [](void* c, void* r) {
+                return (c == g_hooked_cl_close_fn && r == g_hooked_cl_reset_fn) ||
+                       (in_d3d12_core_module(c) && in_d3d12_core_module(r));
+            };
+            bool ok = core_or_hooked(close_fn, reset_fn);
+            if (!ok) {
+                close_fn = nr::pe::split::unwrap_peer_list_method(vt, 9);
+                reset_fn = nr::pe::split::unwrap_peer_list_method(vt, 10);
+                ok = core_or_hooked(close_fn, reset_fn);
+            }
+            if (!ok) {
+                if (why) *why = "the command list vtable is wrapped outside D3D12 module";
+                return false;
+            }
+            tl_peer[tl_peer_next++ & 3u] = {vt, vt[9], vt[10]};
+        }
     }
     const DirectListState* s = direct_state_of(cl);
     if (!s || !s->valid) {
@@ -1019,6 +1070,7 @@ void Scope::release() {
 }
 
 nr::gpu::Ticket book(ID3D12CommandList* list) {
+    list = nr::pe::split::unwrap_d3d12_object(list);
     if (!list) return nullptr;
     DirectGlobals& d = globals();
     std::lock_guard<std::mutex> lock(d.track_mutex);
@@ -1031,6 +1083,8 @@ nr::gpu::Ticket book(ID3D12CommandList* list) {
 }
 
 void own_list_opened(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* alloc) {
+    list = nr::pe::split::unwrap_d3d12_object(list);
+    alloc = nr::pe::split::unwrap_d3d12_object(alloc);
     if (!list) return;
     seal_list_recording(list);
     note_list_alloc(list, alloc);
@@ -1052,8 +1106,17 @@ bool completed(const nr::gpu::Ticket& rec) {
 
 void note_execution(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     if (!queue || !lists || !count || !g_booked.load(std::memory_order_acquire)) return;
+    queue = nr::pe::split::unwrap_d3d12_object(queue);
+    std::vector<ID3D12CommandList*> unwrapped;
+    ID3D12CommandList* const* target_lists = lists;
+    for (UINT i = 0; i < count; ++i) {
+        ID3D12CommandList* u = nr::pe::split::unwrap_d3d12_object(lists[i]);
+        if (u != lists[i] && unwrapped.empty()) unwrapped.assign(lists, lists + count);
+        if (!unwrapped.empty()) unwrapped[i] = u;
+    }
+    if (!unwrapped.empty()) target_lists = unwrapped.data();
     std::lock_guard<std::mutex> lock(globals().track_mutex);
-    stamp_bookings_locked(queue, count, lists);
+    stamp_bookings_locked(queue, count, target_lists);
 }
 
 void begin_split_execution() { ++t_in_split_execute; }

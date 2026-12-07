@@ -52,6 +52,7 @@ uint8_t infer_hdr_mode(VkFormat f) {
         case VK_FORMAT_R16G16B16A16_SFLOAT:
         case VK_FORMAT_R32G32B32A32_SFLOAT:
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
             return 1;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
         case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
@@ -1968,7 +1969,9 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
     float t0 = 0.f, c0 = 0.f;
     m.strengths(0, &t0, &c0);
     const bool w0_format = fr.colour.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-                           (fr.colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (t0 > 0.f || c0 > 0.f));
+                           ((fr.colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                             fr.colour.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) &&
+                            (t0 > 0.f || c0 > 0.f));
     // (Preprocess's forward binds work0 as an rgba16f storage image - with Preprocess on, only an RGBA16F
     // frame with storage usage stands in for it)
     const bool w0_prep_ok = !m.prep_on || (fr.colour.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
