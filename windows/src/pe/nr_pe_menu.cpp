@@ -3,6 +3,7 @@
 #include "nr_vk_receipts.hpp"
 #include "nr_number.hpp"
 #include "nr_pe_menu.hpp"
+#include "nr_swapchain_arbiter.hpp"
 #include "nr_pe_d3d12split.hpp"
 #include "mingw_d3d12_compat.h"
 #include "nr_control_shared.hpp"
@@ -1792,6 +1793,7 @@ std::map<void*, Kept<D3D11Overlay>> g_d3d11;
 std::map<void*, Kept<D3D12Overlay>> g_d3d12;
 constexpr std::chrono::seconds kIdle{3};
 IDXGISwapChain* g_failed_for = nullptr;   // the swap chain the menu could not be drawn on (said once)
+nr::pe::SwapChainArbiter g_sc_arbiter;
 thread_local bool t_inside = false;
 
 template <class T> void let_go_idle(std::map<void*, Kept<T>>& m, std::chrono::steady_clock::time_point now) {
@@ -1916,12 +1918,15 @@ bool same_com_object(IUnknown* a, IUnknown* b) {
 // frames only where the generator made them from the back buffer at that Present; a generator that takes the game's
 // frame earlier (a game dispatching FSR frame generation itself, DLSS-G through NGX) showed it on every other frame.
 std::atomic<ULONGLONG> g_system_drawn_ms{0};   // NR Control drawn at the system's Present then
+std::atomic<bool> g_dxgi_suppressed{false};
 // `known`: the game's own swap chain's queue (D3D12) or device (D3D11), given by draw_game while the system's Present
 // has not drawn the menu for a second (it is not hooked, or sees no presents) - the menu drawn there, no hooks run;
 // null: the system's Present - the hooks run, and the menu is drawn.
 void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
-    if (!known) ++g_presents;
     if (t_inside || (flags & DXGI_PRESENT_TEST)) return;
+    if (!known && g_dxgi_suppressed.load(std::memory_order_acquire)) return;
+    if (!known && !is_primary_swapchain(sc)) return;
+    if (!known) ++g_presents;
     t_inside = true;
     // The system's Present never waits for the menu's lock: under frame generation it is called on the generator's own
     // presenting thread, while the game's thread may hold g_mutex drawing the menu at the game's Present (draw_game, the
@@ -2401,6 +2406,7 @@ void note_swapchain_queue(IDXGISwapChain* swap_chain, ID3D12CommandQueue* queue)
 }
 void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame) {
     if (!swap_chain || !device) return;
+    if (g_dxgi_suppressed.load(std::memory_order_acquire)) return;
     const ULONGLONG now = GetTickCount64();
     g_game_present_ms = now;
     if (now - g_system_drawn_ms.load() < 1000) {   // drawn at the system's Present, on every frame shown
@@ -2429,6 +2435,19 @@ bool colour_space_of(IDXGISwapChain* swap_chain, int* space) {
     }
     *space = int(it->second);
     return true;
+}
+
+bool is_primary_swapchain(IDXGISwapChain* swap_chain) {
+    nr::pe::SwapChainArbiter::ChangeInfo info{};
+    const bool ok = g_sc_arbiter.is_primary(swap_chain, &info);
+    if (info.changed && info.active_count >= 2) {
+        log("[nr] Present target: swap chain %p (%ux%u, hwnd %p) chosen among %zu active swap chains",
+            static_cast<void*>(info.sc), info.w, info.h, static_cast<void*>(info.hwnd), info.active_count);
+    }
+    return ok;
+}
+void set_dxgi_suppressed(bool suppressed) {
+    g_dxgi_suppressed.store(suppressed, std::memory_order_release);
 }
 
 void install() {
