@@ -7690,6 +7690,7 @@ bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) 
         const ResourceHandle h = d3d11_image(texture, device);
         if (!h.image) return out;
         out.image = h.image; out.format = h.format; out.width = h.width; out.height = h.height; out.layout = h.layout;
+        out.usage = h.usage;
         return out;
     };
     everything();

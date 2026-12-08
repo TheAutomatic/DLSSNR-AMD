@@ -100,7 +100,7 @@ template <class T> void release(T*& p) {
 
 nr::control::Shared* shared() { return nr::pe::control::page(); }
 
-std::filesystem::path game_dir() { return std::filesystem::path(nr::pe::module_folder()); }
+std::filesystem::path game_dir() { return nr::u8::path(nr::pe::module_folder()); }
 // The menus' language files (nr_lang.hpp)
 std::string lang_folder() { return std::string(nr::pe::module_folder()) + "\\dlssnr-amd\\lang"; }
 
@@ -1900,6 +1900,54 @@ bool same_com_object(IUnknown* a, IUnknown* b) {
     return ok;
 }
 
+// The object under Streamline's proxies (sl.interposer.dll answers its own IID with the object it wraps; up to 4 levels),
+// else the object itself. Not AddRef'd (the proxy holds it). (windows/: nr_pe_d3d12split.cpp.)
+IUnknown* unwrap_interposer_unknown(IUnknown* obj) {
+    if (!obj) return nullptr;
+    static const GUID kStreamlineUnwrapIID = {
+        0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
+    struct CacheEntry {
+        void** vt = nullptr;
+        bool is_proxy = false;
+    };
+    thread_local CacheEntry cache[16]{};
+    thread_local unsigned next_slot = 0;
+
+    IUnknown* cur = obj;
+    for (int depth = 0; depth < 4 && cur; ++depth) {
+        void** vt = *reinterpret_cast<void***>(cur);
+        if (!vt) break;
+        bool known = false;
+        bool known_proxy = false;
+        for (const auto& e : cache) {
+            if (e.vt == vt) {
+                known = true;
+                known_proxy = e.is_proxy;
+                break;
+            }
+        }
+        if (known && !known_proxy) break;
+
+        IUnknown* real = nullptr;
+        if (SUCCEEDED(cur->QueryInterface(kStreamlineUnwrapIID, reinterpret_cast<void**>(&real))) &&
+            real && real != cur) {
+            real->Release();
+            if (!known) cache[next_slot++ & 15u] = {vt, true};
+            cur = real;
+            continue;
+        }
+        if (real) real->Release();
+        if (!known) cache[next_slot++ & 15u] = {vt, false};
+        break;
+    }
+    return cur;
+}
+template <class T>
+T* unwrap_d3d12_object(T* obj) {
+    if (!obj) return nullptr;
+    return static_cast<T*>(unwrap_interposer_unknown(reinterpret_cast<IUnknown*>(obj)));
+}
+
 // The menu over this swap chain's back buffer, before its Present. Never throws.
 // NR Control is drawn as OptiScaler draws its own menu (its wrapper of the real swap chain, under every proxy): at the
 // system's Present, on every frame shown - the game's, and every one frame generation makes, whichever generator and
@@ -2299,10 +2347,11 @@ void vulkan_forget(VkDevice device, VkSwapchainKHR sc) {
 void watch_queues(ID3D12Device* device) {
     static std::once_flag once;
     std::call_once(once, [device] {
+        ID3D12Device* const real_dev = unwrap_d3d12_object(device);   // (under Streamline's proxy)
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         ID3D12CommandQueue* q = nullptr;
-        if (!device || FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) || !q) {
+        if (!real_dev || FAILED(real_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) || !q) {
             say("no queue to learn the swap chains' queue from; no menu over D3D12 swap chains");
             return;
         }
