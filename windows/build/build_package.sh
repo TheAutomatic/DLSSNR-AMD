@@ -443,7 +443,7 @@ sed -i 's/$/\r/' "$pkg/install.bat"
 # compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).
 # layoutSchema goes up when the package's folder layout changes (2: the ACO data in aco/rdna4/ and aco/rdna3/). Nothing of
 # NR reads it.
-printf '{\n  "component": "dlssnr",\n  "layoutSchema": 2\n}\n' > "$pkg/compat.json"
+printf '{\n  "component": "dlssnr",\n  "layoutSchema": 2,\n  "minLauncherVersion": "2.3.1-alpha1"\n}\n' > "$pkg/compat.json"
 
 # Two packages, as Linux has them: x86_64 (64-bit games, every route) and i686 (32-bit games: the ReShade routes). The
 # i686 one is the same folder without OptiScaler (64-bit only) and with the 32-bit loader, DXVK, ReShade and add-on in

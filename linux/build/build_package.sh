@@ -406,7 +406,7 @@ cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.p
 chmod +x "$pkg/install.sh" "$mt/extract_model.sh"
 # compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).
 # layoutSchema goes up when the package's folder layout changes. Nothing of NR reads it.
-printf '{\n  "component": "dlssnr",\n  "layoutSchema": 1\n}\n' > "$pkg/compat.json"
+printf '{\n  "component": "dlssnr",\n  "layoutSchema": 1,\n  "minLauncherVersion": "2.2.0-alpha2"\n}\n' > "$pkg/compat.json"
 
 # NR_SIGN=1: every Windows binary without a signature of its own signed with a self-signed certificate made for this
 # build (linux/build/sign_pe.py; some games load only signed DLLs and do not ask by whom)
