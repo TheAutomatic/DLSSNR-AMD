@@ -78,7 +78,7 @@ par run_glsl "$out/renodx_fov_guides.spv" "$tmp/renodx_fov_guides.log" -Iwindows
 # (a dynamic resolution) last frame's Interleaved / fast-pass state carried into a new frame size (ours): three formats
 for v in "16f:" "32f:-DCARRY_32F" "r32f:-DCARRY_R32F"; do
     def=${v#*:}
-    par run_glsl "$out/renodx_il_carry${v%%:*}.spv" "$tmp/il_carry_${v%%:*}.log" ${def:+"$def"} linux/shaders/renodx-fast/il_carry.comp
+    par run_glsl "$out/renodx_il_carry${v%%:*}.spv" "$tmp/il_carry_${v%%:*}.log" ${def:+"$def"} windows/shaders/renodx-fast/il_carry.comp
 done
 for k in st_fb_in st_prep st_box st_apply il il0 il_mv il_pp; do
     par run_glsl "$out/renodx_$k.spv" "$tmp/fast_$k.log" -Iwindows/shaders/renodx-fast "windows/shaders/renodx-fast/$k.comp"
