@@ -1,4 +1,4 @@
-# Builds the packages on every push and pull request, and creates a Draft GitHub Release when a v*
+# Builds the packages on every push and pull request, and creates a Prerelease GitHub Release when a v*
 # tag is pushed. The version in the package names comes from the tags (*/build/version.sh). No
 # package contains a model: the installers extract it from the user's own nvngx_dlssnr.dll.
 #

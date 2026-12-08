@@ -5029,8 +5029,10 @@ HRESULT WINAPI hk_create_factory2(UINT flags, REFIID riid, void** out) {
 }
 
 // From InitializeASI: the factory creation of the dxgi.dll the game loads (OptiScaler itself when it is dxgi.dll).
-void hook_game_dxgi() {
-    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+void hook_game_dxgi(HMODULE preferred = nullptr) {
+    static bool hooked_once = false;
+    if (hooked_once) return;
+    HMODULE dxgi = preferred ? preferred : GetModuleHandleW(L"dxgi.dll");
     if (!dxgi && g_standalone && !g_vk_standalone.load(std::memory_order_acquire)) dxgi = g_opti;
     if (!dxgi) {
         log("[nr] Present layers: no dxgi.dll loaded with OptiScaler; they run under OptiScaler's Present (after its "
@@ -5046,6 +5048,7 @@ void hook_game_dxgi() {
         void* fn = reinterpret_cast<void*>(GetProcAddress(dxgi, name));
         if (fn && MH_CreateHook(fn, hk.first, hk.second) == MH_OK && MH_EnableHook(fn) == MH_OK) ++hooked;
     }
+    if (hooked > 0) hooked_once = true;
     log("[nr] Present layers: %d of 3 DXGI factory entry points hooked in the game's dxgi.dll", hooked);
 }
 
@@ -12479,14 +12482,27 @@ void watch_quit() {
         log("[nr] watchdog: PostQuitMessage could not be followed: a closing game is told by its windows going only");
 }
 
+static std::mutex g_init_lock;
+
 // Called by OptiScaler from its DllMain, under the loader lock: hooks only.
 extern "C" __declspec(dllexport) void InitializeASI() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+    void* const caller_ret = __builtin_return_address(0);
+    HMODULE caller = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(__builtin_return_address(0)), &g_opti);
-    if (!g_opti) g_opti = GetModuleHandleW(nullptr);
+                       reinterpret_cast<LPCWSTR>(caller_ret), &caller);
+    std::lock_guard<std::mutex> init_guard(g_init_lock);
+    static bool done = false;
+    static bool minhook_ok = false;
+    if (done) {
+        // Late-loaded standalone dxgi.dll after Vulkan layer init: hook its factory entry points only.
+        // Leave menu::install() to adopt_swapchain() so pure Vulkan / Chromium Vulkan processes whose
+        // ICD or ANGLE touches dxgi.dll without presenting a DXGI swap chain never spawn the probe.
+        if (minhook_ok && g_standalone && caller && GetProcAddress(caller, "NR_Standalone_DXGI") != nullptr)
+            hook_game_dxgi(caller);
+        return;
+    }
+    done = true;
+    g_opti = caller ? caller : GetModuleHandleW(nullptr);
     g_standalone = g_vk_standalone.load(std::memory_order_acquire) || GetProcAddress(g_opti, "NR_Standalone_DXGI") != nullptr;
     g_opti_range = range_of(g_opti);
     g_self_range = range_of(g_self);
@@ -12538,6 +12554,7 @@ extern "C" __declspec(dllexport) void InitializeASI() {
         log("[nr] MinHook could not start (%s): NR does not run", MH_StatusToString(init));
         return;
     }
+    minhook_ok = true;
     watch_termination();
     watch_quit();
     bool ok = false;
