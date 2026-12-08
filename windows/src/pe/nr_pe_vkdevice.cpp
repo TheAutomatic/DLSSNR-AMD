@@ -29,8 +29,9 @@ using nr::pe::log;
 // OpenRR's own Vulkan instances (openrr-amd.asi beside this module; application name "openrr...") and what they make:
 // not the game's - nothing recorded, no features added. Nothing changes while OpenRR makes none.
 bool is_internal_vk_app(const VkInstanceCreateInfo* info) {
-    return info && info->pApplicationInfo && info->pApplicationInfo->pApplicationName &&
-           _strnicmp(info->pApplicationInfo->pApplicationName, "openrr", 6) == 0;
+    if (!info || !info->pApplicationInfo || !info->pApplicationInfo->pApplicationName) return false;
+    const char* n = info->pApplicationInfo->pApplicationName;
+    return _strnicmp(n, "openrr", 6) == 0 || _strnicmp(n, "dlssnr-amd", 10) == 0;
 }
 
 std::mutex lock;
@@ -59,6 +60,7 @@ using PFN_CreateInstance = VkResult(VKAPI_PTR*)(const VkInstanceCreateInfo*,
 using PFN_DestroyInstance = void(VKAPI_PTR*)(VkInstance, const VkAllocationCallbacks*);
 using PFN_CreateDevice = VkResult(VKAPI_PTR*)(VkPhysicalDevice, const VkDeviceCreateInfo*,
                                               const VkAllocationCallbacks*, VkDevice*);
+using PFN_DestroyDevice = void(VKAPI_PTR*)(VkDevice, const VkAllocationCallbacks*);
 using PFN_GetDeviceQueue = void(VKAPI_PTR*)(VkDevice, uint32_t, uint32_t, VkQueue*);
 // The Vulkan 1.1 form. A game that asks for its queues this way left every one
 // of them unrecorded, and the present queue's family unknown - which is exactly
@@ -69,6 +71,7 @@ using PFN_EnumeratePhysicalDevices = VkResult(VKAPI_PTR*)(VkInstance, uint32_t*,
 PFN_CreateInstance real_create_instance = nullptr;
 PFN_DestroyInstance real_destroy_instance = nullptr;
 PFN_CreateDevice real_create_device = nullptr;
+PFN_DestroyDevice real_destroy_device = nullptr;
 PFN_GetDeviceQueue real_get_device_queue = nullptr;
 PFN_GetDeviceQueue2 real_get_device_queue2 = nullptr;
 PFN_EnumeratePhysicalDevices real_enumerate_physical_devices = nullptr;
@@ -85,8 +88,9 @@ VkResult VKAPI_PTR hooked_create_instance(const VkInstanceCreateInfo* info,
             std::lock_guard<std::mutex> guard(lock);
             internal_instances.insert(*out);
         } else {
-            note_instance(*out, info);
             std::lock_guard<std::mutex> guard(lock);
+            internal_instances.erase(*out);
+            instance_tracker.note_instance(*out, info);
             seen.instance = *out;
         }
     }
@@ -332,6 +336,14 @@ VkResult VKAPI_PTR hooked_create_device(VkPhysicalDevice physical, const VkDevic
     return r;
 }
 
+void VKAPI_PTR hooked_destroy_device(VkDevice device, const VkAllocationCallbacks* allocator) {
+    if (device) {
+        std::lock_guard<std::mutex> guard(lock);
+        internal_devices.erase(device);
+    }
+    real_destroy_device(device, allocator);
+}
+
 void VKAPI_PTR hooked_get_device_queue(VkDevice device, uint32_t family, uint32_t index,
                                        VkQueue* out) {
     real_get_device_queue(device, family, index, out);
@@ -425,6 +437,8 @@ bool install() {
          reinterpret_cast<void**>(&real_destroy_instance)},
         {"vkCreateDevice", reinterpret_cast<void*>(&hooked_create_device),
          reinterpret_cast<void**>(&real_create_device)},
+        {"vkDestroyDevice", reinterpret_cast<void*>(&hooked_destroy_device),
+         reinterpret_cast<void**>(&real_destroy_device)},
         {"vkGetDeviceQueue", reinterpret_cast<void*>(&hooked_get_device_queue),
          reinterpret_cast<void**>(&real_get_device_queue)},
         {"vkEnumeratePhysicalDevices", reinterpret_cast<void*>(&hooked_enumerate_physical_devices),

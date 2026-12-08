@@ -308,6 +308,16 @@ unsigned get_uint(const NVSDK_NGX_Parameter* p, const char* name, unsigned fallb
     if (p->Get(name, &i) == NVSDK_NGX_Result_Success) return unsigned(i);
     return fallback;
 }
+unsigned get_motion_base(const NVSDK_NGX_Parameter* p, bool x) {
+    unsigned u = 0;
+    if (p->Get(x ? "DLSS.Input.MV.Subrect.Base.X" : "DLSS.Input.MV.Subrect.Base.Y", &u) == NVSDK_NGX_Result_Success)
+        return u;
+    int i = 0;
+    if (p->Get(x ? "DLSS.Input.MV.Subrect.Base.X" : "DLSS.Input.MV.Subrect.Base.Y", &i) == NVSDK_NGX_Result_Success &&
+        i >= 0)
+        return unsigned(i);
+    return get_uint(p, x ? "DLSS.Input.MV.SubrectBase.X" : "DLSS.Input.MV.SubrectBase.Y");
+}
 bool get_float(const NVSDK_NGX_Parameter* p, const char* name, float* out) {
     float f = 0.f;
     if (p->Get(name, &f) != NVSDK_NGX_Result_Success) return false;
@@ -967,21 +977,29 @@ bool read_frame(const NVSDK_NGX_Parameter* p, const Tracked& t, Frame& f) {
     // vectors from theirs at the render extent, or at the output's when the game says they are at display size.
     f.depth_rect = {get_uint(p, "DLSS.Input.Depth.Subrect.Base.X"), get_uint(p, "DLSS.Input.Depth.Subrect.Base.Y"),
                     f.render_w, f.render_h};
+    if (f.depth) {
+        const D3D12_RESOURCE_DESC dd = f.depth->GetDesc();
+        const uint32_t dw = uint32_t(dd.Width), dh = dd.Height;
+        if (f.depth_rect.x >= dw || f.depth_rect.y >= dh) { f.depth_rect.x = f.depth_rect.y = 0; }
+        f.depth_rect.width = std::min<uint32_t>(f.depth_rect.width, dw - f.depth_rect.x);
+        f.depth_rect.height = std::min<uint32_t>(f.depth_rect.height, dh - f.depth_rect.y);
+    }
     const bool low_res_mv = !f.flags_known || (f.flags & kFlagMvLowRes) != 0;
-    f.motion_rect = {get_uint(p, "DLSS.Input.MV.Subrect.Base.X"), get_uint(p, "DLSS.Input.MV.Subrect.Base.Y"),
+    f.motion_rect = {get_motion_base(p, true), get_motion_base(p, false),
                      low_res_mv ? f.render_w : f.out_w, low_res_mv ? f.render_h : f.out_h};
-    if (!low_res_mv && f.motion) {   // display-size vectors declared that the resource cannot hold: the part it holds (0.0.7's)
+    if (f.motion) {   // vectors declared beyond the resource: clamped to the part it holds
         const D3D12_RESOURCE_DESC md = f.motion->GetDesc();
-        if (f.motion_rect.x + f.motion_rect.width > md.Width || f.motion_rect.y + f.motion_rect.height > md.Height) {
+        const uint32_t mw = uint32_t(md.Width), mh = md.Height;
+        if (!low_res_mv && (uint64_t(f.motion_rect.x) + f.motion_rect.width > mw ||
+                            uint64_t(f.motion_rect.y) + f.motion_rect.height > mh)) {
             static int said = 0;
             if (said++ < 2)
                 log("[nr] the game says its motion vectors are at the output's size (%ux%u) but they are %llux%u: the part "
                     "they cover is read", f.motion_rect.width, f.motion_rect.height, (unsigned long long)md.Width, md.Height);
-            f.motion_rect.x = std::min<uint32_t>(f.motion_rect.x, uint32_t(md.Width));
-            f.motion_rect.y = std::min<uint32_t>(f.motion_rect.y, md.Height);
-            f.motion_rect.width = std::min<uint32_t>(f.motion_rect.width, uint32_t(md.Width) - f.motion_rect.x);
-            f.motion_rect.height = std::min<uint32_t>(f.motion_rect.height, md.Height - f.motion_rect.y);
         }
+        if (f.motion_rect.x >= mw || f.motion_rect.y >= mh) { f.motion_rect.x = f.motion_rect.y = 0; }
+        f.motion_rect.width = std::min<uint32_t>(f.motion_rect.width, mw - f.motion_rect.x);
+        f.motion_rect.height = std::min<uint32_t>(f.motion_rect.height, mh - f.motion_rect.y);
     }
     f.reset = get_uint(p, "Reset") != 0;
     if (!get_float(p, "DLSS.Pre.Exposure", &f.pre_exposure) || !(f.pre_exposure > 1e-6f) || !std::isfinite(f.pre_exposure)) f.pre_exposure = 1.0f;
@@ -2384,13 +2402,14 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     if (runs.empty()) return;
     // Frame generation (present_path.hpp RunPresentPath): a matching DLSS-G declaration is authoritative; without one
     // the cadence of presents against fresh captures, over windows (nr_present_cadence.hpp)
-    const ULONGLONG now_ms = GetTickCount64();
+    ULONGLONG now_ms = GetTickCount64();
     g_present.back_w = w;
     g_present.back_h = h;
     const auto fresh = [&](const GuideSet& gs) {
         return gs.serial && aspect_matches(gs.out_w, gs.out_h, w, h) &&
-               (g_present.presents - gs.captured_at <= kPresentGuideMaxAge * g_present.multiplier ||
-                now_ms - gs.captured_ms <= kPresentGuideMaxAgeMs);
+               ((g_present.presents <= gs.captured_at ||
+                 g_present.presents - gs.captured_at <= kPresentGuideMaxAge * g_present.multiplier) ||
+                (now_ms <= gs.captured_ms || now_ms - gs.captured_ms <= kPresentGuideMaxAgeMs));
     };   // (the age in presents: generated ones included, where they reach this hook)
     const auto& decl = g_present.declaration;
     const uint32_t declared = decl.multiplier && decl.w == w && decl.h == h &&
@@ -2467,6 +2486,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         if (g_present.device != device || !g_present.list || !g_present.target || g_present.fence != fence_was ||
             g_present.target != target_was || g_present.slot_value[slot] != waited_for || g_present.submitted != submitted_was)
             return;
+        now_ms = GetTickCount64();
         done = g_present.fence->GetCompletedValue();
         if (!completed || done < waited_for) {
             g_present.slot_wait_off = true;
@@ -5558,7 +5578,7 @@ nr::asi::Wilsjo2Frame wilsjo2_frame(const NVSDK_NGX_Parameter* p, const Frame& f
     w.depth_rect = guide_subrect(f.depth, f.subrect_w, f.subrect_h, get_uint(p, "DLSS.Input.Depth.Subrect.Base.X"),
                                  get_uint(p, "DLSS.Input.Depth.Subrect.Base.Y"));
     w.motion_rect = guide_subrect(f.motion, low_res_mv ? f.subrect_w : f.out_w, low_res_mv ? f.subrect_h : f.out_h,
-                                  get_uint(p, "DLSS.Input.MV.Subrect.Base.X"), get_uint(p, "DLSS.Input.MV.Subrect.Base.Y"));
+                                  get_motion_base(p, true), get_motion_base(p, false));
     return w;
 }
 
@@ -6144,18 +6164,6 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     }
     const nr::asi::Wilsjo2Frame wf = wilsjo2_frame(p, f, st);
     g_present.wanted = present_wanted;
-    if (present_wanted) {
-        bool depth_wanted = nr::pe::g_motion_without_depth_now.load() != 1 || chain->inspect.hold;
-        for (const Layer& l : chain->layers)
-            // (Passes (fast) Interleaved reads the depth itself - its anti-ghost's disocclusion test and vector
-            // dilation - whatever the network does: without the copy those tests never ran at Present)
-            // (NRFrameReuse needs it too: its rebuilt frames' surface tests and the uncovered places)
-            depth_wanted |= present_layer(l) && (l.cfg.processing == nr::pe::Processing::kWilsjo2 ||
-                                                 (renodx_layer(l) && l.cfg.renodx.values.passes_mode == 1u &&
-                                                  l.cfg.renodx.values.fast_method == 0u) ||
-                                                 (renodx_layer(l) && l.cfg.renodx.values.frame_reuse));
-        capture_guides(cmd, device, f, st, wf, h->Id, depth_wanted);
-    }
 
     NVSDK_NGX_Result r;
     if (!before.empty()) {
@@ -6337,13 +6345,33 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
         if (tr) log("[nr] trace %d: OptiScaler's evaluate returned %d", tr, int(r));
     }
 after_layers:
-    if (r != NVSDK_NGX_Result_Success) return r;
-    if (after.empty()) { if (tr) log("[nr] trace %d: back to the game", tr); return r; }
+    if (r != NVSDK_NGX_Result_Success) {
+        if (present_wanted) {
+            guard.lock();
+            cut_reuse_guides(g_present.sets, h->Id);
+        }
+        return r;
+    }
+    if (!present_wanted && after.empty()) { if (tr) log("[nr] trace %d: back to the game", tr); return r; }
 
-    // After the upscaler: the layers on its output, in place, on the same command list.
     guard.lock();
     const auto it = g_features.find(h->Id);   // released meanwhile on another thread: nothing to run on
     if (it == g_features.end()) return r;
+    if (present_wanted) {
+        bool depth_wanted = nr::pe::g_motion_without_depth_now.load() != 1 || chain->inspect.hold;
+        for (const Layer& l : chain->layers)
+            // (Passes (fast) Interleaved reads the depth itself - its anti-ghost's disocclusion test and vector
+            // dilation - whatever the network does: without the copy those tests never ran at Present)
+            // (NRFrameReuse needs it too: its rebuilt frames' surface tests and the uncovered places)
+            depth_wanted |= present_layer(l) && (l.cfg.processing == nr::pe::Processing::kWilsjo2 ||
+                                                 (renodx_layer(l) && l.cfg.renodx.values.passes_mode == 1u &&
+                                                  l.cfg.renodx.values.fast_method == 0u) ||
+                                                 (renodx_layer(l) && l.cfg.renodx.values.frame_reuse));
+        capture_guides(cmd, device, f, st, wf, h->Id, depth_wanted);
+    }
+    if (after.empty()) { if (tr) log("[nr] trace %d: back to the game", tr); return r; }
+
+    // After the upscaler: the layers on its output, in place, on the same command list.
     Tracked& t2 = it->second;
     match_layers(t2, *chain);
     const D3D12_RESOURCE_DESC od = f.output->GetDesc();
@@ -6476,7 +6504,7 @@ bool is_peer_or_wrapper_module(HMODULE m) {
     const wchar_t* base = path;
     for (const wchar_t* c = path; *c; ++c)
         if (*c == L'\\' || *c == L'/') base = c + 1;
-    return _wcsnicmp(base, L"openrr-amd", 10) == 0;
+    return _wcsnicmp(base, L"openrr-amd", 10) == 0 || _wcsnicmp(base, L"dlssnr-amd", 10) == 0;
 }
 // The Vulkan loader's modules a call passes on its way (vulkan-1.dll, winevulkan.dll; by their own file names): skipped
 // in in_translator's walk.
@@ -6520,8 +6548,9 @@ std::unordered_map<VkPhysicalDevice, VkInstance> g_internal_physical_instance;
 std::unordered_set<VkDevice> g_internal_devices;
 std::atomic<bool> g_internal_any{false};
 bool is_internal_vk_app(const VkInstanceCreateInfo* ci) {
-    return ci && ci->pApplicationInfo && ci->pApplicationInfo->pApplicationName &&
-           _strnicmp(ci->pApplicationInfo->pApplicationName, "openrr", 6) == 0;
+    if (!ci || !ci->pApplicationInfo || !ci->pApplicationInfo->pApplicationName) return false;
+    const char* n = ci->pApplicationInfo->pApplicationName;
+    return _strnicmp(n, "openrr", 6) == 0 || _strnicmp(n, "dlssnr-amd", 10) == 0;
 }
 // The device NGX's Vulkan init was given (OptiScaler's NVSDK_NGX_VULKAN_Init forms): the device of a game
 // whose vkCreateDevice ran before this module was loaded (0.0.7 took its device from there) - g_devices_lock
@@ -6968,7 +6997,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hk_gipa(VkInstance instance, const char
     if (!std::strcmp(name, "vkCreateDevice")) {
         if (is_own_create_device(f)) return f;
         g_next_create_device.store(reinterpret_cast<PFN_vkCreateDevice>(f));
-        if (instance) g_create_instance.store(instance);
+        if (instance) {
+            std::lock_guard<std::mutex> guard(g_devices_lock);
+            if (g_internal_instances.count(instance) == 0) g_create_instance.store(instance);
+        }
         return reinterpret_cast<PFN_vkVoidFunction>(&hk_create_device);
     }
     return f;
@@ -8015,21 +8047,27 @@ bool read_frame_dims(const NVSDK_NGX_Parameter* p, VkFrame& f, const CreateSizes
     f.out_h = std::min<uint32_t>(f.out_h, oi.Height - f.out_y);
     f.depth_rect = {get_uint(p, "DLSS.Input.Depth.Subrect.Base.X"), get_uint(p, "DLSS.Input.Depth.Subrect.Base.Y"), f.render_w,
                     f.render_h};
+    if (f.depth) {
+        const auto& di = f.depth->Resource.ImageViewInfo;
+        if (f.depth_rect.x >= di.Width || f.depth_rect.y >= di.Height) { f.depth_rect.x = f.depth_rect.y = 0; }
+        f.depth_rect.width = std::min<uint32_t>(f.depth_rect.width, di.Width - f.depth_rect.x);
+        f.depth_rect.height = std::min<uint32_t>(f.depth_rect.height, di.Height - f.depth_rect.y);
+    }
     const bool low_res_mv = !f.flags_known || (f.flags & kFlagMvLowRes) != 0;
-    f.motion_rect = {get_uint(p, "DLSS.Input.MV.Subrect.Base.X"), get_uint(p, "DLSS.Input.MV.Subrect.Base.Y"),
+    f.motion_rect = {get_motion_base(p, true), get_motion_base(p, false),
                      low_res_mv ? f.render_w : f.out_w, low_res_mv ? f.render_h : f.out_h};
-    if (!low_res_mv && f.motion) {   // display-size vectors declared that the image cannot hold: the part it holds (0.0.7's)
+    if (f.motion) {   // vectors declared beyond the image: clamped to the part it holds
         const auto& mi = f.motion->Resource.ImageViewInfo;
-        if (f.motion_rect.x + f.motion_rect.width > mi.Width || f.motion_rect.y + f.motion_rect.height > mi.Height) {
+        if (!low_res_mv && (uint64_t(f.motion_rect.x) + f.motion_rect.width > mi.Width ||
+                            uint64_t(f.motion_rect.y) + f.motion_rect.height > mi.Height)) {
             static int said = 0;
             if (said++ < 2)
                 log("[nr] the game says its motion vectors are at the output's size (%ux%u) but they are %ux%u: the part "
                     "they cover is read", f.motion_rect.width, f.motion_rect.height, mi.Width, mi.Height);
-            f.motion_rect.x = std::min<uint32_t>(f.motion_rect.x, mi.Width);
-            f.motion_rect.y = std::min<uint32_t>(f.motion_rect.y, mi.Height);
-            f.motion_rect.width = std::min<uint32_t>(f.motion_rect.width, mi.Width - f.motion_rect.x);
-            f.motion_rect.height = std::min<uint32_t>(f.motion_rect.height, mi.Height - f.motion_rect.y);
         }
+        if (f.motion_rect.x >= mi.Width || f.motion_rect.y >= mi.Height) { f.motion_rect.x = f.motion_rect.y = 0; }
+        f.motion_rect.width = std::min<uint32_t>(f.motion_rect.width, mi.Width - f.motion_rect.x);
+        f.motion_rect.height = std::min<uint32_t>(f.motion_rect.height, mi.Height - f.motion_rect.y);
     }
     f.reset = get_uint(p, "Reset") != 0;
     if (!get_float(p, "DLSS.Pre.Exposure", &f.pre_exposure) || !(f.pre_exposure > 1e-6f) || !std::isfinite(f.pre_exposure)) f.pre_exposure = 1.0f;
@@ -8116,7 +8154,7 @@ nr::asi::Wilsjo2VkFrame wilsjo2_vk_frame(const NVSDK_NGX_Parameter* p, const VkF
     w.depth_rect = vk_guide_subrect(f.depth, f.subrect_w, f.subrect_h, get_uint(p, "DLSS.Input.Depth.Subrect.Base.X"),
                                     get_uint(p, "DLSS.Input.Depth.Subrect.Base.Y"));
     w.motion_rect = vk_guide_subrect(f.motion, low_res_mv ? f.subrect_w : f.out_w, low_res_mv ? f.subrect_h : f.out_h,
-                                     get_uint(p, "DLSS.Input.MV.Subrect.Base.X"), get_uint(p, "DLSS.Input.MV.Subrect.Base.Y"));
+                                     get_motion_base(p, true), get_motion_base(p, false));
     return w;
 }
 // As wilsjo2_before_ok: the colour at origin 0 and a valid active extent (`aw` x `ah`).
@@ -8816,7 +8854,8 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
     const ULONGLONG now = GetTickCount64();
     const auto fresh = [&](const VkGuideSet& gs) {
         return gs.serial && aspect_matches(gs.out_w, gs.out_h, w, h) &&
-               (P.presents - gs.captured_at <= kPresentGuideMaxAge || now - gs.captured_ms <= kPresentGuideMaxAgeMs);
+               ((P.presents <= gs.captured_at || P.presents - gs.captured_at <= kPresentGuideMaxAge) ||
+                (now <= gs.captured_ms || now - gs.captured_ms <= kPresentGuideMaxAgeMs));
     };
     VkGuideSet* guides = nullptr;
     for (VkGuideSet& gs : P.sets)
@@ -10968,10 +11007,6 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_evaluate(VkCommandBuffer cmd, const NVSDK_NG
         return real_vk_evaluate(cmd, h, p, callback);
     }
     const nr::asi::Wilsjo2VkFrame wf = wilsjo2_vk_frame(p, f);
-    if (plan.present) {
-        vk_capture_guides(cmd, f, wf,h->Id);
-        if (g_front.load() == 0) decide_front(VK_NULL_HANDLE);   // the game may present through an address of its own
-    }
     ++g_fg_frames;
     NVSDK_NGX_Result r;
     if (!before.empty()) {
@@ -11022,12 +11057,23 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_evaluate(VkCommandBuffer cmd, const NVSDK_NG
         guard.unlock();
         r = real_vk_evaluate(cmd, h, p, callback);
     }
-    if (r != NVSDK_NGX_Result_Success) return r;
-    if (after.empty()) return r;
+    if (r != NVSDK_NGX_Result_Success) {
+        if (plan.present) {
+            guard.lock();
+            cut_reuse_guides(g_vk_present.sets, h->Id);
+        }
+        return r;
+    }
+    if (!plan.present && after.empty()) return r;
     // After the upscaler: the layers on its output (GENERAL), in place, on the same command buffer.
     guard.lock();
     const auto it = g_vk_features.find(h->Id);
     if (it == g_vk_features.end()) return r;
+    if (plan.present) {
+        vk_capture_guides(cmd, f, wf, h->Id);
+        if (g_front.load() == 0) decide_front(VK_NULL_HANDLE);   // the game may present through an address of its own
+    }
+    if (after.empty()) return r;
     VkTracked& t2 = it->second;
     run_after_vk(cmd, t2, after, f, wf, nr_on, plan.chain->inspect, !plan.present_takes);
     return r;
@@ -11881,7 +11927,6 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
     plan_layers_vk(t.vk, f, nr_on, "D3D11 games", plan, g_d11_present);
     g_d11_present.wanted = plan.present;
     g_present.evaluate_ms = GetTickCount64();
-    if (plan.present) d11_capture_guides(ctx, depth, motion, f,h->Id);
     const nr::asi::Wilsjo2VkFrame wf = wilsjo2_vk_frame(p, f);
     ++g_fg_frames;
     NVSDK_NGX_Result r;
@@ -12001,13 +12046,21 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
         guard.unlock();
         r = real_d11_evaluate(ctx, h, p, callback);
     }
-    if (r != NVSDK_NGX_Result_Success) return r;
-    if (plan.after.empty()) return r;
+    if (r != NVSDK_NGX_Result_Success) {
+        if (plan.present) {
+            guard.lock();
+            cut_reuse_guides(g_d11_present.sets, h->Id);
+        }
+        return r;
+    }
+    if (!plan.present && plan.after.empty()) return r;
     // After the upscaler: the layers on its output in our command buffer, behind the upscaler's work.
     guard.lock();
     if (!g_d11.ready) return r;   // the route stopped (a failure before the upscaler, or another thread's)
     const auto it = g_d11_features.find(h->Id);
     if (it == g_d11_features.end()) return r;
+    if (plan.present) d11_capture_guides(ctx, depth, motion, f, h->Id);
+    if (plan.after.empty()) return r;
     D11Tracked& t2 = it->second;
     VkCommandBuffer cmd = d11_begin();
     if (!cmd) return r;
