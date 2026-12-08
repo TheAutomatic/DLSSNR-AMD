@@ -77,6 +77,9 @@ common=(-std=c++17 -O2 -DNDEBUG -DNR_BUILD_STAMP="\"$stamp\"" -Itoolchain/Vulkan
 common+=(-DNR_RESHADE_ROUTE=1)
 [[ "${NR_INT4:-1}" == 1 ]] && common+=(-DNR_INT4=1)
 par "$cxx" "${common[@]}" "${NR_PRODUCT_DEFINES[@]}" -c windows/src/core/nr_runtime.cpp -o "$out/nr_runtime.o"
+# ReShade's headers include <Windows.h>; the case shim maps that onto mingw's.
+par "$cxx" "${common[@]}" -idirafter windows/src/pe/reshade_compat -I"$reshade_inc" -I"$minhook/include" \
+    -Iartifacts/ref/DLSS5-Feeder/external/imgui -Iwindows/src/ui -c windows/src/pe/nr_reshade_addon.cpp -o "$out/reshade_addon.o"
 par "$cxx" "${common[@]}" -c windows/src/core/nr_native_plan.cpp -o "$out/nr_native_plan.o"
 par "$cxx" "${common[@]}" -c windows/src/core/nr_renodx.cpp -o "$out/nr_renodx.o"
 par "$cxx" "${common[@]}" -c windows/src/core/nr_wilsjo2.cpp -o "$out/nr_wilsjo2.o"   # its Stage: HUD FIX and the wilsjo2 layers
@@ -91,9 +94,6 @@ par "$cxx" "${common[@]}" -c windows/src/pe/nr_pe_d3d12split.cpp -o "$out/d3d12s
 par "$cxx" "${common[@]}" -c windows/src/pe/nr_pe_config.cpp -o "$out/config.o"
 par "$cxx" "${common[@]}" -c windows/src/pe/nr_screenshot.cpp -o "$out/screenshot.o"
 par "$cxx" "${common[@]}" -c windows/src/core/nr_frame_reuse.cpp -o "$out/nr_frame_reuse.o"   # NRFrameReuse (the session's)
-# ReShade's headers include <Windows.h>; the case shim maps that onto mingw's.
-par "$cxx" "${common[@]}" -idirafter windows/src/pe/reshade_compat -I"$reshade_inc" -I"$minhook/include" \
-    -Iartifacts/ref/DLSS5-Feeder/external/imgui -Iwindows/src/ui -c windows/src/pe/nr_reshade_addon.cpp -o "$out/reshade_addon.o"
 for unit in hook buffer trampoline; do
     par "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/$unit.c" -o "$out/mh_$unit.o"
 done
@@ -389,6 +389,30 @@ cp -- "${NR_IMGUI_ROOT:-toolchain/imgui-nr}/LICENSE.txt" "$op/asi/DearImGui-LICE
 cmp -s <(cd artifacts/windows/asi/shaders/wilsjo2 && sha256sum -- *.spv) <(cd "$pkg/dlssnr-amd/shaders/wilsjo2" && sha256sum -- *.spv) ||
     { echo "the plugin's wilsjo2 shaders are not dlssnr-amd/shaders/wilsjo2's" >&2; exit 1; }
 
+# standalone/ (x86_64 only; removed from package-i686 below): DX11 / DX12 / Vulkan apps without OptiScaler or ReShade.
+# install.ps1 reuses optiscaler\asi\dlssnr-amd.asi, nr_present_probe.exe and font/ImGui licences (no duplication here).
+st="$pkg/standalone"
+mkdir -p -- "$st/vk-override/implicit_layer"
+cp -- artifacts/windows/asi/dxgi-standalone.dll "$st/dxgi.dll"
+cat > "$st/vk-override/implicit_layer/dlssnr_standalone.json" <<'JSON'
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_DLSSNR_standalone",
+    "type": "GLOBAL",
+    "library_path": "..\\..\\dlssnr-amd.asi",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "DLSSNR-AMD standalone layer",
+    "functions": {
+      "vkGetInstanceProcAddr": "NR_Layer_GetInstanceProcAddr",
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    },
+    "disable_environment": { "NR_DISABLE_VK_STANDALONE": "1" }
+  }
+}
+JSON
+
 # CC_SMALL_FP8_OPTIMIZED/: what install.ps1 makes CC_SMALL_FP8_OPTIMIZED's weights with - the difference of its fitted
 # weights from CC_SMALL_FP8's (linux/data/CC_SMALL_FP8_OPTIMIZED: each changed entry XOR CC_SMALL_FP8's, so it holds none
 # of NVIDIA's weights; Performance's own entries added as "performance/<name>") and the SHA-256 of the result.
@@ -406,7 +430,7 @@ done
 python3 windows/package/make_ini.py windows/src/pe/nr_pe_config.cpp "$pkg/ini" > /dev/null
 sed -i 's/$/\r/' "$pkg/ini/"*.ini
 
-cp -- windows/package/install.bat windows/package/README.txt "$pkg/"
+cp -- windows/package/install.bat windows/package/README.txt LICENSE NOTICE "$pkg/"
 # Windows PowerShell 5.1 reads a script without a byte-order mark in the ANSI code page: one UTF-8 BOM each (a
 # second one would be text, and the script's first line a command), any BOM of the source dropped first.
 printf '\xef\xbb\xbf' > "$pkg/install.ps1"; sed '1s/^\xEF\xBB\xBF//' windows/package/install.ps1 >> "$pkg/install.ps1"
@@ -427,7 +451,8 @@ printf '{\n  "component": "dlssnr",\n  "layoutSchema": 2\n}\n' > "$pkg/compat.js
 # exe of the other kind.
 pkg32="$out/package-i686"
 rm -rf -- "$pkg32"; cp -a --reflink=auto -- "$pkg" "$pkg32"
-rm -rf -- "$pkg32/optiscaler"
+rm -rf -- "$pkg32/optiscaler" "$pkg32/standalone"
+rm -f -- "$pkg32/ini/dlssnr-amd-standalone.ini"
 for f in dxgi.dll d3d9.dll; do mv -f -- "$pkg32/dxvk/x86/$f" "$pkg32/dxvk/$f"; done
 for f in vulkan-1.dll Vulkan-Loader-LICENSE.txt Vulkan-Loader-PATCHES.diff; do mv -f -- "$pkg32/vulkan/x86/$f" "$pkg32/vulkan/$f"; done
 rmdir -- "$pkg32/dxvk/x86" "$pkg32/vulkan/x86"
@@ -450,29 +475,52 @@ done
 left=$(find "$pkg" "$pkg32" \( -name __pycache__ -o -name '*.pyc' \) -print)
 [[ -z "$left" ]] || { echo "Python bytecode in the package:" >&2; echo "$left" >&2; exit 1; }
 
+# Slim RedOtter launcher hot-update package (RedOtter-dlssnr-win64-<ver>.zip): drops the bundled
+# OptiScaler runtime (optiscaler/release/) so automatic launcher updates stay small while preserving
+# optiscaler/asi (dlssnr-amd.asi), shaders/ACO, standalone, reshade, dxvk, vulkan, model-tools, and compat.json.
+# Derived after sign_pe.py and layout/bytecode gates so it inherits signed binaries, layoutSchema 2 compat.json,
+# clean aco/{rdna3,rdna4}, and zero Python bytecode.
+pkg_launcher="$out/package-launcher-x86_64"
+rm -rf -- "$pkg_launcher"; cp -a --reflink=auto -- "$pkg" "$pkg_launcher"
+rm -rf -- "$pkg_launcher/optiscaler/release" "$pkg_launcher/optiscaler/OptiScaler_LICENSE.txt" "$pkg_launcher/optiscaler/OptiScaler_SOURCE.txt"
+
 # ---- archive ------------------------------------------------------------------------------------
 # A version that already says preview or alpha (v0.0.4-win-preview, v0.1.1-alpha) gets no -preview.
 preview=-preview; [[ "$stamp" == *preview* || "$stamp" == *alpha* ]] && preview=
-# both zips at once (linux/build/parallel.sh's par: one compressor each), then moved and listed in order
-zip_py='
+archive_targets=(
+    "DLSSNR-AMD-Vulkan-Windows-$stamp$preview-x86_64|$pkg"
+    "DLSSNR-AMD-Vulkan-Windows-$stamp$preview-i686|$pkg32"
+    "RedOtter-dlssnr-win64-$stamp|$pkg_launcher"
+)
+if command -v 7z >/dev/null; then
+    for entry in "${archive_targets[@]}"; do
+        name=${entry%%|*}
+        dir=${entry#*|}
+        rm -f -- "$out/$name.zip"
+        ( cd "$dir" && 7z a -tzip -mm=Deflate -mx=6 -mmt="$NR_JOBS" -bd "$out/$name.zip" . > /dev/null )
+    done
+else
+    # all three zips at once (windows/build/parallel.sh's par: one compressor each)
+    zip_py='
 import os, sys, zipfile
 root, dst = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
     for d, _, files in sorted(os.walk(root)):
         for f in sorted(files):
             full = os.path.join(d, f)
             z.write(full, os.path.relpath(full, root))
 '
-for a in x86_64 i686; do
-    name="DLSSNR-AMD-Vulkan-Windows-$stamp$preview-$a"
-    dir=$pkg; [[ $a == i686 ]] && dir=$pkg32
-    rm -f -- "$out/$name.zip"
-    par python3 -c "$zip_py" "$dir" "$out/$name.zip"
-done
-par_wait
-for a in x86_64 i686; do
-    name="DLSSNR-AMD-Vulkan-Windows-$stamp$preview-$a"
-    dir=$pkg; [[ $a == i686 ]] && dir=$pkg32
+    for entry in "${archive_targets[@]}"; do
+        name=${entry%%|*}
+        dir=${entry#*|}
+        rm -f -- "$out/$name.zip"
+        par python3 -c "$zip_py" "$dir" "$out/$name.zip"
+    done
+    par_wait
+fi
+for entry in "${archive_targets[@]}"; do
+    name=${entry%%|*}
+    dir=${entry#*|}
     mv -f -- "$out/$name.zip" "windows/package/$name.zip"
     du -sh -- "$dir"
     sha256sum -- "windows/package/$name.zip"

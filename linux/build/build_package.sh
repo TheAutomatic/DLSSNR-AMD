@@ -402,7 +402,7 @@ mkdir -p -- "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED"
 cp -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta \
     linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256 linux/build/delta_weights.py \
     "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED/"
-cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py "$pkg/"
+cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py LICENSE NOTICE "$pkg/"
 chmod +x "$pkg/install.sh" "$mt/extract_model.sh"
 # compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).
 # layoutSchema goes up when the package's folder layout changes. Nothing of NR reads it.
@@ -424,3 +424,15 @@ tar -C "$pkg" -czf "$out/$archive" .
 mv -f -- "$out/$archive" "linux/package/$archive"   # one copy only; package-build/ is scratch
 du -sh -- "$pkg"
 sha256sum -- "linux/package/$archive"
+
+if [[ "$arch" == x86_64 ]]; then
+    # Slim RedOtter launcher hot-update package (omits optiscaler/release/).
+    pkg_launcher="$out/package-launcher-x86_64"
+    rm -rf -- "$pkg_launcher"; cp -a --reflink=auto -- "$pkg" "$pkg_launcher"
+    rm -rf -- "$pkg_launcher/optiscaler/release" "$pkg_launcher/optiscaler/OptiScaler_LICENSE.txt" "$pkg_launcher/optiscaler/OptiScaler_SOURCE.txt"
+    launcher_archive="RedOtter-dlssnr-linux64-$version.tar.gz"
+    tar -C "$pkg_launcher" -czf "$out/$launcher_archive" .
+    mv -f -- "$out/$launcher_archive" "linux/package/$launcher_archive"
+    du -sh -- "$pkg_launcher"
+    sha256sum -- "linux/package/$launcher_archive"
+fi

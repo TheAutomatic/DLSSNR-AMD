@@ -268,6 +268,10 @@ collect_logs() {
     rm -rf -- "$tmp"
 }
 
+if [[ "$bits" == 64 && "$route" == optiscaler && ! -f "$here/optiscaler/release/OptiScaler.dll" ]]; then
+    echo "The OptiScaler runtime is missing. Use the full DLSSNR-AMD-Vulkan-Linux-*-x86_64.tar.gz package, not the RedOtter-dlssnr-* launcher update archive." >&2
+    exit 1
+fi
 case "$route" in
     remove) remove_installed; exit 0;;
     logs) collect_logs; exit 0;;
