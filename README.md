@@ -65,7 +65,7 @@ If something goes wrong, please open an issue with the game, the route, your car
 these logs:
 
 - `dlssnr-amd.log` and `OptiScaler.log` or `ReShade.log` (whichever route you use), all in the game
-  folder. On Windows, option 5 of `install.bat` puts them into one zip.
+  folder. On Windows, option 7 of `install.bat` puts them into one zip.
 - On Linux, if you can, a Proton log as well: set the game's launch options in Steam to
   `PROTON_LOG=1 %command%`, run the game until the problem shows, and attach `steam-<appid>.log` from
   your home folder.
@@ -143,8 +143,12 @@ Linux and Windows have the same routes:
   DirectX 12, DirectX 11 and Vulkan games (since 0.0.8 on Linux, 0.0.8.1 on Windows; up to 0.0.7 this route
   was [OptiScaler-NR](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass) with this project as its
   DLSS-NR backend).
+- **`standalone`** (Windows x86_64 only): for 64-bit DirectX 11/12 and Vulkan games, video players, Magpie or
+  capture viewers without OptiScaler or ReShade. Runs guide-less RenoDX NR directly at Present via `dxgi.dll`
+  / `vulkan-1.dll` (`vk-override\`) loading `dlssnr-amd.asi`, with NR Control on End.
 - **`reshade-feeder`**: for other DirectX 10/11/12 games. Runs through ReShade; motion is estimated from
-  the picture by a ReShade shader.
+  the picture by a ReShade shader, or guide-less NR can run directly at Present via `[DlssNr] DirectPresent`
+  (`auto` by default when `DLSS5_Feed.fx` is not loaded, or `always`).
 - **`reshade-feeder-vulkan` / `reshade-feeder-dx9`**: for Vulkan and DirectX 9 games. DirectX 9 games
   run on Vulkan through DXVK, and ReShade is loaded as a Vulkan layer underneath it.
   `reshade-feeder-dx9` also sets the depth direction old DirectX 9 games use.
@@ -493,6 +497,14 @@ own use, set `NR_MODEL_SILVER_AARDWOLD=/path/to/CC_SILVER_AARDWOLD.bin` (and
 
 ## Licence
 
-MIT for the code in this repository, see [LICENSE](LICENSE). The packages also carry third-party
-components under their own licences, listed in [THIRD_PARTY.md](THIRD_PARTY.md). NVIDIA's model
-weights are NVIDIA's property and are neither included nor distributed.
+Original works and modifications by TheAutomatic in this repository are licensed for noncommercial use
+under the PolyForm Noncommercial License 1.0.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Upstream
+code from [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD) retains its original
+MIT licence (preserved in [NOTICE](NOTICE)). Pull requests submitted by TheAutomatic to upstream
+projects (including [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD) and
+[OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR)), or upstream integrations
+expressly authorized in writing by TheAutomatic, may be incorporated under upstream's original MIT
+licence; no MIT or commercial licence is granted to third parties. Bundled third-party components
+(including unmodified OptiScaler under GPL-3.0) are distributed as an aggregate strictly under their own
+licences with no additional restrictions; see [NOTICE](NOTICE) and [THIRD_PARTY.md](THIRD_PARTY.md).
+NVIDIA's model weights are NVIDIA's property and are neither included nor distributed.
