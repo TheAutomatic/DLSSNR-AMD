@@ -185,8 +185,8 @@ optiscaler: turn on DLSS, FSR or XeSS in the game; Insert opens the OptiScaler m
               README.txt there); English.txt is made from the program.
             Changes are written to dlssnr-amd.ini at once and apply in the game within about a second
             (except those marked as applied after a game restart). While the menu is open it takes the
-            keyboard and mouse; End or Esc closes it. Not yet tested on Wayland
-            (PROTON_ENABLE_WAYLAND=1).
+            keyboard and mouse; End or Esc closes it. Works on KDE Plasma 6.8 Wayland through XWayland
+            (issue #14); Proton's own Wayland driver (PROTON_ENABLE_WAYLAND=1) is not yet tested.
             While the menu is closed it draws nothing (except the few seconds the network's name shows in
             a corner, and the tags and spatial compression frames turned on in Compare).
             Present: NR runs on the game's finished picture, before OptiScaler's frame generation (the
