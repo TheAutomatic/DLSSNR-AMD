@@ -1196,10 +1196,11 @@ public:
             }
             {
                 nr::vram::Scope s_tab(nr::vram::kUnset, b->net);
-                extra->table = buffer(device_, D3D12_HEAP_TYPE_DEFAULT, b->slot_bytes, D3D12_RESOURCE_STATE_COPY_DEST, true);
+                // Start and end each upload in the same state, even if the first recording is discarded.
+                extra->table = buffer(device_, D3D12_HEAP_TYPE_DEFAULT, b->slot_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
                 if (extra->table) nr::vram::track_d3d12(device_, extra->table, nr::vram::kUnset);
             }
-            extra->table_uav = false;
+            extra->table_uav = true;
             if (!extra->act || !extra->table || (b->rdna3 && !extra->act_e) || (extra->act->GetGPUVirtualAddress() >> 48) != 0 ||
                 (extra->act_e && (extra->act_e->GetGPUVirtualAddress() >> 48) != 0)) {
                 release(extra->act); release(extra->act_e); release(extra->table);
