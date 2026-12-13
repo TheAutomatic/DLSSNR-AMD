@@ -1875,8 +1875,9 @@ void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* co
         else t->submitted({});
     }
     if (!signalled) { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a game queue's completion fence could not be signalled: NR's recordings it ran then are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
-    for (GuideSet& s : g_present.sets)
-        if (s.queue == queue && !s.fence) { s.fence = tracker.first; s.value = tracker.second; }
+    if (signalled)
+        for (GuideSet& s : g_present.sets)
+            if (s.queue == queue && !s.fence) { s.fence = tracker.first; s.value = tracker.second; }
 }
 
 // The Windows SDR content level of the display the swap chain is on, in nits, only while it runs HDR (1000 = 80 nits;
@@ -2388,14 +2389,15 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         }
         g_present.hud_rb_image[slot] = 0;
     }
-    // Which guide sets this Present may read: submitted and ordered before it (on its queue, or complete on another)
+    // Which guide sets this Present may read: submitted and ordered before it (on its queue, complete on another, or
+    // signalled on another queue when we can issue queue->Wait before submitting our Present list)
     bool ordered[kD12GuideSets] = {};
     {
         std::lock_guard<std::mutex> cg(g_capture_lock);
         for (uint32_t k = 0; k < kD12GuideSets; ++k) {
             const GuideSet& gs = g_present.sets[k];
             ordered[k] = gs.serial && !gs.list && gs.queue &&
-                         (gs.queue == queue || (gs.fence && gs.fence->GetCompletedValue() >= gs.value));
+                         (gs.queue == queue || (gs.fence && gs.value && (!at || gs.fence->GetCompletedValue() >= gs.value)));
         }
     }
     // RenoDX's guides: the newest fresh one of the back buffer's aspect
@@ -3084,11 +3086,27 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     }
     const uint64_t value = ++g_present.submitted;
     for (GuideSet* gs : readable) { gs->read_value = value; gs->read_order = ++g_present.reads; }
+    struct QueueWait { ID3D12Fence* fence; uint64_t value; };
+    std::vector<QueueWait> guide_waits;
+    if (!readable.empty()) {
+        std::lock_guard<std::mutex> cg(g_capture_lock);
+        for (const GuideSet* gs : readable) {
+            if (gs->queue && gs->queue != queue && gs->fence && gs->value &&
+                gs->fence->GetCompletedValue() < gs->value) {
+                gs->fence->AddRef();
+                guide_waits.push_back({gs->fence, gs->value});
+            }
+        }
+    }
     ID3D12Fence* const pfence = g_present.piece_fence;
     if (pfence) pfence->AddRef();   // (kept while g_lock is open: the parts may take until the frame's deadline)
     HANDLE const pevent = g_present.piece_event;
     uint64_t pval = g_present.piece_value;
     guard.unlock();   // our own ExecuteCommandLists comes through on_execute
+    for (const QueueWait& w : guide_waits) {
+        queue->Wait(w.fence, w.value);
+        w.fence->Release();
+    }
     if (parts.empty() || !pfence || !pevent) {
         if (!parts.empty()) {
             static bool said = false;
