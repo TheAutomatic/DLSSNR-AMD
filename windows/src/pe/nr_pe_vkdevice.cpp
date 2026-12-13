@@ -472,7 +472,10 @@ void uninstall() {
 
 DeviceHandles handles() {
     std::lock_guard<std::mutex> guard(lock);
-    return seen;
+    auto h = seen;
+    if (const VkInstance instance = instance_tracker.lookup(h.physical).instance)
+        h.instance = instance;
+    return h;
 }
 
 void note_handles(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
