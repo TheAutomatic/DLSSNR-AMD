@@ -586,6 +586,12 @@ void layer_changed(int number) {
     r->net = nr::control::kNoNet;
     r->width = r->height = r->nr_width = r->nr_height = 0;
     r->passes = 0;
+    r->fast_passes = 0.f;
+    r->motion = 0;
+    // A network change can land between anchors. A rebuild must not keep the old network's reuse row.
+    r->reuse = 0;
+    r->reuse_share = -1.f;
+    r->reuse_note[0] = 0;
     r->gpu_ms = r->network_ms = 0.f;
     r->panel_lines = 0;
     r->updated = 0;
