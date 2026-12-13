@@ -220,7 +220,7 @@ def main(argv: list[str]) -> int:
         print('Run windows/build/build_d3d12_outer_aco.py (with ACO capture tools) and --write-manifest to rebuild.',
               file=sys.stderr)
         return 1
-    print('check_outer_aco: ok (rdna4 + rdna3 144 kernels in sync with shader sources)')
+    print('check_outer_aco: ok (rdna4 + rdna3 145 kernels in sync with shader sources)')
     return 0
 
 
