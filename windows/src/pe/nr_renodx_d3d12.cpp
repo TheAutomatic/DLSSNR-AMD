@@ -2097,6 +2097,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                     if (!il_carried++) nr::pe::log("[nr] RenoDX stage (D3D12): Interleaved's state carried into a new frame size (a dynamic resolution)");
                 } else { il_valid = false; il_lf_valid = false; }
                 il_depth_const = false;
+                il_vprev_valid = false;
                 il_lw = NW; il_lh = NH;
             }
         } else if (il_slots) {
