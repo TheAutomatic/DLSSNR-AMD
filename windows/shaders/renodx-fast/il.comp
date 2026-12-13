@@ -712,7 +712,8 @@ void body(uvec2 px) {
         if ((pc.flags & 32u) != 0u) {
             const vec3 old = ld(pc.slot, ip);
             const float dl = length(fresh - old), r = dl / (max(length(fresh), length(old)) + 0.004);
-            trust = min(trust, 1.0 - smoothstep(pc.k0, pc.k1, r) * smoothstep(0.006, 0.02, dl));
+            const float j0 = pc.k0 > 0.2 ? pc.k0 : 0.6, j1 = pc.k0 > 0.2 ? pc.k1 : 1.2;
+            trust = min(trust, 1.0 - smoothstep(j0, j1, r) * smoothstep(0.006, 0.02, dl));
         }
         float history_lead=0; // fresh store deferred; same RGB, lead metadata only
         vec3 o = b.rgb;float display_age=kMature1;
