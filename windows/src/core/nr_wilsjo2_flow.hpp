@@ -162,12 +162,13 @@ static_assert(sizeof(IlPush) == 96, "il.comp's push block");
 // its depth pyramid in place of the stand-ins' maps), il_pp.comp's push block; its code below as it was
 struct IlState1 {
     Surf base[2], trust, tdbg, hist, inc[2][8], pyr[6], dpyr[6], depth[2], lf[2];
+    Surf ring[3], mv_comp, mv_dummy;
     uint32_t w = 0, h = 0, n = 0, cur = 0, bcur = 0, dcur = 0, frame = 0, last[8] = {};
     uint32_t cw = 0, ch = 0;   // (a dynamic resolution) the size its surfaces were made at (w x h their pictures)
     uint32_t pyr_n = 0;   // the passes the pyramid was made for (a wider one serves fewer)
-    bool valid = false, graded_last = false, lf_valid = false, depth_const = false;
+    bool valid = false, graded_last = false, lf_valid = false, depth_const = false, vprev_valid = false;
     int grade_form = 0;   // the Style grade's form last said (1 step by step, 2 closed form)
-    uint32_t preset = 0, lfcur = 0;
+    uint32_t preset = 0, lfcur = 0, ring_cur = 0;
 };
 struct IlPpPush { uint32_t ssize[2], dsize[2], mode, n, flags; };   // il_pp.comp's (28 bytes)
 // Interleaved's preset: 1 = 0.0.8.4's method, 2 = the newer one (research NR_IL_PRESET=1|2 over the setting)
@@ -245,7 +246,8 @@ inline nr::fast::Settings fast_settings(const Settings& s) {   // (nr_fast_passe
 }
 
 inline void il_release1(FlowIo& io, IlState1& l) {
-    for (Surf* x : {&l.base[0], &l.base[1], &l.trust, &l.tdbg, &l.hist, &l.depth[0], &l.depth[1]}) io.retire(*x);
+    for (Surf* x : {&l.base[0], &l.base[1], &l.trust, &l.tdbg, &l.hist, &l.depth[0], &l.depth[1], &l.mv_comp, &l.mv_dummy}) io.retire(*x);
+    for (Surf& x : l.ring) io.retire(x);
     for (auto& a : l.inc) for (Surf& x : a) io.retire(x);
     for (Surf& x : l.pyr) io.retire(x);
     for (Surf& x : l.dpyr) io.retire(x);
@@ -317,6 +319,9 @@ inline bool il_ensure1(FlowIo& io, IlState1& l, uint32_t w, uint32_t h, uint32_t
         make(l.trust, Fmt::kR16F, cw, ch);
         make(l.tdbg, Fmt::kHalf, 1, 1);   // (the debug view's: not on a wilsjo2 layer)
         make(l.hist, Fmt::kHalf, cw, ch);
+        for (Surf& x : l.ring) make(x, Fmt::kRG32F, cw, ch);
+        make(l.mv_comp, Fmt::kRG16F, 1, 1);
+        make(l.mv_dummy, Fmt::kRG32F, 1, 1);
         for (Surf& x : l.depth) make(x, Fmt::kR32F, cw, ch);
         if (preset == 2u) for (Surf& x : l.lf) make(x, Fmt::kHalf, 2 * ((cw + 7) / 8), (ch + 7) / 8);
         uint32_t pw = cw, ph = ch;
@@ -334,11 +339,12 @@ inline bool il_ensure1(FlowIo& io, IlState1& l, uint32_t w, uint32_t h, uint32_t
     }
     if (!ok) { il_release1(io, l); return false; }
     l.w = w; l.h = h; l.cw = cw; l.ch = ch; l.n = n; l.preset = preset;
-    if (!carry) l.valid = false;
+    if (!carry) { l.valid = false; l.vprev_valid = false; }
     if (io.sized()) {   // (their pictures this size's)
         for (Surf& x : l.base) io.resize(x, w, h);
         io.resize(l.trust, w, h);
         io.resize(l.hist, w, h);
+        for (Surf& x : l.ring) io.resize(x, w, h);
         for (Surf& x : l.depth) io.resize(x, w, h);
         for (Surf& x : l.lf) io.resize(x, 2 * ((w + 7) / 8), (h + 7) / 8);
         uint32_t pw = w, ph = h;
@@ -349,7 +355,10 @@ inline bool il_ensure1(FlowIo& io, IlState1& l, uint32_t w, uint32_t h, uint32_t
         }
         for (auto& a : l.inc) for (Surf& x : a) io.resize(x, w, h);
     }
-    if (carry && !il_carry1(io, l, ow, oh)) l.valid = false;   // (a recording it could not make: the passes start over)
+    if (carry) {
+        l.vprev_valid = false;
+        if (!il_carry1(io, l, ow, oh)) l.valid = false;   // (a recording it could not make: the passes start over)
+    }
     return true;
 }
 
@@ -462,6 +471,15 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
     bool moved = false;
     // (research NR_IL_DEBUG, as on a RenoDX layer: 1 the moved increments not used shown red, 3 the game's depth)
     static const int dbg = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && (e[0] == '1' || e[0] == '3') ? e[0] - '0' : 0; }();
+    static const bool il_trust_on = [] { const char* e = std::getenv("NR_IL_TRUST"); return !(e && e[0] == '0'); }();
+    static const bool il_judge_on = [] { const char* e = std::getenv("NR_IL_JUDGE"); return e && e[0] == '1'; }();
+    static const uint32_t il_vprev_mode = [] {
+        const char* e = std::getenv("NR_IL_VPREV");
+        return e && e[0] ? uint32_t(std::atoi(e)) : 2u;
+    }();
+    const uint32_t vprev_flag = !L.vprev_valid ? 0u
+                              : il_vprev_mode == 1u ? 8388608u
+                              : il_vprev_mode == 2u ? 16777216u : 0u;
     struct Use { uint32_t binding; Surf surf; bool storage; };
     const auto run = [&](uint32_t program, uint32_t step, const std::vector<Use>& uses, const void* push, uint32_t bytes,
                          uint32_t gx, uint32_t gy) {
@@ -490,16 +508,17 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
         if (mode == 0u) L.cur ^= 1u;
         const uint32_t d = L.cur, od = d ^ 1u;
         ip.mode = mode; ip.slot = slot;
-        ip.flags = (stable && (mode == 6u || mode == 1u) && L.lf_valid ? 16u : 0u) | (stable && depth ? 131072u : 0u) | (move ? 1u : 0u) | (mode == 0u && move ? 2u : 0u) | 268435456u | (move ? 8u : 0u) | (moved ? 64u : 0u) |
+        ip.flags = (stable && (mode == 6u || mode == 1u) && L.lf_valid ? 16u : 0u) | (stable && depth ? 131072u : 0u) | (move ? 1u : 0u) | (mode == 0u && move ? 2u : 0u) | (move && il_trust_on ? 4u : 0u) | 268435456u | (move ? 8u : 0u) | (mode == 1u && il_judge_on && moved ? 32u : 0u) | (moved ? 64u : 0u) |
                    (mode == 0u && move ? 536870912u : 0u) | (mode == 0u && move && depth ? 1073741824u : 0u) |
                    (move ? 128u : 0u) | (depth && move ? 256u : 0u) | (depth && move && s.fast_interleaved_depth_disocclusion ? 512u : 0u) | (tmpl.depth_inverted ? 1024u : 0u) |
                    (graded ? 2048u : 0u) | (mode == 1u && moved ? 65536u : 0u) | (move ? 524288u | 1048576u : 0u) |
+                   (move ? vprev_flag : 0u) |
                    (move ? 33554432u : 0u) | (mode == 4u && depth ? 67108864u : 0u) |
                    (mode == 1u && moved && dbg ? 262144u : 0u) | (mode == 1u && moved && dbg == 3 ? 4194304u : 0u);
         std::vector<Use> u{{0, o.f_in, true}, {1, o.f_out, true}, {2, L.base[L.bcur], true}, {3, f.motion, false},
                            {20, L.hist, true}, {21, L.base[L.bcur ^ 1u], false}, {22, L.trust, true},
                            {29, depth ? f.depth : L.depth[L.dcur ^ 1u], false}, {30, L.depth[L.dcur], true},
-                           {31, L.depth[L.dcur ^ 1u], false}, {36, L.depth[L.dcur ^ 1u], false}, {43, L.tdbg, true}};
+                           {31, L.depth[L.dcur ^ 1u], false}, {36, L.ring[(L.ring_cur + 2u) % 3u], false}, {43, L.tdbg, true}};
         for (uint32_t i = 0; i < 8; ++i) {
             u.push_back({4 + i, L.inc[od][i < n ? i : 0], false});
             u.push_back({12 + i, L.inc[d][i < n ? i : 0], true});
@@ -541,6 +560,17 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
         c.external_history = true;
         return io.network(c) == 0;
     };
+    if (il_vprev_mode) {
+        const struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, cur, age; } vp{
+            {mw, mh}, {ip.mbase[0], ip.mbase[1]}, {ip.mgrid[0], ip.mgrid[1]}, {ip.mscale[0], ip.mscale[1]}, 0u, L.ring_cur, 0u};
+        const Surf idle_r = L.ring[(L.ring_cur + 1u) % 3u];
+        std::vector<Use> vb{{0u, f.motion, false}, {7u, L.mv_comp, true}};
+        for (uint32_t i = 0; i < 3u; ++i) {
+            vb.push_back({1u + i, idle_r, false});
+            vb.push_back({4u + i, i == L.ring_cur ? L.ring[i] : L.mv_dummy, true});
+        }
+        if (!run(8u, 0u, vb, &vp, sizeof vp, (mw + 15) / 16, (mh + 15) / 16)) return false;
+    }
     if (depth) { L.dcur ^= 1u; if (!il(5u, 0u, false)) return false; L.depth_const = false; }
     else if (stable && !L.depth_const) {
         if (!il(5u, 0u, false)) return false;
@@ -566,6 +596,8 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
         if (!il(1u, slot, false)) return false;
         L.last[slot] = L.frame++;
     }
+    L.ring_cur = (L.ring_cur + 1u) % 3u;
+    if (il_vprev_mode) L.vprev_valid = true;
     for (uint32_t k = 0; k < n && k < o.fresh.size(); ++k) o.fresh[k] = false;
     return true;
 }
