@@ -333,7 +333,7 @@ struct Built {
     // Further activation arenas (AcoNetwork::arena(k), k >= 1: a layer's own - unidirectional frame reuse split, its network
     // in parts: a stack's pass 1, or its one pass beside another layer on this network), each with its RDNA3 twin, made at its
     // first use (zero: fresh committed resources), and what split_runs_abandoned was when it last ran there
-    struct Arena { ID3D12Resource *act = nullptr, *act_e = nullptr; uint64_t abandoned_seen = 0; };
+    struct Arena { ID3D12Resource *act = nullptr, *act_e = nullptr, *table = nullptr; uint64_t abandoned_seen = 0; bool table_uav = false; };
     std::map<uint32_t, Arena> arenas;
     bool table_uav = false;                       // the table buffer's state: UNORDERED_ACCESS (else COPY_DEST)
     uint64_t used = 0;
@@ -353,7 +353,7 @@ struct Built {
         release(done);
         release(act); release(wgt); release(wgt_upload); release(stand); release(noise); release(sink); release(table);
         release(act_e); release(wgt_e); release(wgt_e_upload);
-        for (auto& [k, a] : arenas) { release(a.act); release(a.act_e); }
+        for (auto& [k, a] : arenas) { release(a.act); release(a.act_e); release(a.table); }
     }
 };
 
@@ -1194,9 +1194,15 @@ public:
                     if (extra->act_e) nr::vram::track_d3d12(device_, extra->act_e, nr::vram::kActivations);
                 }
             }
-            if (!extra->act || (b->rdna3 && !extra->act_e) || (extra->act->GetGPUVirtualAddress() >> 48) != 0 ||
+            {
+                nr::vram::Scope s_tab(nr::vram::kUnset, b->net);
+                extra->table = buffer(device_, D3D12_HEAP_TYPE_DEFAULT, b->slot_bytes, D3D12_RESOURCE_STATE_COPY_DEST, true);
+                if (extra->table) nr::vram::track_d3d12(device_, extra->table, nr::vram::kUnset);
+            }
+            extra->table_uav = false;
+            if (!extra->act || !extra->table || (b->rdna3 && !extra->act_e) || (extra->act->GetGPUVirtualAddress() >> 48) != 0 ||
                 (extra->act_e && (extra->act_e->GetGPUVirtualAddress() >> 48) != 0)) {
-                release(extra->act); release(extra->act_e);
+                release(extra->act); release(extra->act_e); release(extra->table);
                 *why = "a layer's own working memory (unidirectional frame reuse, split) could not be made";
                 return false;
             }
@@ -1206,13 +1212,15 @@ public:
         }
         ID3D12Resource* const arena_act = extra ? extra->act : b->act;
         ID3D12Resource* const arena_act_e = extra ? extra->act_e : b->act_e;
+        ID3D12Resource* const arena_table = extra ? extra->table : b->table;
+        bool& arena_table_uav = extra ? extra->table_uav : b->table_uav;
         const uint64_t act_va = arena_act->GetGPUVirtualAddress(), wgt_va = b->wgt->GetGPUVirtualAddress();
         // RDNA3's FP16 twins (0 on RDNA4)
         const uint64_t act_e_va = arena_act_e ? arena_act_e->GetGPUVirtualAddress() : 0;
         const uint64_t wgt_e_va = b->wgt_e ? b->wgt_e->GetGPUVirtualAddress() : 0;
         const uint64_t stand_va = b->stand->GetGPUVirtualAddress();
         const uint64_t sink_va = b->sink->GetGPUVirtualAddress();
-        const uint64_t table_va = b->table->GetGPUVirtualAddress();
+        const uint64_t table_va = arena_table->GetGPUVirtualAddress();
         const uint64_t params_va = table_va + uint64_t(b->tables) * kTableBytes;
         // (Passes (fast) Interleaved: the pass's history as it made it, read in place of the feature's; with external
         // history, HIST_STORE binds the 1x1 sink: the post block's stores outside it are dropped, its pixel (0, 0) lands
@@ -1499,11 +1507,11 @@ public:
             std::memcpy(ring + uint64_t(b->tables) * kTableBytes + kPreParamsAt, params, sizeof params);
         }
         const uint32_t lo = n_noise ? 0 : base;
-        if (b->table_uav) transition(cmd, b->table, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        cmd->CopyBufferRegion(b->table, uint64_t(lo) * kTableBytes, slot_buf->buf, slot_off + uint64_t(lo) * kTableBytes,
+        if (arena_table_uav) transition(cmd, arena_table, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyBufferRegion(arena_table, uint64_t(lo) * kTableBytes, slot_buf->buf, slot_off + uint64_t(lo) * kTableBytes,
                               b->slot_bytes - uint64_t(lo) * kTableBytes);
-        transition(cmd, b->table, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        b->table_uav = true;
+        transition(cmd, arena_table, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        arena_table_uav = true;
         // The slot's frame number back where the CPU can see it: once it lands, this record's copy has run.
         cmd->CopyBufferRegion(b->done, uint64_t(frame % kDoneSlots) * 8, slot_buf->buf, slot_off + b->slot_bytes, 8);
 
