@@ -546,7 +546,7 @@ struct Stage::Impl {
     // Passes (fast) Interleaved's: [0] il (preset 2; a pipeline per step, specialization constant 0), and preset 1's
     // (0.0.8.4's method): [1] il_pp, [2] il0 with its own pipelines per step; [3] / [4] il / il0 with the Style grade in
     // closed form ([Network] Style Grade Acceleration), made when a frame first grades with it (il_dir: their folder)
-    std::array<FastProgram, 8> il{};   // ([5] / [6] / [7]: il_carry RGBA16F / RGBA32F / R32F - a dynamic resolution)
+    std::array<FastProgram, 9> il{};   // ([5] / [6] / [7]: il_carry RGBA16F / RGBA32F / R32F; [8]: il_mv)
     std::array<VkPipeline, 8> il0_steps{};
     std::array<VkPipeline, 8> il_steps{};
     std::array<VkPipeline, 8> il_ga_steps{}, il0_ga_steps{};
@@ -890,6 +890,7 @@ Stage::Stage(const HostDevice& host, const std::string& shaders) : impl_(std::ma
         m.load_program(m.il[5], shaders + "/wilsjo2_il_carry16f.spv", 48);
         m.load_program(m.il[6], shaders + "/wilsjo2_il_carry32f.spv", 48);
         m.load_program(m.il[7], shaders + "/wilsjo2_il_carryr32f.spv", 48);
+        m.load_program(m.il[8], shaders + "/wilsjo2_il_mv.spv", 44);
         m.il_dir = shaders;
         m.il_loaded = m.fast_loaded;
         if (!m.il_loaded) m.il_clear();
@@ -1061,7 +1062,7 @@ void Stage::record_il(VkCommandBuffer cmd, uint32_t program, uint32_t step, cons
         return;
     }
     Impl& m = *impl_;
-    if (!m.il_loaded || program > 7u) throw std::runtime_error("wilsjo2 stage: no Interleaved program");
+    if (!m.il_loaded || program > 8u) throw std::runtime_error("wilsjo2 stage: no Interleaved program");
     if (program >= 3u && !m.il[program].pipeline) {   // (Style Grade Acceleration's, made at its first use)
         try {
             if (program == 3u) m.load_program(m.il[3], m.il_dir + "/wilsjo2_il_ga.spv", 96, 0x7Bu, m.il_ga_steps.data());
@@ -1073,10 +1074,10 @@ void Stage::record_il(VkCommandBuffer cmd, uint32_t program, uint32_t step, cons
     }
     const Impl::FastProgram& pr = m.il[program];
     Impl::Slot& s = m.slot();
-    if (!s.il_pool) {   // a recording's Interleaved work: up to 8 sets (il binds 21 sampled and 18 storage images)
-        const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8 * 28}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 * 20}};
+    if (!s.il_pool) {   // a recording's Interleaved work: up to 16 sets (il binds 21 sampled and 18 storage images)
+        const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16 * 28}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16 * 20}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pi.maxSets = 8; pi.poolSizeCount = 2; pi.pPoolSizes = sizes;
+        pi.maxSets = 16; pi.poolSizeCount = 2; pi.pPoolSizes = sizes;
         check(vkCreateDescriptorPool(m.device, &pi, nullptr, &s.il_pool), "Interleaved descriptor pool");
     }
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -1108,7 +1109,7 @@ void Stage::record_il(VkCommandBuffer cmd, uint32_t program, uint32_t step, cons
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pr.layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, pr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, std::min(bytes, pr.push_bytes), push);
     static const char* const names[] = {"il0", "il1", "il2", "il3", "il4", "il5", "il6", "il7"};
-    const char* name = program == 1u ? "il_pp" : program >= 5u ? "il_carry" : names[std::min(step, 7u)];
+    const char* name = program == 1u ? "il_pp" : program == 8u ? "il_mv" : program >= 5u ? "il_carry" : names[std::min(step, 7u)];
     m.prof_mark(s, cmd, name, false);
     vkCmdDispatch(cmd, gx, gy, 1);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
