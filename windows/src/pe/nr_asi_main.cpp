@@ -845,9 +845,9 @@ void match_layers(Tracked& t, const Chain& chain) {
 }
 
 // NR Control's row of a layer: where it runs this frame, or why it does not (nr::control::LayerStatus).
-void layer_note(const Layer& l, uint32_t placement, uint32_t state, const char* note) {
+void layer_note(const Layer& l, uint32_t placement, uint32_t state, const char* note, bool keep_reuse = false) {
     nr::pe::control::layer_ran(row_number(l), l.cfg.processing == nr::pe::Processing::kWilsjo2 ? 1u : 0u, placement, state,
-                               note);
+                               note, keep_reuse);
 }
 
 // A layer after the upscaler on an output it cannot write in place, when no copy of ours could be made (its format
@@ -3043,8 +3043,8 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             if (!pl.w2) { pl.w2 = nr::asi::wilsjo2_owner(); nr::asi::wilsjo2_owner_at_present(*pl.w2); }
             route::CallNetwork network(layer.network);
             route::CallLayer number(row_number(layer));
-            // the row before the run: what the model says of it during the run (passed through, building) stays
-            layer_note(layer, 2, 3, "not recorded yet");
+            // A standalone rebuild has no network call to report the layer again. Anchors and failures report as usual.
+            layer_note(layer, 2, 3, "not recorded yet", ws.frame_reuse && !age.gathering());
             bool done_run = false;
             // HDR10 with the picture shown late (frame reuse alone - a group converts its own anchors): the frames' PQ
             // pictures kept, the shown one's alpha and fallback colour with its picture

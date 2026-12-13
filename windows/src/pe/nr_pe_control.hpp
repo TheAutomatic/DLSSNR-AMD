@@ -63,7 +63,7 @@ nr::control::Shared* page();
 // The .asi's NR chain, for NR Control's status: the layers there are now (rows of others are emptied), and one layer's
 // row at a run - what ran where, or why it did not (`state` as nr::control::LayerStatus, `note` the reason).
 void chain_layers(const std::vector<int>& numbers);
-void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t state, const char* note);
+void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t state, const char* note, bool keep_reuse = false);
 // A layer's setup changed (processing, placement, network): its row's readings (sizes, passes, network, costs, engine
 // data) go until it runs as it is now.
 void layer_reuse_group(int number,bool ready,float share,const char* reason);

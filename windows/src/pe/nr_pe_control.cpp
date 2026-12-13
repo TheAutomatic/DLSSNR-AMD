@@ -616,7 +616,7 @@ void latency_facts(uint32_t al_state, float period_ms, float latency_ms, uint32_
     s->latency_updated = uint32_t(GetTickCount64());
 }
 
-void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t state, const char* note) {
+void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t state, const char* note, bool keep_reuse) {
     {   // a layer the chain no longer has (a Present that waited for its slot while the chain changed): no row again
         std::lock_guard<std::mutex> g(g_chain_lock);
         if (g_chain_known && std::find(g_chain.begin(), g_chain.end(), number) == g_chain.end()) return;
@@ -634,12 +634,13 @@ void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t sta
     }
     r->processing = processing;
     r->placement = placement;
+    r->updated = uint32_t(GetTickCount64());
+    if (keep_reuse && r->state == 1u && r->reuse == 1u) return;
     r->state = state;
     if (state != 1u) r->gpu_ms = r->network_ms = 0.f;
     std::snprintf(r->note, sizeof r->note, "%s", note ? note : "");
-    r->updated = uint32_t(GetTickCount64());
     // a skip with no run after it is a state (the run's own result comes through report()); the place noted before a
-    // run (state 1, "not recorded yet") is not
+    // run ("not recorded yet") is not
     if (state == 3u && std::strcmp(r->note, "not recorded yet") != 0) nr::pe::events::layer_state(number, state, r->note);
 }
 
