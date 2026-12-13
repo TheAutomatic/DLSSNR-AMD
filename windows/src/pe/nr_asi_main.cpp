@@ -1501,8 +1501,9 @@ void late_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
 // UI included - on a command list of ours from a ring of eight on the queue it presents on, the processing the ReShade
 // routes run (Session::RenoDXFrame::present). Their guides are the game's motion vectors and depth, copied at its
 // evaluate (the game may reuse them by the Present); the Present takes the newest copy that is submitted and ordered
-// before it - on the presenting queue, or already complete on another - of the back buffer's aspect and at most 8
-// presents or 250 ms old. Without one (or NRPresentGuides = 2) neutral guides: no motion, no depth (RenoDX's).
+// before it, of the back buffer's aspect and at most 8 presents or 250 ms old. Our Present queue can wait on another
+// queue's capture fence; on DLSS-G's list a cross-queue copy must already be complete.
+// Without one (or NRPresentGuides = 2) neutral guides: no motion, no depth (RenoDX's).
 // The encoding comes from the colour space the game set (SetColorSpace1; never set: scRGB for an FP16 back buffer,
 // else sRGB - ReShade 6.8.0's d3d12::swapchain_impl::get_color_space, which RenoDX reads), NRPresentEncoding forcing one
 // the back buffer can carry; a swap chain
@@ -2556,8 +2557,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         if (!ordered[k] || !fresh(gs) || (guides && gs.serial < guides->serial)) continue;
         guides = &gs;
     }
-    {   // (diagnostic, at most every 5 s: a newer capture exists than the one this Present may read - the game's frame on
-        // another queue not known done; at DLSS-G's evaluate a picture of this frame then gets an older frame's vectors)
+    {   // A newer capture may still be unsubmitted, lack a signal or, at DLSS-G's evaluate, be pending on another queue.
         static ULONGLONG said_ms = 0;
         const ULONGLONG now_ms = GetTickCount64();
         if (newest_any && (!guides || guides->serial < newest_any) && now_ms - said_ms >= 5000) {
@@ -2977,9 +2977,8 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             // most 8 presents or 250 ms old), each capture once. Its guide regions are scaled to the frame as after the
             // upscaler (nr_wilsjo2_flow.hpp), so an output of another size than the back buffer (a game that scales its
             // output into the window) serves as RenoDX's does. It used to take only a capture of this or the previous
-            // frame: one whose list ran on another queue is ordered before a Present only once that list finished, by
-            // then two presents old, so in such a game (3 runs in 11 s) the layer waited and the network was freed as
-            // idle again and again.
+            // frame. When cross-queue captures had to finish first they could already be two presents old, so in
+            // one game (3 runs in 11 s) the layer waited and the network was repeatedly freed as idle.
             GuideSet* g = nullptr;
             for (uint32_t k = 0; k < kD12GuideSets; ++k) {
                 GuideSet& gs = g_present.sets[k];
