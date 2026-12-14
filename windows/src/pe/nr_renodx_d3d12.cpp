@@ -56,6 +56,17 @@ DXGI_FORMAT uav_format_of(DXGI_FORMAT f) {
         default: return f;
     }
 }
+bool is_unorm01_format(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+            return true;
+        default:
+            return false;
+    }
+}
 
 // ---- look_stage.hpp's host side, verbatim from nr_renodx.cpp (device-independent) ------------------------
 namespace look {
@@ -582,7 +593,7 @@ struct Stage::Impl {
         uint32_t w = 0, h = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     };
-    Tex original, proxy, neural, look_out, decoded, decoded_alt, block_mean, up_proxy, up_neural, motion;
+    Tex original, direct_in_copy, hdr_proxy, hdr_neural, proxy, neural, look_out, decoded, decoded_alt, block_mean, up_proxy, up_neural, motion;
     // NRSpatialCompression: the game's motion vectors (normalised units of the packed grid) and depth on the packed grid
     Tex fov_motion, fov_depth;
     Tex band_a, band_b, band_max_a, band_max_b;
@@ -592,14 +603,17 @@ struct Stage::Impl {
     bool prep_state_fresh = false;
     ID3D12Resource* lin_proxy = nullptr, * lin_neural = nullptr, * lin_mv = nullptr, * lin_depth = nullptr;
     bool heap_alias_ok = false;
-    ID3D12Heap* alias_heap_a = nullptr;   // backs lin_proxy + neural (disjoint when !fast_lin)
-    ID3D12Heap* alias_heap_b = nullptr;   // backs lin_neural + look_out (disjoint when look runs)
+    ID3D12Heap* alias_heap_a = nullptr;   // backs lin_proxy + neural + hdr_proxy
+    ID3D12Heap* alias_heap_b = nullptr;   // backs lin_neural + look_out + hdr_neural
     ID3D12Resource* alias_a_active = nullptr;
     ID3D12Resource* alias_b_active = nullptr;
     bool alias_a_dirty = false;
     bool alias_b_dirty = false;
     bool neural_aliased = false;
     bool look_out_aliased = false;
+    bool hdr_proxy_aliased = false;
+    bool hdr_neural_aliased = false;
+    int logged_direct_mode = -1;
     bool decoded_storage = false;
     bool decoded_load = false;
     bool prep_was_on = false;
@@ -1968,6 +1982,23 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                                    src_fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
                                    src_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) &&
                                   src_desc.Width >= W && src_desc.Height >= H;
+    const bool is_rdna4 = nr::pe::d3d12_passthrough::arch() == nr::arch::GpuArch::rdna4;
+    const bool no_split = !f.cmd_now;
+    const bool look_wanted = look::dispatched(ls, transport_now);
+    const bool area_enc = ls.upsample == look::kUpsampleAreaInput && transport_now;
+    const bool sdr_fast_lin = !v6 && !prep_on && !fast && !il_on && !look_wanted && !sdr_restore && !debug_show &&
+                              !area_enc && sdr_unit_transfers(passes) && NW == W && NH == H;
+    const bool v6_fast_lin = v6 && !prep_on && !fast && !il_on && !look_wanted && !debug_show;
+    const bool fast_lin = sdr_fast_lin || v6_fast_lin;
+    const bool direct_in = in_srgb ? (f.colour != f.output && sdr_fast_lin)
+                                   : (f.colour != f.output || v6 || sdr_fast_lin);
+    bool direct_mv = false;
+    uint32_t direct_mv_srd[8] = {};
+    float direct_mv_region[4] = {1.f, 1.f, 0.f, 0.f};
+    bool direct_io = false;
+    uint32_t direct_in_srd[8] = {}, direct_out_srd[8] = {};
+    bool v6_tiled_io = false;
+    uint32_t hdr_in_srd[8] = {}, hdr_out_srd[8] = {};
     {
         std::string why;
         if (motion_wanted && have_motion) {
@@ -2073,22 +2104,79 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 if (!exposure_1x1.res) { record_ok_ = false; return 0; }
             }
         }
-        const uint64_t mv_bytes_need = uint64_t(lin_pitch(NW, 8)) * NH * 8;
-        if (have_motion && (!lin_mv || lin_mv->GetDesc().Width < mv_bytes_need)) {
-            if (ID3D12Resource* nm = make_buffer(mv_bytes_need, nullptr)) { drop_buf(lin_mv); lin_mv = nm; }
-        }
         const bool net_wants_depth_pre = have_motion && f.depth && !f.motion_without_depth;
         const uint64_t depth_bytes_need = uint64_t(lin_pitch(NW, 16)) * NH * 16;
         if (net_wants_depth_pre && (!lin_depth || lin_depth->GetDesc().Width < depth_bytes_need)) {
             if (ID3D12Resource* nd = make_buffer(depth_bytes_need, nullptr)) { drop_buf(lin_depth); lin_depth = nd; }
         }
-        const bool look_wanted_pre = look::dispatched(ls, transport_now);
-        const bool area_enc_pre = ls.upsample == look::kUpsampleAreaInput && transport_now;
-        const bool sdr_fast_lin_pre = !v6 && !prep_on && !fast && !il_on && !look_wanted_pre && !sdr_restore && !debug_show &&
-                                      !area_enc_pre && sdr_unit_transfers(passes) && NW == W && NH == H;
-        const bool v6_fast_lin_pre = v6 && !prep_on && !fast && !il_on && !look_wanted_pre && !debug_show;
-        const bool fast_lin_pre = sdr_fast_lin_pre || v6_fast_lin_pre;
-        if (!fast_lin_pre) {
+
+        // Probe direct hardware tiled SRDs before any buffer allocation or command recording.
+        if (have_motion && is_rdna4 && no_split && f.motion && f.motion != f.colour && f.motion != f.output &&
+            (!net_wants_depth_pre || f.motion != f.depth)) {
+            const DXGI_FORMAT mfmt = srv_format_of(motion_desc.Format);
+            if (mfmt != DXGI_FORMAT_UNKNOWN && motion_desc.Width > 0 && motion_desc.Height > 0 &&
+                outer_pool.read_srv_srd(f.motion, mfmt, direct_mv_srd)) {
+                direct_mv = true;
+                const float mtw = float(motion_desc.Width), mth = float(motion_desc.Height);
+                direct_mv_region[0] = float(f.motion_w) / mtw;
+                direct_mv_region[1] = float(f.motion_h) / mth;
+                direct_mv_region[2] = float(f.motion_x) / mtw;
+                direct_mv_region[3] = float(f.motion_y) / mth;
+            }
+        }
+        const uint64_t mv_bytes_need = uint64_t(lin_pitch(NW, 8)) * NH * 8;
+        if (have_motion && !direct_mv && (!lin_mv || lin_mv->GetDesc().Width < mv_bytes_need)) {
+            if (ID3D12Resource* nm = make_buffer(mv_bytes_need, nullptr)) { drop_buf(lin_mv); lin_mv = nm; }
+        }
+
+        // Direct tiled hardware I/O SRDs for SDR [0,1] UNORM single-pass (RDNA 4): skips kSdrEncodeLin + kSdrDecodeLin.
+        bool want_direct_in_copy = false;
+        if (sdr_fast_lin && passes == 1 && is_rdna4 && no_split && direct_out && !in_srgb) {
+            float p0_transfer = 1.f, p0_color = 1.f;
+            strengths(settings, 0, &p0_transfer, &p0_color);
+            const D3D12_RESOURCE_DESC out_d = f.output->GetDesc();
+            const DXGI_FORMAT out_uav_fmt = uav_format_of(out_d.Format);
+            if (p0_color == 1.0f && p0_transfer == 1.0f &&
+                src_desc.Width == W && src_desc.Height == H && out_d.Width == W && out_d.Height == H &&
+                is_unorm01_format(src_fmt) && out_uav_fmt != DXGI_FORMAT_UNKNOWN &&
+                is_unorm01_format(out_uav_fmt) && typed_uav(out_uav_fmt)) {
+                ID3D12Resource* direct_in_res = f.colour;
+                if (f.colour == f.output) {
+                    want_direct_in_copy = true;
+                    if (!direct_in_copy.res || direct_in_copy.w != W || direct_in_copy.h != H || direct_in_copy.format != src_fmt) {
+                        drop(direct_in_copy);
+                        std::string why_copy;
+                        direct_in_copy = make_tex(W, H, src_fmt, false, &why_copy);
+                    }
+                    direct_in_res = direct_in_copy.res;
+                }
+                if (direct_in_res &&
+                    outer_pool.read_srv_srd(direct_in_res, src_fmt, direct_in_srd) &&
+                    outer_pool.read_uav_srd(f.output, out_uav_fmt, direct_out_srd)) {
+                    direct_io = true;
+                }
+            }
+        }
+        if (!want_direct_in_copy && direct_in_copy.res) drop(direct_in_copy);
+
+        // Retire mutually exclusive aliased heap users symmetrically before placing on alias_heap_a.
+        const auto drop_hdr_tiled = [&] {
+            if (hdr_proxy.res) {
+                if (alias_a_active == hdr_proxy.res) alias_a_active = nullptr;
+                hdr_proxy_aliased = false;
+                drop(hdr_proxy);
+            }
+            if (hdr_neural.res) {
+                if (alias_b_active == hdr_neural.res) alias_b_active = nullptr;
+                hdr_neural_aliased = false;
+                drop(hdr_neural);
+            }
+        };
+        const bool want_hdr_tiled = v6_fast_lin && is_rdna4 && no_split && capNW == NW && capNH == NH;
+        if (!want_hdr_tiled) drop_hdr_tiled();
+
+        // Retire !fast_lin textures before placing HDR tiled textures on alias_heap_a.
+        if (!fast_lin) {
             if (!proxy.res) proxy = make_tex(capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why);
             if (!neural.res) {
                 neural = make_placed_tex(alias_heap_a, capNW, capNH, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -2102,9 +2190,40 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             drop(proxy);
             drop(neural);
         }
-        const bool direct_in_pre = in_srgb ? (f.colour != f.output && sdr_fast_lin_pre)
-                                           : (f.colour != f.output || v6 || sdr_fast_lin_pre);
-        if (!direct_in_pre && !original.res) {
+
+        // Tiled HDR Direct-IO (RDNA 4): keep kEncode6 / kResolve6 tiled RGBA16F and pass hardware tiled SRDs
+        // straight to the network, skipping linear-buffer pitch/staging overhead.
+        if (want_hdr_tiled) {
+            if ((hdr_proxy.res && (hdr_proxy.w != NW || hdr_proxy.h != NH)) ||
+                (hdr_neural.res && (hdr_neural.w != NW || hdr_neural.h != NH))) {
+                drop_hdr_tiled();
+            }
+            if (!hdr_proxy.res) {
+                hdr_proxy = make_placed_tex(alias_heap_a, NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                hdr_proxy_aliased = hdr_proxy.res != nullptr;
+                if (!hdr_proxy.res) {
+                    std::string why_hdr;
+                    hdr_proxy = make_tex(NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why_hdr);
+                }
+            }
+            if (!hdr_neural.res) {
+                hdr_neural = make_placed_tex(alias_heap_b, NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                hdr_neural_aliased = hdr_neural.res != nullptr;
+                if (!hdr_neural.res) {
+                    std::string why_hdr;
+                    hdr_neural = make_tex(NW, NH, DXGI_FORMAT_R16G16B16A16_FLOAT, true, &why_hdr);
+                }
+            }
+            if (hdr_proxy.res && hdr_neural.res &&
+                outer_pool.read_srv_srd(hdr_proxy.res, DXGI_FORMAT_R16G16B16A16_FLOAT, hdr_in_srd) &&
+                outer_pool.read_uav_srd(hdr_neural.res, DXGI_FORMAT_R16G16B16A16_FLOAT, hdr_out_srd)) {
+                v6_tiled_io = true;
+            } else {
+                drop_hdr_tiled();
+            }
+        }
+
+        if (!direct_in && !original.res) {
             original = make_tex(W, H, cfg.frame_format, false, &why);
             if (!original.res) { record_ok_ = false; return 0; }
         }
@@ -2239,15 +2358,19 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
         }
     } guide_restore{*this, cmd};
 
-    const bool lin_mv_ready = have_motion && lin_mv && lin_mv->GetDesc().Width >= uint64_t(lin_pitch(NW, 8)) * NH * 8;
+    const bool lin_mv_ready = !direct_mv && have_motion && lin_mv && lin_mv->GetDesc().Width >= uint64_t(lin_pitch(NW, 8)) * NH * 8;
     const bool net_wants_depth = have_motion && f.depth && !f.motion_without_depth;
     const bool have_depth = net_wants_depth && lin_depth && lin_depth->GetDesc().Width >= uint64_t(lin_pitch(NW, 16)) * NH * 16;
 
-    // The network's guides, onto the network's extent (once a frame): kToMotion, kToDepth, and the initial encode
-    // write independent buffers and overlap until pass_net's UAV barrier.
-    {
+    // The network's guides, onto the network's extent (once a frame): Direct-MV reads f.motion via hardware SRD;
+    // otherwise kToMotion, kToDepth, and the initial encode write independent buffers until pass_net's UAV barrier.
+    if (direct_mv) {
+        ensure(cmd, f.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        guide_restore.motion = f.motion;
+        guide_restore.motion_st = f.motion_state;
+    } else if (lin_mv_ready) {
         struct { uint32_t w, h, what, pad; float region[4]; } c{NW, NH, 0, 0, {1.f, 1.f, 0.f, 0.f}};
-        if (lin_mv_ready) {
+        {
             const D3D12_RESOURCE_DESC md = f.motion->GetDesc();
             const float mtw = float(md.Width), mth = float(md.Height);
             c.region[0] = float(f.motion_w) / mtw;
@@ -2302,18 +2425,9 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
         }
     }
 
-    const bool look_wanted = look::dispatched(ls, transport_now);
-    const bool area_enc = ls.upsample == look::kUpsampleAreaInput && transport_now;
-    const bool sdr_fast_lin = !v6 && !prep_on && !fast && !il_on && !look_wanted && !sdr_restore && !debug_show &&
-                              !area_enc && sdr_unit_transfers(passes) && NW == W && NH == H;
-    const bool v6_fast_lin = v6 && !prep_on && !fast && !il_on && !look_wanted && !debug_show;
-    const bool fast_lin = sdr_fast_lin || v6_fast_lin;
-
     // 1. The frame input: read in place when colour != output (including _SRGB on sdr_fast_lin), on v6 (where
     // linearize copies into work0 first), or on the SDR linear-buffer fast path; otherwise copied into `original`
     // so SDR decode / multi-pass / look can read `original`.
-    const bool direct_in = in_srgb ? (f.colour != f.output && sdr_fast_lin)
-                                   : (f.colour != f.output || v6 || sdr_fast_lin);
     Tex in_src{f.colour, W, H, src_fmt};
     if (!direct_in) {
         in_src = original;
@@ -2343,13 +2457,29 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
     if (v6) {
         // 2a. linearize: in_src -> work0, the linear source everything after reads (skipped when w0_frame aliases in_src).
         if (!w0_frame) {
-            const V6Constants lin = make_v6(s, f6, W, H, W, H, W, H, W, H, 0.f, 0.f, 0.f);
-            View srv[8] = {};
-            srv[0] = srv[1] = srv[2] = srv[3] = tv(in_src, false);
-            View uav[14] = {};
-            uav[0] = tv(work0, true);
-            dispatch(cmd, kLinearize, srv, uav, &lin, sizeof lin / 4, gx, gy);
-            if (!record_ok_) return 0;
+            if (direct_in && f6.encoding == 1u && src_fmt == work0.format &&
+                src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && src_desc.SampleDesc.Count == 1 &&
+                src_desc.Width >= W && src_desc.Height >= H) {
+                ensure(cmd, in_src.res, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                ensure(cmd, work0.res, D3D12_RESOURCE_STATE_COPY_DEST);
+                D3D12_TEXTURE_COPY_LOCATION csrc{}, cdst{};
+                csrc.pResource = in_src.res;
+                csrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                cdst.pResource = work0.res;
+                cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                const D3D12_BOX cbox{0, 0, 0, W, H, 1};
+                cmd->CopyTextureRegion(&cdst, 0, 0, 0, &csrc, &cbox);
+                cmd_touched_ = true;
+                ensure(cmd, work0.res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            } else {
+                const V6Constants lin = make_v6(s, f6, W, H, W, H, W, H, W, H, 0.f, 0.f, 0.f);
+                View srv[8] = {};
+                srv[0] = srv[1] = srv[2] = srv[3] = tv(in_src, false);
+                View uav[14] = {};
+                uav[0] = tv(work0, true);
+                dispatch(cmd, kLinearize, srv, uav, &lin, sizeof lin / 4, gx, gy);
+                if (!record_ok_) return 0;
+            }
             if (direct_in && f.colour == f.output) ensure(cmd, f.colour, f.colour_state);
         }
         // with Preprocess's exposure the frame is metered after its forward half; without it before (RenoDX's scale)
@@ -2497,7 +2627,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             continue;
         }
         // 3a. encode: the running image -> the proxy at the network's extent.
-        if (fast_lin && alias_heap_a && (neural_aliased || alias_a_dirty))
+        if (fast_lin && !direct_io && !v6_tiled_io && alias_heap_a && (neural_aliased || alias_a_dirty))
             use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
         if (v6) {
             if (prep_on && k > 0) {
@@ -2519,7 +2649,11 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 srv[0] = srv[1] = srv[2] = tv(prep_on ? work_p : ref, false);
                 srv[3] = units.absolute ? tv(w0, false) : tv(scale, false);
                 View uav[14] = {};
-                if (v6_fast_lin) {
+                if (v6_tiled_io) {
+                    if (hdr_proxy_aliased) use_alias(cmd, alias_a_active, alias_a_dirty, hdr_proxy.res);
+                    uav[0] = tv(hdr_proxy, true);
+                    dispatch(cmd, kEncode6, srv, uav, &enc, sizeof enc / 4, nx, ny, false);
+                } else if (v6_fast_lin) {
                     uav[1] = bv(lin_proxy, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, true);
                     dispatch(cmd, kEncode6Lin, srv, uav, &enc, sizeof enc / 4, nx, ny, false);
                 } else {
@@ -2527,6 +2661,23 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                     dispatch(cmd, kEncode6, srv, uav, &enc, sizeof enc / 4, nx, ny);
                 }
             }
+        } else if (sdr_fast_lin && direct_io) {
+            if (f.colour == f.output) {
+                ensure(cmd, f.colour, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                ensure(cmd, direct_in_copy.res, D3D12_RESOURCE_STATE_COPY_DEST);
+                D3D12_TEXTURE_COPY_LOCATION csrc{}, cdst{};
+                csrc.pResource = f.colour;
+                csrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                cdst.pResource = direct_in_copy.res;
+                cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                const D3D12_BOX cbox{0, 0, 0, W, H, 1};
+                cmd->CopyTextureRegion(&cdst, 0, 0, 0, &csrc, &cbox);
+                cmd_touched_ = true;
+                ensure(cmd, direct_in_copy.res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            } else {
+                ensure(cmd, f.colour, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            ensure(cmd, f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         } else if (sdr_fast_lin) {
             struct { uint32_t w, h, what, pad; uint32_t region[4]; } c{NW, NH, 0, (k == 0 && direct_in && in_srgb) ? 1u : 0u, {W, H, 0, 0}};
             View srv[8] = {};
@@ -2590,7 +2741,15 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
         // plain - Intensity 1, no Style grade)
         const auto pass_net = [&](Tex& net_in, uint32_t kk, bool reset, bool raw, uint64_t hist_va, bool ext_hist) -> bool {
             if (!record_ok_) return false;
-            if (!fast_lin) {
+            bool tex_direct_io = false;
+            uint32_t tex_in_srd[8] = {}, tex_out_srd[8] = {};
+            if (!fast_lin && is_rdna4 && no_split && net_in.res && neural.res &&
+                net_in.res != neural.res && net_in.w == NW && net_in.h == NH && neural.w == NW && neural.h == NH &&
+                outer_pool.read_srv_srd(net_in.res, srv_format_of(net_in.format), tex_in_srd) &&
+                outer_pool.read_uav_srd(neural.res, uav_format_of(neural.format), tex_out_srd)) {
+                tex_direct_io = true;
+            }
+            if (!fast_lin && !tex_direct_io) {
                 if (alias_heap_a && (neural_aliased || alias_a_dirty))
                     use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
                 if ((NW & 31u) == 0) {
@@ -2643,7 +2802,30 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             // RenoDX's guides: NRDepthMode overrides the game's depth direction, NRMVecScaleX / Y scale its motion
             // vectors (the network's and the look's).
             NetTemporal nt;
-            nt.motion_va = lin_mv_ready ? lin_mv->GetGPUVirtualAddress() : 0;
+            if (direct_mv) {
+                nt.motion_va = 0;
+                nt.motion_use_srd = true;
+                std::memcpy(nt.motion_srd, direct_mv_srd, sizeof direct_mv_srd);
+                std::memcpy(nt.motion_region, direct_mv_region, sizeof direct_mv_region);
+            } else {
+                nt.motion_va = lin_mv_ready ? lin_mv->GetGPUVirtualAddress() : 0;
+            }
+            if (direct_io) {
+                nt.in_use_srd = true;
+                std::memcpy(nt.in_srd, direct_in_srd, sizeof direct_in_srd);
+                nt.out_use_srd = true;
+                std::memcpy(nt.out_srd, direct_out_srd, sizeof direct_out_srd);
+            } else if (v6_tiled_io) {
+                nt.in_use_srd = true;
+                std::memcpy(nt.in_srd, hdr_in_srd, sizeof hdr_in_srd);
+                nt.out_use_srd = true;
+                std::memcpy(nt.out_srd, hdr_out_srd, sizeof hdr_out_srd);
+            } else if (tex_direct_io) {
+                nt.in_use_srd = true;
+                std::memcpy(nt.in_srd, tex_in_srd, sizeof tex_in_srd);
+                nt.out_use_srd = true;
+                std::memcpy(nt.out_srd, tex_out_srd, sizeof tex_out_srd);
+            }
             nt.motion_scale_x = f.motion_scale_x * mvec(0);
             nt.motion_scale_y = f.motion_scale_y * mvec(1);
             nt.depth_va = have_depth ? lin_depth->GetGPUVirtualAddress() : 0;
@@ -2657,15 +2839,37 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             nt.history_va = hist_va;
             nt.external_history = ext_hist;
             nt.have_motion = true;
-            // The net reaches these by raw address: lin_proxy and the guides are read (UAV), lin_neural is written (UAV).
-            // A real barrier each frame entry - the table is not evidence that the GPU moved.
-            if (alias_heap_b && (look_out_aliased || alias_b_dirty))
-                use_alias(cmd, alias_b_active, alias_b_dirty, lin_neural);
-            ensure(cmd, lin_proxy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            ensure(cmd, lin_neural, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (lin_mv_ready) ensure(cmd, lin_mv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            // The net reaches these by raw address (or hardware SRD): input and guides are read, output is written.
+            // A real barrier before raw buffer reads - the table is not evidence that the GPU moved.
+            const bool any_direct_io = direct_io || v6_tiled_io || tex_direct_io;
+            if (v6_tiled_io) {
+                if (hdr_neural_aliased) use_alias(cmd, alias_b_active, alias_b_dirty, hdr_neural.res);
+                ensure(cmd, hdr_proxy.res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                ensure(cmd, hdr_neural.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            } else if (tex_direct_io) {
+                if (neural_aliased) use_alias(cmd, alias_a_active, alias_a_dirty, neural.res);
+                ensure(cmd, net_in.res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                ensure(cmd, neural.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            } else if (!direct_io) {
+                if (alias_heap_b && (look_out_aliased || alias_b_dirty))
+                    use_alias(cmd, alias_b_active, alias_b_dirty, lin_neural);
+                ensure(cmd, lin_proxy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                ensure(cmd, lin_neural, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            if (!direct_mv && lin_mv_ready) ensure(cmd, lin_mv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             if (have_depth) ensure(cmd, lin_depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            uav_barrier(cmd);   // the guides and lin_proxy are read by the net by raw address
+            if (!any_direct_io || have_depth || (!direct_mv && lin_mv_ready))
+                uav_barrier(cmd);   // the guides and lin_proxy are read by the net by raw address
+            const int direct_mode_bits = (direct_mv ? 1 : 0) | (direct_io ? 2 : 0) | (v6_tiled_io ? 4 : 0) |
+                                         (tex_direct_io ? 8 : 0);
+            if (direct_mode_bits != logged_direct_mode) {
+                logged_direct_mode = direct_mode_bits;
+                if (direct_mode_bits) {
+                    nr::pe::log("[nr] RenoDX stage (D3D12): direct SRD active (mv=%u, sdr=%u, hdr_tiled=%u, tex=%u)",
+                                direct_mv ? 1u : 0u, direct_io ? 1u : 0u, v6_tiled_io ? 1u : 0u,
+                                tex_direct_io ? 1u : 0u);
+                }
+            }
             if (raw) { ck.intensity = 1.f; ck.no_grade = true; }   // (Interleaved composes each pass's Intensity and Style itself)
             rs_outer_bound_ = false;
             cmd_touched_ = true;
@@ -2689,7 +2893,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 }
                 return false;
             }
-            if (!fast_lin) {
+            if (!fast_lin && !tex_direct_io) {
                 if (neural_aliased) use_alias(cmd, alias_a_active, alias_a_dirty, neural.res);
                 if ((NW & 31u) == 0) {
                     ensure(cmd, lin_neural, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -2824,7 +3028,10 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                                             s.chroma_clamp_stops, ratio_resolve);
             View srv[8] = {};
             srv[0] = tv(ref, false);
-            if (v6_fast_lin) {
+            if (v6_tiled_io) {
+                srv[1] = tv(hdr_proxy, false);
+                srv[2] = tv(hdr_neural, false);
+            } else if (v6_fast_lin) {
                 srv[1] = bv(lin_proxy, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
                 srv[2] = bv(lin_neural, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
             } else {
@@ -2835,7 +3042,8 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             View uav[14] = {};
             uav[0] = tv(direct_out ? out_target : decoded, true);
             const V6PrepConstants pres = prep_constants(res);
-            const P rc = v6_fast_lin ? kResolveCommit6Lin : decode_up ? kResolveCommit6Up
+            const P rc = v6_tiled_io ? kResolveCommit6
+                       : v6_fast_lin ? kResolveCommit6Lin : decode_up ? kResolveCommit6Up
                        : prep_resolve ? kResolveCommit6Prep : kResolveCommit6;
             const bool tail_bar = !direct_out || f.output_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             dispatch(cmd, rc, srv, uav, prep_resolve ? static_cast<const void*>(&pres) : static_cast<const void*>(&res),
@@ -2846,7 +3054,10 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                                             s.chroma_clamp_stops, ratio_resolve);
             View srv[8] = {};
             srv[0] = tv(ref, false);
-            if (v6_fast_lin) {
+            if (v6_tiled_io) {
+                srv[1] = tv(hdr_proxy, false);
+                srv[2] = tv(hdr_neural, false);
+            } else if (v6_fast_lin) {
                 srv[1] = bv(lin_proxy, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
                 srv[2] = bv(lin_neural, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
             } else {
@@ -2857,23 +3068,37 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             View uav[14] = {};
             uav[0] = tv(write, true);
             const V6PrepConstants pres = prep_constants(res);
-            dispatch(cmd, v6_fast_lin ? kResolve6Lin : (prep_resolve ? kResolve6Prep : kResolve6),
+            dispatch(cmd, v6_tiled_io ? kResolve6 : v6_fast_lin ? kResolve6Lin : (prep_resolve ? kResolve6Prep : kResolve6),
                      srv, uav, prep_resolve ? static_cast<const void*>(&pres) : static_cast<const void*>(&res),
                      prep_resolve ? sizeof pres / 4 : sizeof res / 4, gx, gy);
+        } else if (sdr_fast_lin && direct_io) {
+            // Post already wrote f.output directly in UNORDERED_ACCESS and emitted a final UAV barrier.
         } else if (sdr_fast_lin) {
             Tex& dst_tex = (direct_out && k + 1 == passes) ? out_target : write;
             const bool inplace_uav = ref.res == dst_tex.res;
             const bool proxy_src = (k == 0 && direct_in && in_srgb) || (inplace_uav && !decoded_load);
             const uint32_t src_mode = proxy_src ? 2u : (inplace_uav ? 1u : 0u);
-            struct { uint32_t w, h, what, pad; uint32_t region[4]; } c{W, H, bits(color), src_mode, {pw, ph, 0, 0}};
-            View srv[8] = {};
-            if (src_mode == 0u) srv[0] = tv(ref, false);
-            srv[1] = bv(lin_neural, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
-            if (src_mode == 2u) srv[2] = bv(lin_proxy, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
-            View uav[14] = {};
-            uav[0] = tv(dst_tex, true);
-            const bool tail_bar = !(direct_out && k + 1 == passes) || f.output_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            dispatch(cmd, kSdrDecodeLin, srv, uav, &c, 8, (W + 7) / 8, (H + 7) / 8, tail_bar);
+            if (color == 1.0f && W == NW && H == NH && !in_srgb &&
+                (src_mode == 2u || src_fmt != DXGI_FORMAT_R16G16B16A16_UNORM)) {
+                ensure(cmd, lin_neural, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                struct { uint32_t w, h, what, pad; float region[4]; } c{W, H, 0, 0, {1.f, 1.f, 0.f, 0.f}};
+                View srv[8] = {};
+                srv[0] = bv(lin_neural, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
+                View uav[14] = {};
+                uav[0] = tv(dst_tex, true);
+                const bool tail_bar = !(direct_out && k + 1 == passes) || f.output_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                dispatch(cmd, kBufToTex, srv, uav, &c, 8, (W + 7) / 8, (H + 7) / 8, tail_bar);
+            } else {
+                struct { uint32_t w, h, what, pad; uint32_t region[4]; } c{W, H, bits(color), src_mode, {pw, ph, 0, 0}};
+                View srv[8] = {};
+                if (src_mode == 0u) srv[0] = tv(ref, false);
+                srv[1] = bv(lin_neural, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
+                if (src_mode == 2u) srv[2] = bv(lin_proxy, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, false);
+                View uav[14] = {};
+                uav[0] = tv(dst_tex, true);
+                const bool tail_bar = !(direct_out && k + 1 == passes) || f.output_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                dispatch(cmd, kSdrDecodeLin, srv, uav, &c, 8, (W + 7) / 8, (H + 7) / 8, tail_bar);
+            }
         } else {
             // SDR's copied path: decode -> [reduce -> apply], into `write`.
             LegacyConstants c{};
@@ -2971,6 +3196,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
     if (!record_ok_) return 0;
     if (!net_ok) {   // the network recorded nothing: the frame as it came
         if (direct_in && f.colour != f.output) ensure(cmd, f.colour, f.colour_state);
+        if (direct_io) ensure(cmd, f.output, f.colour == f.output ? f.colour_state : f.output_state);
         copy_frame(cmd, f);
         return 0;
     }
@@ -3042,7 +3268,7 @@ bool Stage::resize(uint32_t width, uint32_t height, uint32_t nr_width, uint32_t 
 
 Stage::~Stage() {
     Impl& m = *impl_;
-    for (Impl::Tex* t : {&m.original, &m.proxy, &m.neural, &m.look_out, &m.decoded, &m.decoded_alt, &m.block_mean,
+    for (Impl::Tex* t : {&m.original, &m.direct_in_copy, &m.hdr_proxy, &m.hdr_neural, &m.proxy, &m.neural, &m.look_out, &m.decoded, &m.decoded_alt, &m.block_mean,
                    &m.up_proxy, &m.up_neural, &m.motion, &m.band_a, &m.band_b, &m.band_max_a,
                    &m.band_max_b, &m.prep_keep, &m.st_fineh, &m.st_fbadd, &m.st_d0, &m.st_d1, &m.st_t0, &m.st_t1,
                    &m.st_g0, &m.st_g1, &m.st_f0[0], &m.st_f0[1], &m.st_f1[0], &m.st_f1[1],

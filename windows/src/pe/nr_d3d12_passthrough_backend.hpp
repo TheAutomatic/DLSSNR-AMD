@@ -71,6 +71,14 @@ struct NetTemporal {
     // texels, history_texel_bytes() a texel); 0 the feature's own. Read only where the history is (the gate open).
     uint64_t history_va = 0;
     bool external_history = false;
+    // Direct hardware 32-byte tiled image SRDs (RDNA 4): bypasses linear buffer staging for input, output, and motion.
+    bool motion_use_srd = false;
+    uint32_t motion_srd[8] = {};
+    float motion_region[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+    bool in_use_srd = false;
+    uint32_t in_srd[8] = {};
+    bool out_use_srd = false;
+    uint32_t out_srd[8] = {};
 };
 
 // What the ACO network becomes on this side: records into the game's list. Both buffers arrive in UNORDERED_ACCESS

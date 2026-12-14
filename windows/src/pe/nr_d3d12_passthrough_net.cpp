@@ -1418,11 +1418,18 @@ public:
                 };
                 const uint32_t mv_format = temporal_.motion_f16 ? kFormatRgba16f : kFormatRgba32f;
                 switch (m) {
-                case TEX_IN: put_img(d, in.va, b->w, b->h, in_format); break;
-                case SURF0: put_img(d, out.va, b->w, b->h, out_format); break;
+                case TEX_IN:
+                    if (!b->rdna3 && temporal_.in_use_srd) std::memcpy(d, temporal_.in_srd, 32u);
+                    else put_img(d, in.va, b->w, b->h, in_format);
+                    break;
+                case SURF0:
+                    if (!b->rdna3 && temporal_.out_use_srd) std::memcpy(d, temporal_.out_srd, 32u);
+                    else put_img(d, out.va, b->w, b->h, out_format);
+                    break;
                 case SURF1: put_img(d, stand_va, 1, 1, kFormatRgba32f); break;
                 case FLOW:
-                    if (temporal_.motion_va) put_img(d, temporal_.motion_va, b->w, b->h, mv_format);
+                    if (!b->rdna3 && temporal_.motion_use_srd) std::memcpy(d, temporal_.motion_srd, 32u);
+                    else if (temporal_.motion_va) put_img(d, temporal_.motion_va, b->w, b->h, mv_format);
                     else put_img(d, stand_va, 1, 1, mv_format);
                     break;
                 case HIST:
@@ -1497,11 +1504,15 @@ public:
             const bool have_depth = temporal_.have_depth && !b->plan.temporal.motion_without_depth;
             // [0] the gate: the post's closed at strength 0 (Post history), the pre's copy (kPreParamsAt) with Pre history
             // (Runtime::record_all)
+            const float mr0 = (!b->rdna3 && temporal_.motion_use_srd) ? temporal_.motion_region[0] : 1.0f;
+            const float mr1 = (!b->rdna3 && temporal_.motion_use_srd) ? temporal_.motion_region[1] : 1.0f;
+            const float mr2 = (!b->rdna3 && temporal_.motion_use_srd) ? temporal_.motion_region[2] : 0.0f;
+            const float mr3 = (!b->rdna3 && temporal_.motion_use_srd) ? temporal_.motion_region[3] : 0.0f;
             float params[12] = {gate && hs > 0.f ? 1.0f : 0.0f, temporal_.motion_scale_x, temporal_.motion_scale_y,
                                       hs * tp.blend_scale, float(b->w), float(b->h),
                                       have_depth ? 1.0f : 0.0f,
                                       have_depth && temporal_.depth_inverted ? 1.0f : 0.0f,
-                                      1.0f, 1.0f, 0.0f, 0.0f};
+                                      mr0, mr1, mr2, mr3};
             std::memset(ring + uint64_t(b->tables) * kTableBytes, 0, kParamsBytes);
             std::memcpy(ring + uint64_t(b->tables) * kTableBytes, params, sizeof params);
             params[0] = gate && controls_.pre_history ? 1.0f : 0.0f;
