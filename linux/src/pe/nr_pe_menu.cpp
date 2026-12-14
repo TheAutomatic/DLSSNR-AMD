@@ -25,6 +25,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_dx12.h"
 #include "imgui_impl_vulkan.h"
+#include "nr_theme_ember.hpp"
 #include "menu_compose_vert.h"
 #include "menu_compose_frag.h"
 #include "nr_pe_vkdevice.hpp"
@@ -382,18 +383,16 @@ struct Menu {
         io.LogFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.ConfigDebugHighlightIdConflicts = false;   // a developer aid, not a player's message
-        apply_style(1.f);
+        apply_style(1.f, theme());
     }
 
-    // NR Control's look ([NRControl] Theme): 0 Midnight (blue), 1 Graphite (teal), 2 Plum (violet); roomy spacing; every
-    // size times `scale`.
     static ImVec4 rgb(uint32_t hex, float a = 1.f) {
         return {float((hex >> 16) & 255) / 255.f, float((hex >> 8) & 255) / 255.f, float(hex & 255) / 255.f, a};
     }
-    // NR Control's colour presets ([NRControl] Theme): the accent everything else is mixed from
-    static constexpr int kThemes = 6;
+    // NR Control's colour presets ([NRControl] Theme): 0-5 mix an accent into OptiScaler's dark palette, 6 is Ember Noir.
+    static constexpr int kThemes = 7;
     static constexpr const char* kThemeNames[kThemes] = {NR_N("Blue"), NR_N("Teal"), NR_N("Violet"), NR_N("Amber"), NR_N("Crimson"),
-                                                         NR_N("Graphite")};
+                                                         NR_N("Graphite"), NR_N("Ember Noir")};
     static ImVec4 theme_accent(int theme) {
         static const ImVec4 accents[kThemes] = {
             {0.00f, 0.40f, 0.77f, 1.f},   // blue (OptiScaler's)
@@ -401,10 +400,12 @@ struct Menu {
             {0.52f, 0.36f, 0.86f, 1.f},   // violet
             {0.86f, 0.56f, 0.10f, 1.f},   // amber
             {0.80f, 0.20f, 0.26f, 1.f},   // crimson
-            {0.50f, 0.54f, 0.60f, 1.f}};  // graphite
+            {0.50f, 0.54f, 0.60f, 1.f},   // graphite
+            {0.910f, 0.204f, 0.180f, 1.f}};  // Ember Noir
         return accents[std::clamp(theme, 0, kThemes - 1)];
     }
     static void apply_style(float scale, int theme = 0) {
+        if (theme == 6) { nr::ember::ApplyStyle(scale); return; }
         // Built the way OptiScaler's menu builds its dark theme (menu_common.cpp: near-black panels, one accent mixed in at
         // fixed strengths, 2 px rounding, 1 px borders, compact spacing. The accent: [NRControl] Theme, one of
         // kThemeNames (0: OptiScaler's blue).
@@ -482,8 +483,8 @@ struct Menu {
         return ImVec4(a.x + (1.f - a.x) * 0.25f, a.y + (1.f - a.y) * 0.25f, a.z + (1.f - a.z) * 0.25f, 1.f);
     }
     int theme() const {
-        if (const char* e = std::getenv("NR_CONTROL_THEME")) return std::clamp(std::atoi(e), 0, 2);   // tests
-        return std::clamp(nr::parse_integer<int>(ini.get("NRControl", "Theme", "0"), 0), 0, kThemes - 1);
+        if (const char* e = std::getenv("NR_CONTROL_THEME")) return std::clamp(std::atoi(e), 0, kThemes - 1);   // tests
+        return std::clamp(nr::parse_integer<int>(ini.get("NRControl", "Theme", "6"), 6), 0, kThemes - 1);
     }
 
     // NR Control's size: the font by the screen's height (17 px at 1080 lines) times [NRControl] MenuScale, every
@@ -859,10 +860,11 @@ struct Menu {
         nr::control_ui::help("[NRControl] MenuScale. The whole menu: its window, controls and text, on top of the size the "
                              "screen gives them (17 px text at 1080 lines). Taken when the slider is let go.");
         nr::control_ui::draw_text_size(ini);
-        int t = std::clamp(nr::parse_integer<int>(ini.get("NRControl", "Theme", "0"), 0), 0, kThemes - 1);
+        int t = std::clamp(nr::parse_integer<int>(ini.get("NRControl", "Theme", "6"), 6), 0, kThemes - 1);
         const char* themes[kThemes];
         for (int i = 0; i < kThemes; ++i) themes[i] = tr(kThemeNames[i]);
         if (ImGui::Combo(tr("Colours"), &t, themes, kThemes)) ini.set("NRControl", "Theme", std::to_string(t));
+        if (t == 6) ImGui::TextDisabled("Theme UI: kushlna");
         nr::control_ui::draw_language(ini, lang_folder());
     }
 
@@ -926,7 +928,9 @@ struct Menu {
         nr::control_ui::info_bar(nr::control_ui::info_line(g_api_name, nr::pe::vkdevice::gpu_name(), nr::pe::vkdevice::driver_name()));
         // NR on / off for this run: the same as NRToggleKey ([RenoDX] NeuralUplift: on or off at the start)
         bool on = !s || !s->route || nr::dlssnr::nr_on_now();
-        if (ImGui::Checkbox(tr("Neural Rendering"), &on))
+        const bool toggled = theme_now == 6 ? nr::ember::HeaderToggleSwitch(tr("Neural Rendering"), &on)
+                                            : ImGui::Checkbox(tr("Neural Rendering"), &on);
+        if (toggled)
             nr::pe::request_nr_toggle(!(ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)));
         nr::control_ui::test_mark("NeuralRendering");
         ImGui::SameLine();
@@ -935,6 +939,21 @@ struct Menu {
         nr::control_ui::help("Every layer off or on again, for this run only (never written to the file). Its key is on "
                              "the Hotkeys page; whether NR is on when the game starts: the Screenshot page's "
                              "\"Neural Rendering\" ([RenoDX] NeuralUplift).");
+        ImGui::SameLine();
+        const float btn_w = ImGui::GetFrameHeight();
+        const float right_x = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - btn_w;
+        if (right_x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(right_x);
+        const bool pop_open = ImGui::IsPopupOpen("##theme_pop");
+        if (nr::ember::QuickThemeButton(pop_open)) ImGui::OpenPopup("##theme_pop");
+        if (!pop_open && ImGui::IsItemHovered()) nr::control_ui::tooltip("Colours");
+        if (ImGui::BeginPopup("##theme_pop")) {
+            const int cur = theme();
+            for (int i = 0; i < kThemes; ++i) {
+                if (ImGui::MenuItem(tr(kThemeNames[i]), nullptr, i == cur))
+                    ini.set("NRControl", "Theme", std::to_string(i));
+            }
+            ImGui::EndPopup();
+        }
     }
     // The render size and the upscaler's output as NR last saw them (0: not known)
     static void upscaling(const nr::control::Shared* s, uint32_t* rw, uint32_t* rh, uint32_t* ow, uint32_t* oh) {
@@ -950,7 +969,7 @@ struct Menu {
     // The sidebar: the pages, and below them what runs in a few words
     void draw_nav(const nr::control::Shared* s, float height) {
         const float u = ImGui::GetFontSize() / 17.f;
-        ImGui::BeginChild("##nav", ImVec2(176 * u, height), ImGuiChildFlags_Borders);
+        const bool ember = theme_now == 6;
         // every layer of the chain by its number and processing ("Layer 1 (RenoDX)"; a file without [LayerN]: its one
         // layer), each opening its own page
         const std::vector<nr::control_ui::ChainRow> layer_rows = chain.legacy() ? std::vector<nr::control_ui::ChainRow>{chain.legacy_row()}
@@ -958,8 +977,36 @@ struct Menu {
         const char* const labels[kPages] = {NR_N("NR chain"), NR_N("Layer settings"), NR_N("Network"), NR_N("Preprocess"),
                                             NR_N("HUD FIX"), NR_N("Anti-Latency"), NR_N("Hotkeys"), NR_N("Screenshot"),
                                             NR_N("Compare"), NR_N("Diagnostics"), NR_N("NR Control"), NR_N("Status")};
+        static constexpr int icons[kPages] = {
+            nr::ember::kGlyphChain,       nr::ember::kGlyphSliders,     nr::ember::kGlyphNetwork,
+            nr::ember::kGlyphPreprocess,  nr::ember::kGlyphHudFix,      nr::ember::kGlyphAntiLatency,
+            nr::ember::kGlyphHotkeys,     nr::ember::kGlyphScreenshot,  nr::ember::kGlyphCompare,
+            nr::ember::kGlyphDiagnostics, nr::ember::kGlyphMenu,        nr::ember::kGlyphStatus};
         // [NRControl] Layers off: no NR chain page; the one layer's page is "NR settings" (its choices and settings)
         const bool many = chain.many();
+        float nav_w = 176.f * u;
+        if (ember) {
+            float max_item = 0.f;
+            for (int i = 0; i < kPages; ++i) {
+                if (i == kChain && !many) continue;
+                if (i == kLayer && !layer_rows.empty()) {
+                    for (const auto& r : layer_rows) {
+                        char label[112];
+                        if (many) std::snprintf(label, sizeof label, tr("Layer %d (%s)"), r.number, r.processing.c_str());
+                        else std::snprintf(label, sizeof label, "%s", tr("NR settings"));
+                        max_item = std::max(max_item, nr::ember::NavItemWidth(label));
+                    }
+                    continue;
+                }
+                max_item = std::max(max_item, nr::ember::NavItemWidth(tr(labels[i])));
+            }
+            const float chrome = 2.f * ImGui::GetStyle().WindowPadding.x + ImGui::GetStyle().ScrollbarSize;
+            nav_w = std::min(std::max(176.f * u, max_item + chrome), 280.f * u);
+        }
+        if (ember) ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.f, 0.f, 0.f, 0.f));
+        ImGui::BeginChild("##nav", ImVec2(nav_w, height), ImGuiChildFlags_Borders);
+        if (ember) ImGui::PopStyleColor();
+        if (ember) ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 4.f * u));
         for (int i = 0; i < kPages; ++i) {
             if (i == kChain && !many) continue;
             if (i == kNetwork || i == kHotkeys || i == kMenu || i == kStatus) ImGui::Separator();
@@ -971,13 +1018,17 @@ struct Menu {
                     if (many) std::snprintf(label, sizeof label, tr("Layer %d (%s)"), r.number, r.processing.c_str());
                     else std::snprintf(label, sizeof label, "%s", tr("NR settings"));
                     ImGui::PushID(int(k));
-                    if (ImGui::Selectable(label, chosen)) { chain.layer = r.number; page = kLayer; }
+                    const bool hit = ember ? nr::ember::NavItem(nr::ember::kGlyphSliders, label, chosen)
+                                           : ImGui::Selectable(label, chosen);
+                    if (hit) { chain.layer = r.number; page = kLayer; }
                     nr::control_ui::test_mark("layer", r.number);
                     ImGui::PopID();
                 }
                 continue;
             }
-            if (ImGui::Selectable(tr(labels[i]), page == i)) page = i;
+            const bool hit = ember ? nr::ember::NavItem(icons[i], tr(labels[i]), page == i)
+                                   : ImGui::Selectable(tr(labels[i]), page == i);
+            if (hit) page = i;
             nr::control_ui::test_mark("page", i);
         }
         // what runs, at the sidebar's foot: the upscaling factor, frame generation's multiplier (presents a game frame,
@@ -1001,6 +1052,7 @@ struct Menu {
         std::snprintf(t, sizeof t, tr(layers_on == 1 ? "%d layer" : "%d layers"), layers_on);
         rows.push_back({NR_N("NR"), on ? t : tr("Off"), on});
         nr::control_ui::nav_foot(rows, nr::control_ui::ran_networks(s, s ? s->net_running : nr::control::kNoNet));
+        if (ember) ImGui::PopStyleVar();
         ImGui::EndChild();
     }
 
@@ -1013,7 +1065,10 @@ struct Menu {
         if (page == kChain && !chain.many()) page = kLayer;   // Layers off: no NR chain page
         draw_nav(s, body);
         ImGui::SameLine();
+        const bool ember = theme_now == 6;
+        if (ember) ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.f, 0.f, 0.f, 0.f));
         ImGui::BeginChild("##page", ImVec2(0, body), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+        if (ember) ImGui::PopStyleColor();
         nr::control_ui::paged() = true;
         {   // Anti-Latency and even frame pacing as the DLL last said (the page; the layer page's Frame reuse group)
             nr::control_ui::LatencyMenu& lm = nr::control_ui::latency_now();

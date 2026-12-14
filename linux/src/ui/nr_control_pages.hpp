@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -80,6 +81,268 @@ inline ImVec2 cursor_screen_pos() {
 #else
     return ImGui::GetCursorScreenPos();
 #endif
+}
+
+// Strip ImGui's "##..." suffix for visible display and width measurement while callers keep the full string as ID.
+inline const char* strip_imgui_id(const char* label, char* buf, size_t cap) {
+    if (!label || cap == 0) { if (cap) buf[0] = '\0'; return buf; }
+    size_t n = 0;
+    for (const char* q = label; *q && !(q[0] == '#' && q[1] == '#') && n + 1 < cap; ++q) buf[n++] = *q;
+    buf[n] = '\0';
+    return buf;
+}
+
+// Fixed label column for sliders, combos, inputs and segmented chips: if `min_control_w` fits on the same line after
+// `max(label_col_w(), lw + spacing)`, aligns the control to that column on the same line; otherwise stacks the label
+// on its own line so the control below gets the full row width without right-edge clipping.
+inline float label_col_w() { return 120.f * ImGui::GetFontSize() / 17.f; }
+inline void draw_row_label_fit(const char* label, float min_control_w) {
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    char disp[256];
+    strip_imgui_id(label, disp, sizeof disp);
+    const float avail = room_x();
+    const float lw = text_width(disp);
+    const float col = std::max(label_col_w(), lw + spacing);
+    if (avail - col >= min_control_w) {
+        const float start_x = ImGui::GetCursorPosX();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(disp);
+        ImGui::SameLine(0.f, spacing);
+        const float target_x = start_x + col;
+        if (ImGui::GetCursorPosX() < target_x) ImGui::SetCursorPosX(target_x);
+    } else {
+        ImGui::TextUnformatted(disp);
+    }
+}
+
+// Capsule boolean toggle row: translated label on the left, theme-coloured pill switch on the right (with room
+// reserved on the right for "(?)" help when `with_help` is true). Falls back to ImGui::Checkbox when the row is too
+// narrow for label + pill + "(?)", avoiding right-edge clipping while keeping keyboard nav, BeginDisabled, tooltips
+// and test_mark intact. Interactive widget is an InvisibleButton with ImGuiButtonFlags_EnableNav covering both label
+// and pill, left as the last ImGui item. ABI-safe: uses only text_size/text_width/room_x/cursor_screen_pos.
+inline bool toggle_row(const char* label, bool* v, bool with_help) {
+    const float u = ImGui::GetFontSize() / 17.f;
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float spacing = st.ItemSpacing.x;
+    const float frame_h = ImGui::GetFrameHeight();
+    const float min_h = std::round(14.f * u);
+    const float h = std::clamp(std::round(22.f * u), min_h, std::max(frame_h, min_h));
+    const float w = std::round(h * 1.9f);
+    const float pad = std::max(2.f, std::round(h * 0.14f));
+    const float knob = std::max(4.f, h - 2.f * pad);
+    const float row_h = std::max(frame_h, h);
+    const float help_w = with_help ? text_width(tr("(?)")) + spacing : 0.f;
+
+    char disp[256];
+    strip_imgui_id(label, disp, sizeof disp);
+    const ImVec2 ts = text_size(disp);
+    const float avail = room_x();
+    if (ts.x + spacing + w + help_w + 1.f > avail)
+        return ImGui::Checkbox(label, v);
+
+    ImGui::AlignTextToFramePadding();
+    const ImVec2 p0 = cursor_screen_pos();
+    const float right_edge = p0.x + avail;
+    const float min_pill_x = p0.x + ts.x + spacing;
+    const float pill_x = std::max(min_pill_x, std::floor(right_edge - w - help_w));
+    const float pill_y = std::round(p0.y + (row_h - h) * 0.5f);
+    const float hit_w = std::max((pill_x + w) - p0.x, w);
+
+    ImGui::PushID(label);
+    const bool pressed = ImGui::InvisibleButton("##toggle", ImVec2(hit_w, row_h), ImGuiButtonFlags_EnableNav);
+    if (pressed) *v = !*v;
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
+    ImGui::PopID();
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (hovered || active) {
+        draw->AddRectFilled(p0, ImVec2(p0.x + hit_w, p0.y + row_h),
+                            ImGui::GetColorU32(ImGuiCol_FrameBgHovered, active ? 0.35f : 0.22f), st.FrameRounding);
+    }
+    const ImVec2 text_pos(p0.x, std::round(p0.y + (row_h - ts.y) * 0.5f));
+    draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), text_pos, ImGui::GetColorU32(ImGuiCol_Text), disp);
+
+    const ImVec4 on_col = ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive);
+    const ImVec4 off_col = ImGui::GetStyleColorVec4(hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
+    const ImVec4 track = *v ? ImVec4(on_col.x, on_col.y, on_col.z, on_col.w * (hovered ? 1.f : 0.90f))
+                            : ImVec4(off_col.x, off_col.y, off_col.z, std::max(off_col.w, 0.85f));
+    const ImVec2 pill_min(pill_x, pill_y), pill_max(pill_x + w, pill_y + h);
+    draw->AddRectFilled(pill_min, pill_max, ImGui::GetColorU32(track), h * 0.5f);
+    if (!*v || hovered) {
+        draw->AddRect(pill_min, pill_max,
+                      ImGui::GetColorU32(hovered ? ImGuiCol_CheckMark : ImGuiCol_Border, hovered ? 0.75f : 0.85f),
+                      h * 0.5f, 0, 1.f);
+    }
+    const float on_lum = 0.299f * on_col.x + 0.587f * on_col.y + 0.114f * on_col.z;
+    const ImVec4 knob_col = *v ? (on_lum > 0.65f ? ImVec4(0.10f, 0.10f, 0.10f, 1.f) : ImVec4(0.96f, 0.96f, 0.96f, 1.f))
+                               : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    const float kx = *v ? pill_x + w - pad - knob : pill_x + pad;
+    draw->AddRectFilled(ImVec2(kx, pill_y + pad), ImVec2(kx + knob, pill_y + h - pad),
+                        ImGui::GetColorU32(knob_col), knob * 0.5f);
+    return pressed;
+}
+
+// Outside-value slider rows: translated label on left aligned to label_col_w() (or stacked above on narrow panes so
+// Reset / "(?)" never clip), slider track with hidden overlay value ("" format) and ImGuiSliderFlags_AlwaysClamp,
+// right-aligned formatted value printed outside the track. Float edits are rounded to `fmt` (matching ImGui's
+// RoundScalarWithFormatT, locale-safe via nr::parse_float, -0.0f normalized to +0.0f). test_mark(mark_key) is invoked
+// on the slider itself before printing the trailing value text, and IsItemDeactivatedAfterEdit() is reported via
+// `deactivated`.
+inline bool slider_row_float(const char* label, const char* fmt, float* v, float lo, float hi,
+                             bool* deactivated, bool with_reset, bool with_help, const char* mark_key) {
+    const float u = ImGui::GetFontSize() / 17.f;
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float spacing = st.ItemSpacing.x;
+    char lo_s[32], hi_s[32], val[32];
+    std::snprintf(lo_s, sizeof lo_s, fmt, double(lo));
+    std::snprintf(hi_s, sizeof hi_s, fmt, double(hi));
+    std::snprintf(val, sizeof val, fmt, double(*v));
+    const float value_w = std::max({46.f * u, text_width(lo_s), text_width(hi_s), text_width(val)}) + 2.f * u;
+    float trail = 0.f;
+    if (with_reset) trail += text_width(tr("Reset")) + 2.f * st.FramePadding.x + spacing;
+    if (with_help) trail += text_width(tr("(?)")) + spacing;
+    draw_row_label_fit(label, 60.f * u + value_w + trail + spacing + 1.f);
+    const float slider_w = std::max(std::floor(room_x() - value_w - trail - spacing), 60.f * u);
+    ImGui::PushID(label);
+    ImGui::SetNextItemWidth(slider_w);
+    const bool changed = ImGui::SliderFloat("##sl", v, lo, hi, "", ImGuiSliderFlags_AlwaysClamp);
+    if (mark_key) test_mark(mark_key);
+    if (deactivated) *deactivated = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::PopID();
+    if (changed) {
+        // SliderFloat with "" format skips ImGui's RoundScalarWithFormatT: round back through `fmt` so *v matches the
+        // displayed value (e.g. exact 1.0f for wilsjo2 WorkingScale checks) and normalizes -0.0f to +0.0f.
+        std::snprintf(val, sizeof val, fmt, double(*v));
+        const float lo_c = std::min(lo, hi), hi_c = std::max(lo, hi);
+        float rounded = std::clamp(nr::parse_float(val, *v), lo_c, hi_c);
+        if (rounded == 0.f) rounded = 0.f;
+        *v = rounded;
+        std::snprintf(val, sizeof val, fmt, double(*v));
+    }
+    ImGui::SameLine(0.f, spacing);
+    const float val_x = ImGui::GetCursorPosX();
+    const float vw = text_width(val);
+    if (value_w > vw) ImGui::SetCursorPosX(val_x + value_w - vw);
+    ImGui::TextUnformatted(val);
+    return changed;
+}
+
+inline bool slider_row_int(const char* label, int* v, int lo, int hi,
+                           bool* deactivated, bool with_reset, bool with_help, const char* mark_key) {
+    const float u = ImGui::GetFontSize() / 17.f;
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float spacing = st.ItemSpacing.x;
+    char lo_s[16], hi_s[16], val[16];
+    std::snprintf(lo_s, sizeof lo_s, "%d", lo);
+    std::snprintf(hi_s, sizeof hi_s, "%d", hi);
+    std::snprintf(val, sizeof val, "%d", *v);
+    const float value_w = std::max({46.f * u, text_width(lo_s), text_width(hi_s), text_width(val)}) + 2.f * u;
+    float trail = 0.f;
+    if (with_reset) trail += text_width(tr("Reset")) + 2.f * st.FramePadding.x + spacing;
+    if (with_help) trail += text_width(tr("(?)")) + spacing;
+    draw_row_label_fit(label, 60.f * u + value_w + trail + spacing + 1.f);
+    const float slider_w = std::max(std::floor(room_x() - value_w - trail - spacing), 60.f * u);
+    ImGui::PushID(label);
+    ImGui::SetNextItemWidth(slider_w);
+    const bool changed = ImGui::SliderInt("##sl", v, lo, hi, "", ImGuiSliderFlags_AlwaysClamp);
+    if (mark_key) test_mark(mark_key);
+    if (deactivated) *deactivated = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::PopID();
+    if (changed) std::snprintf(val, sizeof val, "%d", *v);
+    ImGui::SameLine(0.f, spacing);
+    const float val_x = ImGui::GetCursorPosX();
+    const float vw = text_width(val);
+    if (value_w > vw) ImGui::SetCursorPosX(val_x + value_w - vw);
+    ImGui::TextUnformatted(val);
+    return changed;
+}
+
+// Adaptive segmented option row: translated label aligned to label_col_w() (or stacked above on narrow panes when
+// neither chips nor a minimum-width combo fits beside it), followed by horizontal theme-coloured segmented chips when
+// `items` has <= 3 non-'~' entries and all translated chip widths + gaps + trailing (?) fit in room_x(); otherwise
+// falls back cleanly to ImGui::BeginCombo. In chip mode emits test_mark(mark_key, n) on each chip plus an idempotent
+// test_mark(mark_key) on the active chip (for legacy click plans that click the key name before key=value); combo mode
+// preserves test_mark(mark_key) and test_mark(mark_key, n).
+inline bool segmented_row(const char* label, const std::pair<int, const char*>* items, int count,
+                          int* value, int shown_value, const char* preview, bool with_help, const char* mark_key) {
+    const float u = ImGui::GetFontSize() / 17.f;
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float spacing = st.ItemSpacing.x;
+    const float help_w = with_help ? text_width(tr("(?)")) + spacing : 0.f;
+
+    bool can_chips = count > 0 && count <= 3;
+    for (int i = 0; can_chips && i < count; ++i)
+        if (!items[i].second || items[i].second[0] == '~') can_chips = false;
+
+    const float chip_pad_x = 8.f * u;
+    const float chip_pad_y = st.FramePadding.y;
+    const float chip_gap = 6.f * u;
+    float chips_need = help_w;
+    if (can_chips) {
+        for (int i = 0; i < count; ++i) {
+            if (i > 0) chips_need += chip_gap;
+            chips_need += text_width(tr(items[i].second)) + 2.f * chip_pad_x;
+        }
+    }
+    const float combo_min = 60.f * u + help_w + 1.f;
+    draw_row_label_fit(label, can_chips ? std::min(chips_need + 1.f, combo_min) : combo_min);
+    const float avail = room_x();
+    if (can_chips && chips_need + 1.f > avail) can_chips = false;
+
+    bool changed = false;
+    ImGui::PushID(label);
+    if (can_chips) {
+        int active_idx = 0;
+        for (int i = 0; i < count; ++i)
+            if (items[i].first == shown_value) { active_idx = i; break; }
+        ImGui::BeginGroup();
+        for (int i = 0; i < count; ++i) {
+            const int n = items[i].first;
+            const bool active = n == shown_value;
+            ImGui::PushID(n);
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                                  ImGui::GetStyleColorVec4(active ? ImGuiCol_ButtonActive : ImGuiCol_Button));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                  ImGui::GetStyleColorVec4(active ? ImGuiCol_ButtonActive : ImGuiCol_ButtonHovered));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                                  ImGui::GetStyleColorVec4(active ? ImGuiCol_Text : ImGuiCol_TextDisabled));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(chip_pad_x, chip_pad_y));
+            if (ImGui::Button(tr(items[i].second), ImVec2(0.f, 0.f)) && n != *value) {
+                *value = n;
+                changed = true;
+            }
+            if (mark_key) {
+                test_mark(mark_key, n);
+                if (i == active_idx) test_mark(mark_key);
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(4);
+            ImGui::PopID();
+            if (i + 1 < count) ImGui::SameLine(0.f, chip_gap);
+        }
+        ImGui::EndGroup();
+    } else {
+        ImGui::SetNextItemWidth(std::max(std::floor(avail - help_w), 60.f * u));
+        const bool opened = ImGui::BeginCombo("##combo", preview);
+        if (!opened && mark_key) test_mark(mark_key);   // (open: the last item is its list's window)
+        if (opened) {
+            for (int i = 0; i < count; ++i) {
+                const int n = items[i].first;
+                const char* name = items[i].second;
+                if (!name || *name == '~') continue;
+                if (ImGui::Selectable(tr(name), n == *value) && n != *value) {
+                    *value = n;
+                    changed = true;
+                }
+                if (mark_key) test_mark(mark_key, n);
+            }
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::PopID();
+    return changed;
 }
 
 // The chain has rows (the .asi; the add-on always fills at least one)
@@ -754,8 +1017,9 @@ inline void draw_text_size(nr::ini_edit::Ini& ini) {
     static float pending = -1.f;
     float v = pending > 0.f ? pending : nr::parse_float(ini.get("NRControl", "TextScale", "1"), 1.0f);
     if (!(v >= 0.75f && v <= 2.f)) v = 1.f;
-    if (ImGui::SliderFloat(tr("Text size"), &v, 0.75f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) pending = v;
-    if (ImGui::IsItemDeactivatedAfterEdit() && pending > 0.f) {
+    bool deact = false;
+    if (slider_row_float(tr("Text size"), "%.2f", &v, 0.75f, 2.0f, &deact, false, true)) pending = v;
+    if (deact && pending > 0.f) {
         char s[16];
         std::snprintf(s, sizeof s, "%.2f", double(pending));
         ini.set("NRControl", "TextScale", s);
@@ -910,7 +1174,7 @@ inline void ini_flag(nr::ini_edit::Ini& ini, const char* label, const char* sect
     std::string v = ini.get(section, key, def);
     for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
     bool on = v == "1" || v == "true" || v == "on" || v == "yes";
-    if (ImGui::Checkbox(tr(label), &on)) ini.set(section, key, on ? "1" : "0");
+    if (toggle_row(tr(label), &on)) ini.set(section, key, on ? "1" : "0");
     test_mark(key, -1, section);
     help(text);
 }
@@ -1118,7 +1382,7 @@ inline void draw_hotkeys(nr::ini_edit::Ini& ini, nr::ini_edit::KeyValues& renodx
     }
     if (m.pass_opti_key) {
         bool pass = ini.get("NRControl", "PassOptiScalerKey", "0") == "1";
-        if (ImGui::Checkbox(tr("Pass OptiScaler's menu key through"), &pass)) ini.set("NRControl", "PassOptiScalerKey", pass ? "1" : "0");
+        if (toggle_row(tr("Pass OptiScaler's menu key through"), &pass)) ini.set("NRControl", "PassOptiScalerKey", pass ? "1" : "0");
         help("[NRControl] PassOptiScalerKey. On: while NR Control is open, OptiScaler's menu key (Insert, or the key its "
                 "OptiScaler.ini sets) still reaches OptiScaler, so its menu opens and closes without closing this one "
                 "first. Off (default): NR Control keeps every key from the game while it is open. Applied within a "
@@ -1162,7 +1426,7 @@ inline void draw_layers_switch(nr::ini_edit::Ini& ini) {
     int sections = 0;
     for (const std::string& sec : ini.sections()) if (layer_section_number(sec) > 0) ++sections;
     bool on = layers_on(ini);
-    if (ImGui::Checkbox(tr("Layers"), &on)) {
+    if (toggle_row(tr("Layers"), &on)) {
         ini.set("NRControl", "Layers", on ? "1" : "0");
         // Compare's layer no longer runs: the final picture
         const int compared = std::atoi(ini.get("Inspect", "Layer", "0").c_str());
@@ -1406,8 +1670,9 @@ inline void draw_inspect(nr::ini_edit::Ini& ini, const char* where) {
         static std::unordered_map<std::string, float> pending;
         const auto it = pending.find(key);
         float v = it != pending.end() ? it->second : num(key, def);
-        if (ImGui::SliderFloat(tr(label), &v, lo, hi, "%.2f", ImGuiSliderFlags_AlwaysClamp)) pending[key] = v;
-        if (ImGui::IsItemDeactivatedAfterEdit() && pending.count(key)) {
+        bool deact = false;
+        if (slider_row_float(tr(label), "%.2f", &v, lo, hi, &deact, false, true)) pending[key] = v;
+        if (deact && pending.count(key)) {
             char t[32];
             std::snprintf(t, sizeof t, "%.2f", double(pending[key]));
             ini.set("Inspect", key, t);
@@ -1659,8 +1924,9 @@ inline void draw_preprocess(nr::ini_edit::Ini& ini) {
         const auto it = pending.find(key);
         float v = it != pending.end() ? it->second : nr::parse_float(ini.get("Preprocess", key, ""), def);
         if (it == pending.end() && ini.get("Preprocess", key, "").empty()) v = def;
-        if (ImGui::SliderFloat(tr(label), &v, lo, hi, "%.2f", ImGuiSliderFlags_AlwaysClamp)) pending[key] = v;
-        if (ImGui::IsItemDeactivatedAfterEdit() && pending.count(key)) {
+        bool deact = false;
+        if (slider_row_float(tr(label), "%.2f", &v, lo, hi, &deact, false, true)) pending[key] = v;
+        if (deact && pending.count(key)) {
             char t[32];
             std::snprintf(t, sizeof t, "%.2f", double(pending[key]));
             ini.set("Preprocess", key, t);
@@ -2113,7 +2379,7 @@ struct ChainEditor {
         ImGui::SameLine();
         if (ImGui::RadioButton(tr("Passes (fast)##w2"), fast)) { put("PassesMode", "fast"); fast = true; }
         bool colour_limit = flag_of("ColourLimit", true);
-        if (ImGui::Checkbox(tr("Limit colour change (RenoDX's way)##w2"), &colour_limit)) put("ColourLimit", colour_limit ? "true" : "false");
+        if (toggle_row(tr("Limit colour change (RenoDX's way)##w2"), &colour_limit)) put("ColourLimit", colour_limit ? "true" : "false");
         help("ColourLimit. On (default): the colour of the network's change is bounded each pass as RenoDX bounds it, and "
              "where the highlight guard brightens a pixel it keeps the pixel's own colour, so dark face edges do not turn "
              "red or orange (worse when stacking). Off: the original wilsjo2 composition.");
@@ -2160,35 +2426,31 @@ struct ChainEditor {
                 }
                 help("FastInterleavedPreset. Interleaved's processing method.");
                 int n = std::clamp(int(num("FastInterleavedPasses", 3.f)), 2, 8);
-                ImGui::SetNextItemWidth(230 * u);
-                if (ImGui::SliderInt(tr("Passes (fast)##w2fil"), &n, 2, 8)) put("FastInterleavedPasses", std::to_string(n));
+                if (slider_row_int(tr("Passes (fast)##w2fil"), &n, 2, 8, nullptr, true, true)) put("FastInterleavedPasses", std::to_string(n));
                 reset("w2f-il", "FastInterleavedPasses", "3");
                 help("FastInterleavedPasses. Interleaved: how many legacy passes (2 to 8) take turns, one each frame. Each pass more needs more video memory.");
                 bool depth_docc = flag_of("FastInterleavedDepthDisocclusion", true);
-                if (ImGui::Checkbox(tr("Depth disocclusion check##w2fild"), &depth_docc)) put("FastInterleavedDepthDisocclusion", depth_docc ? "true" : "false");
+                if (toggle_row(tr("Depth disocclusion check##w2fild"), &depth_docc)) put("FastInterleavedDepthDisocclusion", depth_docc ? "true" : "false");
                 help("FastInterleavedDepthDisocclusion. Interleaved also uses the game's depth to find surfaces that just came into view (on by default; off: only the motion vectors and colours find them).");
                 ImGui::TextDisabled("%s", tr("If a grid of light squares appears (with strong upscaling, e.g. Ray Reconstruction), turn Depth disocclusion check off."));
             } else if (method == 4u) {
                 float e = std::clamp(num("FastEditStrength", 2.f), 0.f, 4.f);
-                ImGui::SetNextItemWidth(250 * u);
-                if (ImGui::SliderFloat(tr("Edit strength##w2f"), &e, 0.f, 4.f, "%.2f")) put("FastEditStrength", fmt(e));
+                if (slider_row_float(tr("Edit strength##w2f"), "%.2f", &e, 0.f, 4.f, nullptr, true, true)) put("FastEditStrength", fmt(e));
                 reset("w2f-edit", "FastEditStrength", "2");
                 help("FastEditStrength. The network's edit in stops times this (1 as made, 0 none), as Adjust NR's look's Edit strength with a wider range.");
             } else {
                 const std::string pre = std::string("Fast") + names[method];
                 const std::string id = std::to_string(method - 1u);
                 float n = std::clamp(num((pre + "Passes").c_str(), 3.f), 1.f, 8.f);
-                ImGui::SetNextItemWidth(230 * u);
-                if (ImGui::SliderFloat(tr(("Passes (fast)##w2f" + id).c_str()), &n, 1.f, 8.f, "%.2f")) put(pre + "Passes", fmt(n));
+                if (slider_row_float(tr(("Passes (fast)##w2f" + id).c_str()), "%.2f", &n, 1.f, 8.f, nullptr, true, true)) put(pre + "Passes", fmt(n));
                 reset(("w2f-passes" + id).c_str(), pre + "Passes", "3");
                 help("Strength referred to legacy pass counts (this method's own).");
                 bool halo = flag_of((pre + "HaloLimit").c_str(), false);
-                if (ImGui::Checkbox(tr(("Limit added halos##w2f" + id).c_str()), &halo)) put(pre + "HaloLimit", halo ? "true" : "false");
+                if (toggle_row(tr(("Limit added halos##w2f" + id).c_str()), &halo)) put(pre + "HaloLimit", halo ? "true" : "false");
                 help("Limits the halos this method adds.");
                 const float fine_def = method == 1u ? 0.f : 1.f;
                 float fine = std::clamp(num((pre + "Fine").c_str(), fine_def), 0.f, 2.f);
-                ImGui::SetNextItemWidth(250 * u);
-                if (ImGui::SliderFloat(tr(("Fine detail##w2f" + id).c_str()), &fine, 0.f, 2.f, "%.2f")) put(pre + "Fine", fmt(fine));
+                if (slider_row_float(tr(("Fine detail##w2f" + id).c_str()), "%.2f", &fine, 0.f, 2.f, nullptr, true, true)) put(pre + "Fine", fmt(fine));
                 reset(("w2f-fine" + id).c_str(), pre + "Fine", method == 1u ? "0" : "1");
                 help(method == 1u ? "How much of the network's fine detail change Extrapolation adds: 0 none (default), 1 as made, 2 twice. Raise it for more fine detail; the game's own film grain grows with it."
                                   : "How much of the network's fine detail change this method adds: 1 as made (default), 0 none, 2 twice.");
@@ -2199,14 +2461,14 @@ struct ChainEditor {
     template<class Put, class Num, class Flag, class Fmt, class Reset>
     void draw_wilsjo2_legacy(const nr::ini_edit::Ini& src, const std::string& sec, const Put& put, const Num& num,
                              const Flag& flag_of, const Fmt& fmt, float u, const Reset& reset) {
+        (void)u;
         bool unlock = flag_of("UnlockPasses", false);
         const int ceiling = unlock ? 30 : 3;
         int passes = std::clamp(int(num("Passes", 1.f)), 1, ceiling);
-        ImGui::SetNextItemWidth(230 * u);
-        if (ImGui::SliderInt(tr("Passes##w2n"), &passes, 1, ceiling)) put("Passes", std::to_string(passes));
+        if (slider_row_int(tr("Passes##w2n"), &passes, 1, ceiling, nullptr, true, true)) put("Passes", std::to_string(passes));
         reset("w2n-passes", "Passes", "1");
         help(route.passes_help);
-        if (ImGui::Checkbox(tr("Unlock passes##w2"), &unlock)) put("UnlockPasses", unlock ? "true" : "false");
+        if (toggle_row(tr("Unlock passes##w2"), &unlock)) put("UnlockPasses", unlock ? "true" : "false");
         help("UnlockPasses. Passes beyond 3, up to 30.");
         static const char* const fields[] = {"Style", "Intensity", "LocalStructure", "LocalTone", "SkinStructure",
                                              "AutoMask"};
@@ -2222,9 +2484,9 @@ struct ChainEditor {
                 own |= !v.empty() && v != "auto";
             }
             bool same = !own;
-            char label[48];
+            char label[96];
             std::snprintf(label, sizeof label, tr("Same as pass 1##w2s%d"), n);
-            if (ImGui::Checkbox(label, &same)) {
+            if (toggle_row(label, &same)) {
                 if (same) {
                     for (int f = 0; f < field_count; ++f) put(pre + fields[f], "auto");
                 } else {   // its own values, starting from what it inherits
@@ -2241,13 +2503,12 @@ struct ChainEditor {
                 ImGui::PushID(n);
                 static const char* const styles[] = {NR_N("Standard"), NR_N("Natural"), NR_N("Cinematic")};
                 int style = std::clamp(int(num((pre + "Style").c_str(), 0.f)), 0, 2);
-                ImGui::SetNextItemWidth(230 * u);
-                const char* const shown_styles[] = {tr(styles[0]), tr(styles[1]), tr(styles[2])};
-                if (ImGui::Combo(tr("Style"), &style, shown_styles, 3)) put(pre + "Style", std::to_string(style));
+                const std::pair<int, const char*> style_items[3] = {{0, styles[0]}, {1, styles[1]}, {2, styles[2]}};
+                if (segmented_row(tr("Style"), style_items, 3, &style, style, tr(styles[style]), false))
+                    put(pre + "Style", std::to_string(style));
                 const auto slider = [&](const char* label, const char* field, float lo, float hi, float def) {
                     float v = num((pre + field).c_str(), def);
-                    ImGui::SetNextItemWidth(230 * u);
-                    if (ImGui::SliderFloat(tr(label), &v, lo, hi, "%.2f")) put(pre + field, fmt(v));
+                    if (slider_row_float(tr(label), "%.2f", &v, lo, hi, nullptr, true, false)) put(pre + field, fmt(v));
                     reset(field, pre + field, fmt(def));
                 };
                 slider("Intensity", "Intensity", 0.f, 2.f, 1.f);
@@ -2255,7 +2516,7 @@ struct ChainEditor {
                 slider("Local tone", "LocalTone", 0.f, 2.f, 0.f);
                 slider("Skin structure", "SkinStructure", -1.f, 2.f, -1.f);
                 bool mask = flag_of((pre + "AutoMask").c_str(), true);
-                if (ImGui::Checkbox(tr(route.mask_label), &mask)) put(pre + "AutoMask", mask ? "true" : "false");
+                if (toggle_row(tr(route.mask_label), &mask, false)) put(pre + "AutoMask", mask ? "true" : "false");
                 ImGui::PopID();
             }
             ImGui::TreePop();
@@ -2301,7 +2562,7 @@ struct ChainEditor {
             bool on = row.enabled;
             const bool turn = turned(row);
             if (!nr_on || turn) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.5f);
-            if (ImGui::Checkbox(tr("Enabled##one"), &on)) { materialize(); ini.set(section_of(row.number), "Enabled", on ? "1" : "0"); }
+            if (toggle_row(tr("Enabled##one"), &on)) { materialize(); ini.set(section_of(row.number), "Enabled", on ? "1" : "0"); }
             if (!nr_on || turn) ImGui::PopStyleVar();
             if (turn && ImGui::IsItemHovered())
                 ImGui::SetTooltip(tr("Its key (ToggleKey) turned NR %s for this run; the box is the file's."),
