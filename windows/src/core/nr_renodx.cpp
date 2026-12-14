@@ -655,7 +655,7 @@ struct Stage::Impl {
     uint64_t il_carried = 0, st_carried = 0;
     bool il_depth_const = false;   // (il_depth[il_dcur] holds the constant nearness of a frame without the game's depth)
     Stage::NetworkMotion network_motion;   // what Stage::network_motion() reports inside a Network call
-    void ensure_il(VkCommandBuffer cmd, uint32_t lnw, uint32_t lnh, uint32_t slots, uint32_t preset) {
+    void ensure_il(VkCommandBuffer cmd, uint32_t lnw, uint32_t lnh, uint32_t slots, uint32_t preset, bool dbg2) {
         const uint32_t nw = capNW, nh = capNH;   // (made at the capacity; the logical size below)
         if (preset == 1u) { if (!programs[kIl0].pipeline) load(programs[kIl0], "il0", 96, 0x3Bu); }
         else if (!programs[kIl].pipeline) load(programs[kIl], "il", 96, 0x7Bu);
@@ -667,7 +667,6 @@ struct Stage::Impl {
             il_base = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
             il_base2 = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
             il_trust = make_image(nw, nh, VK_FORMAT_R16_SFLOAT, rw);
-            static const bool dbg2 = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && e[0] == '2'; }();
             il_tdbg = dbg2 ? make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw) : make_image(1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
             for (Image& i : il_ring) i = make_image(nw, nh, VK_FORMAT_R32G32_SFLOAT, rw);
             il_comp = make_image(nw, nh, VK_FORMAT_R16G16_SFLOAT, rw);
@@ -677,6 +676,10 @@ struct Stage::Impl {
             if (preset == 2u) for (Image& i : il_lf) i = make_image(2 * ((nw + 7) / 8), (nh + 7) / 8, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
             il_lf_valid = false;
             for (Image& i : il_depth) i = make_image(nw, nh, VK_FORMAT_R32_SFLOAT, rw);
+        }
+        if (dbg2 && il_tdbg.w != nw) {
+            retire(il_tdbg);
+            il_tdbg = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
         }
         if (il_slots != slots) {
             for (auto& a : il_inc) for (uint32_t i = 0; i < kIlSlots; ++i) {
@@ -2375,32 +2378,47 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
             // Both presets share the original input/history path; preset2 stabilizes the displayed result.
             // Passes (fast) Interleaved: one slot a frame (every slot, in order, on a reset = legacy N), its input the
             // frame + the earlier slots' moved increments, the answer the frame + every increment.
-            m.ensure_il(cmd, NW, NH, il_n, il_preset);
+            // NR_IL_DEBUG (research): 1 the moved increments not used shown red, 2 each test in its colour, 3 the game's depth
+            static const int il_debug_env = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && e[0] ? std::atoi(e) : -1; }();
+            const uint32_t il_debug = il_debug_env >= 0 ? uint32_t(il_debug_env) : s.il_debug;
+            m.ensure_il(cmd, NW, NH, il_n, il_preset, il_debug == 2u);
             const bool stable = il_preset == 2u;
             auto il_program = stable ? Impl::kIl : Impl::kIl0;
             // each slot's network reads a history one frame old, made from last frame's increments (NR_IL_HIST=0, research:
             // its own history, several frames old, moved by the composed vectors)
-            static const bool il_fresh_history = [] { const char* e = std::getenv("NR_IL_HIST"); return !(e && e[0] == '0'); }();
+            static const int il_hist_env = [] { const char* e = std::getenv("NR_IL_HIST"); return e && e[0] ? (e[0] == '0' ? 0 : 1) : -1; }();
+            const bool il_fresh_history = il_hist_env >= 0 ? (il_hist_env != 0) : s.il_hist;
             // The anti-ghost set (on; NR_IL_ANTIGHOST=0 turns it off, NR_IL_VTRUST / BOX / FILL / DEPTH=0 one part): moved
             // increments are not used where they belong to something else now - disocclusion by the vectors and by the
             // game's depth (FSR2/3), the picture they were made on gone from the neighbourhood (FSR2's history box) - and
             // are filled from their usable surroundings (push-pull, as frame interpolation fills its holes).
-            static const bool il_ag = [] { const char* e = std::getenv("NR_IL_ANTIGHOST"); return !(e && e[0] == '0'); }();
-            const auto il_switch = [](const char* name) { const char* e = std::getenv(name); return e && e[0] ? e[0] != '0' : il_ag; };
+            static const int il_ag_env = [] { const char* e = std::getenv("NR_IL_ANTIGHOST"); return e && e[0] ? (e[0] == '0' ? 0 : 1) : -1; }();
+            const bool il_ag = il_ag_env >= 0 ? (il_ag_env != 0) : s.il_antighost;
+            const auto il_switch = [&](const char* name, bool ini_val) {
+                const char* e = std::getenv(name);
+                return e && e[0] ? e[0] != '0' : (il_ag && ini_val);
+            };
             // NR_IL_JUDGE=k0,k1 (research): the network's own new increment for this slot against its moved old one - where they
             // disagree (relative difference k0..k1) the other slots' moved increments are not used
-            static const std::pair<bool, std::pair<float, float>> il_judge = [] {
-                const char* e = std::getenv("NR_IL_JUDGE"); float a = 0.6f, b = 1.2f;
-                if (!e || !e[0] || e[0] == '0') {
-                    const char* x = std::getenv("NR_IL_BOX"); a = 0.02f; b = 0.06f;   // (NR_IL_BOX=k0,k1: its range)
-                    if (x && x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) != 2) { a = 0.02f; b = 0.06f; }
-                    return std::make_pair(false, std::make_pair(a, b));
-                }
-                std::sscanf(e, "%f,%f", &a, &b); return std::make_pair(true, std::make_pair(a, b)); }();
+            static const int il_judge_env_set = [] { const char* e = std::getenv("NR_IL_JUDGE"); return e && e[0] ? (e[0] == '0' ? 0 : 1) : -1; }();
+            const bool il_judge_on = il_judge_env_set >= 0 ? (il_judge_env_set != 0) : s.il_judge;
+            float il_k0 = il_judge_on ? s.il_judge_k0 : s.il_box_k0;
+            float il_k1 = il_judge_on ? s.il_judge_k1 : s.il_box_k1;
+            if (il_judge_on) {
+                const char* e = std::getenv("NR_IL_JUDGE");
+                float a = il_k0, b = il_k1;
+                if (e && e[0] && e[0] != '0' && std::sscanf(e, "%f,%f", &a, &b) == 2) { il_k0 = a; il_k1 = b; }
+            } else {
+                const char* x = std::getenv("NR_IL_BOX");
+                float a = il_k0, b = il_k1;
+                if (x && x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) == 2) { il_k0 = a; il_k1 = b; }
+            }
+            const std::pair<bool, std::pair<float, float>> il_judge = std::make_pair(il_judge_on, std::make_pair(il_k0, il_k1));
             // The game's depth for the disocclusion check (1, 2) and vector dilation (1, 3): NRFastInterleavedDepthDisocclusion picks
             // 1 (on, 0.0.9's) or 3 (off); NR_IL_DEPTH (research) overrides it
             static const int il_depth_env = [] { const char* e = std::getenv("NR_IL_DEPTH"); return e && e[0] ? std::atoi(e) : -1; }();
-            const uint32_t il_depth_mode = il_depth_env >= 0 ? uint32_t(il_depth_env) : !il_ag ? 0u : s.fast_interleaved_depth_disocclusion ? 1u : 3u;
+            const int32_t il_depth_cfg = il_depth_env >= 0 ? il_depth_env : s.il_depth;
+            const uint32_t il_depth_mode = il_depth_cfg >= 0 ? uint32_t(il_depth_cfg) : !il_ag ? 0u : s.fast_interleaved_depth_disocclusion ? 1u : 3u;
             if (il_depth_mode != m.il_depth_mode_said) {   // (the switch, live: said once each time it changes)
                 m.il_depth_mode_said = il_depth_mode;
                 nr::logf("[nr] RenoDX stage: Interleaved depth disocclusion check %s (depth mode %u%s)",
@@ -2464,22 +2482,22 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
             // (the increments mean the network's own output or the graded answer: a change between them starts over)
             if (il_graded != m.il_graded_last) { m.il_valid = false; m.il_graded_last = il_graded; }
             bool il_moved = false;   // (a normal frame: the slots' increments were moved, the judge may compare)
-            static const bool il_fill = il_switch("NR_IL_FILL");
+            const bool il_fill = il_switch("NR_IL_FILL", s.il_fill);
             // NR_IL_BOX=k0,k1 (research): not used where last frame's picture they come from is outside this frame's 3 x 3
             // range by k0..k1 (the judge's k0 / k1 are shared: the two are not tried together)
-            static const bool il_box = il_switch("NR_IL_BOX");
+            const bool il_box = il_switch("NR_IL_BOX", s.il_box);
             // The vector test predicts the flow's change over the move (a camera turn's flow is not uniform): 2 (default) the
             // gradient here, at the source and their mean; 1 here only; NR_IL_VLIN=0 as before (rejects static walls in turns)
-            static const uint32_t il_vlin = [] { const char* e = std::getenv("NR_IL_VLIN"); return e && e[0] ? uint32_t(std::atoi(e)) : 2u; }();
+            static const int il_vlin_env = [] { const char* e = std::getenv("NR_IL_VLIN"); return e && e[0] ? std::atoi(e) : -1; }();
+            const uint32_t il_vlin = il_vlin_env >= 0 ? uint32_t(il_vlin_env) : s.il_vlin;
             // NR_IL_VPREV (research): the vector test compares with last frame's vector at the source (il_mv's ring) - 1 only
             // that (fails: a shaking camera changes its velocity every frame), 2 the better of it and this frame's
-            static const uint32_t il_vprev = [] { const char* e = std::getenv("NR_IL_VPREV"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
+            static const int il_vprev_env = [] { const char* e = std::getenv("NR_IL_VPREV"); return e && e[0] ? std::atoi(e) : -1; }();
+            const uint32_t il_vprev = il_vprev_env >= 0 ? uint32_t(il_vprev_env) : s.il_vprev;
             // Content coming in from outside the picture is filled from its neighbours (NR_IL_EDGE=0: left to this frame's slot)
-            static const bool il_edge = il_switch("NR_IL_EDGE");
+            const bool il_edge = il_switch("NR_IL_EDGE", s.il_edge);
             // The fill takes from what lies at the hole's depth (a depth pyramid, joint bilateral; NR_IL_DFILL=0: from all around)
-            static const bool il_dfill = il_switch("NR_IL_DFILL");
-            // NR_IL_DEBUG (research): 1 the moved increments not used shown red, 2 each test in its colour, 3 the game's depth
-            static const uint32_t il_debug = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
+            const bool il_dfill = il_switch("NR_IL_DFILL", s.il_dfill);
             // the network's input: this frame's Base image, where steps 0 / 4 put the slot's input (the proxy kept)
             const auto il_input = [&] {
                 ColourFrame in = p;
@@ -2495,10 +2513,11 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
                 const uint32_t d = m.il_cur, o = d ^ 1u;
                 // NR_IL_TRUST=1 (research, off: no gain on the test sets): the moved increments not used where neither last
                 // frame's moved picture nor the one in place fits this frame's
-                static const bool il_trust = [] { const char* e = std::getenv("NR_IL_TRUST"); return e && e[0] == '1'; }();
+                static const int il_trust_env = [] { const char* e = std::getenv("NR_IL_TRUST"); return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1; }();
+                const bool il_trust = il_trust_env >= 0 ? (il_trust_env != 0) : s.il_trust;
                 ip.mode = mode; ip.slot = slot;
                 // NR_IL_VTRUST=1 (research): not used where the place they come from shows something moving differently now
-                static const bool il_vtrust = il_switch("NR_IL_VTRUST");
+                const bool il_vtrust = il_switch("NR_IL_VTRUST", s.il_vtrust);
                 // NR_IL_FILL=1 (research): increments not used are replaced by their usable neighbours' (a pyramid)
                 ip.flags = (move ? 1u : 0u) | (mode == 0u && move && il_fresh_history ? 2u : 0u) | (move && il_trust ? 4u : 0u) |
                            268435456u |
