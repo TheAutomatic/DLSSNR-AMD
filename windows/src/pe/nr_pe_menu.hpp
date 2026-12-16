@@ -70,6 +70,9 @@ void on_execute(ExecuteObserver observer);
 // at its evaluate). While the system's Present has not drawn the menu for a second (not hooked, or it sees no
 // presents) the menu is drawn here instead, on the queue (D3D12) or device (D3D11) the swap chain was made with.
 void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame = true);
+// An upscaler evaluate finished its game-frame layers: fallback game-frame anchor when draw_game() is not reached
+// (e.g. non-dxgi injection where the game's swap chain is the system swap chain or an unresolved FG wrapper).
+void note_game_frame();
 // The colour space the game set on `swap_chain` (IDXGISwapChain3::SetColorSpace1, a DXGI_COLOR_SPACE_TYPE); false when
 // it never set one.
 bool colour_space_of(IDXGISwapChain* swap_chain, int* space);

@@ -6153,6 +6153,8 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     struct Dev { ID3D12Device* d; ~Dev() { d->Release(); } } hold{device};
     menu_once(device);   // NR Control (above), if no swap chain of the game's was seen first
     ++g_fg_frames;   // a game frame (NR Control's frame-generation line)
+    // Mark the game frame for NR Control on exit, after before/after layers have recorded into g_frame_layers.
+    struct GameFrameGuard { ~GameFrameGuard() { nr::pe::menu::note_game_frame(); } } game_frame_guard;
     g_present.evaluate_ms = GetTickCount64();
     const bool renodx_only = std::all_of(chain->layers.begin(), chain->layers.end(), [](const Layer& l) {
         return l.cfg.processing == nr::pe::Processing::kRenoDX;
@@ -11358,6 +11360,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_evaluate(VkCommandBuffer cmd, const NVSDK_NG
     }
     const nr::asi::Wilsjo2VkFrame wf = wilsjo2_vk_frame(p, f);
     ++g_fg_frames;
+    struct GameFrameGuard { ~GameFrameGuard() { nr::pe::menu::note_game_frame(); } } game_frame_guard;
     NVSDK_NGX_Result r;
     if (!before.empty()) {
         // The colour's region copied into our own image, the layers on it in order, handed to the upscaler in the
@@ -12279,6 +12282,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
     g_present.evaluate_ms = GetTickCount64();
     const nr::asi::Wilsjo2VkFrame wf = wilsjo2_vk_frame(p, f);
     ++g_fg_frames;
+    struct GameFrameGuard { ~GameFrameGuard() { nr::pe::menu::note_game_frame(); } } game_frame_guard;
     NVSDK_NGX_Result r;
     if (!plan.before.empty()) {
         // The colour's region into a texture of ours by the game's context, the layers on it in our command buffer,

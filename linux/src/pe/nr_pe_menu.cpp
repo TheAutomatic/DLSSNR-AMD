@@ -364,6 +364,10 @@ thread_local bool t_same_frame = false;   // this present's game frame had the p
 // this presented frame, the spatial outlines) is done once a game frame - else the layer rows flicker.
 std::atomic<ULONGLONG> g_game_present_ms{0};
 std::atomic<bool> g_game_frame_new{false};
+// Fallback game-frame anchor from upscaler evaluate (note_game_frame), used when draw_game is not reached so
+// generated Presents do not clear before/after layers to "not run on this presented frame".
+std::atomic<ULONGLONG> g_game_eval_ms{0};
+std::atomic<bool> g_game_eval_new{false};
 
 struct Menu {
     ImGuiContext* context{};
@@ -2028,11 +2032,20 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
     else (void)lock.try_lock();
     const auto now = std::chrono::steady_clock::now();
     const bool menu_here = lock.owns_lock();
-    // the system's Present while the game's own is seen: a new game frame's first presented frame does the bookkeeping
+    // the system's Present while a game-frame anchor is active: a new game frame's first presented frame does the bookkeeping
     struct SameFrame { bool was; bool on; ~SameFrame() { if (on) t_same_frame = was; } } same{t_same_frame, false};
-    if (!known && menu_here && GetTickCount64() - g_game_present_ms.load() < 1000) {
-        same.on = true;
-        t_same_frame = !g_game_frame_new.exchange(false);
+    if (!known && menu_here) {
+        const ULONGLONG game_ms = g_game_present_ms.load(std::memory_order_relaxed);
+        const ULONGLONG eval_ms = g_game_eval_ms.load(std::memory_order_relaxed);
+        const ULONGLONG tick = GetTickCount64();
+        if (game_ms && (tick <= game_ms || tick - game_ms < 1000)) {
+            same.on = true;
+            t_same_frame = !g_game_frame_new.exchange(false, std::memory_order_acq_rel);
+            g_game_eval_new.store(false, std::memory_order_relaxed);
+        } else if (eval_ms && (tick <= eval_ms || tick - eval_ms < 1000)) {
+            same.on = true;
+            t_same_frame = !g_game_eval_new.exchange(false, std::memory_order_acq_rel);
+        }
     }
     // Refresh the presenting device before reaping idle overlays. A slow first frame or a pause must not
     // destroy its ImGui context on the very Present that is using it again. (Only under the lock: the overlays are its.)
@@ -2461,9 +2474,14 @@ void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame) {
     // the fallback: drawn here, and this game frame's bookkeeping done here - not again at the system's Present when it
     // takes over (the layer rows would read "not run" for a frame)
     g_game_frame_new = false;
+    g_game_eval_new.store(false, std::memory_order_relaxed);
     t_same_frame = !new_frame;
     draw_on(swap_chain, 0, device);
     t_same_frame = false;
+}
+void note_game_frame() {
+    g_game_eval_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    g_game_eval_new.store(true, std::memory_order_release);
 }
 void on_d3d11_present(D3D11PresentHook hook) { g_d3d11_hook.store(hook); }
 void on_execute(ExecuteObserver observer) { g_execute_observer.store(observer); }
