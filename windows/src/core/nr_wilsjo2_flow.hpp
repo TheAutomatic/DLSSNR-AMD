@@ -27,7 +27,7 @@ struct Surf {
     bool operator!=(const Surf& o) const { return h != o.h; }
 };
 // The formats the flow makes surfaces in: the frame's own, 16-bit float RGBA, R32F, RG32F, 32-bit float RGBA.
-enum class Fmt : uint8_t { kFrame, kHalf, kR32F, kRG32F, kF32, kRG16F, kR16F };
+enum class Fmt : uint8_t { kFrame, kHalf, kR32F, kRG32F, kF32, kRG16F, kR16F, kR32U, kR8 };
 // How the next step touches a surface: read by a shader (D3D12: NON_PIXEL_SHADER_RESOURCE) or written (UNORDERED_ACCESS).
 enum class Access : uint8_t { kRead, kWrite };
 
@@ -162,11 +162,11 @@ static_assert(sizeof(IlPush) == 96, "il.comp's push block");
 // its depth pyramid in place of the stand-ins' maps), il_pp.comp's push block; its code below as it was
 struct IlState1 {
     Surf base[2], trust, tdbg, hist, inc[2][8], pyr[6], dpyr[6], depth[2], lf[2];
-    Surf ring[3], mv_comp, mv_dummy;
+    Surf ring[3], mv_comp, mv_dummy, splat, ctx[2], jconf;
     uint32_t w = 0, h = 0, n = 0, cur = 0, bcur = 0, dcur = 0, frame = 0, last[8] = {};
     uint32_t cw = 0, ch = 0;   // (a dynamic resolution) the size its surfaces were made at (w x h their pictures)
     uint32_t pyr_n = 0;   // the passes the pyramid was made for (a wider one serves fewer)
-    bool valid = false, graded_last = false, lf_valid = false, depth_const = false, vprev_valid = false;
+    bool valid = false, graded_last = false, lf_valid = false, depth_const = false, vprev_valid = false, ctx_valid = false;
     int grade_form = 0;   // the Style grade's form last said (1 step by step, 2 closed form)
     uint32_t preset = 0, lfcur = 0, ring_cur = 0;
 };
@@ -246,7 +246,8 @@ inline nr::fast::Settings fast_settings(const Settings& s) {   // (nr_fast_passe
 }
 
 inline void il_release1(FlowIo& io, IlState1& l) {
-    for (Surf* x : {&l.base[0], &l.base[1], &l.trust, &l.tdbg, &l.hist, &l.depth[0], &l.depth[1], &l.mv_comp, &l.mv_dummy}) io.retire(*x);
+    for (Surf* x : {&l.base[0], &l.base[1], &l.trust, &l.tdbg, &l.hist, &l.depth[0], &l.depth[1], &l.mv_comp, &l.mv_dummy, &l.splat, &l.jconf}) io.retire(*x);
+    for (Surf& x : l.ctx) io.retire(x);
     for (Surf& x : l.ring) io.retire(x);
     for (auto& a : l.inc) for (Surf& x : a) io.retire(x);
     for (Surf& x : l.pyr) io.retire(x);
@@ -322,6 +323,9 @@ inline bool il_ensure1(FlowIo& io, IlState1& l, uint32_t w, uint32_t h, uint32_t
         for (Surf& x : l.ring) make(x, Fmt::kRG32F, cw, ch);
         make(l.mv_comp, Fmt::kRG16F, 1, 1);
         make(l.mv_dummy, Fmt::kRG32F, 1, 1);
+        make(l.splat, Fmt::kR32U, cw, ch);
+        for (Surf& x : l.ctx) make(x, Fmt::kR8, (cw + 1) / 2, (ch + 1) / 2);
+        make(l.jconf, Fmt::kR16F, cw, ch);
         for (Surf& x : l.depth) make(x, Fmt::kR32F, cw, ch);
         if (preset == 2u) for (Surf& x : l.lf) make(x, Fmt::kHalf, 2 * ((cw + 7) / 8), (ch + 7) / 8);
         uint32_t pw = cw, ph = ch;
@@ -339,12 +343,15 @@ inline bool il_ensure1(FlowIo& io, IlState1& l, uint32_t w, uint32_t h, uint32_t
     }
     if (!ok) { il_release1(io, l); return false; }
     l.w = w; l.h = h; l.cw = cw; l.ch = ch; l.n = n; l.preset = preset;
-    if (!carry) { l.valid = false; l.vprev_valid = false; }
+    if (!carry) { l.valid = false; l.vprev_valid = false; l.ctx_valid = false; }
     if (io.sized()) {   // (their pictures this size's)
         for (Surf& x : l.base) io.resize(x, w, h);
         io.resize(l.trust, w, h);
         io.resize(l.hist, w, h);
         for (Surf& x : l.ring) io.resize(x, w, h);
+        io.resize(l.splat, w, h);
+        for (Surf& x : l.ctx) io.resize(x, (w + 1) / 2, (h + 1) / 2);
+        io.resize(l.jconf, w, h);
         for (Surf& x : l.depth) io.resize(x, w, h);
         for (Surf& x : l.lf) io.resize(x, 2 * ((w + 7) / 8), (h + 7) / 8);
         uint32_t pw = w, ph = h;
@@ -357,6 +364,7 @@ inline bool il_ensure1(FlowIo& io, IlState1& l, uint32_t w, uint32_t h, uint32_t
     }
     if (carry) {
         l.vprev_valid = false;
+        l.ctx_valid = false;
         if (!il_carry1(io, l, ow, oh)) l.valid = false;   // (a recording it could not make: the passes start over)
     }
     return true;
@@ -437,6 +445,8 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
                    uint32_t mh, uint32_t n) {
     IlState1& L = o.il1;
     const bool depth = bool(f.depth), stable = il_preset(s) == 2u;
+    const bool il_ag_splat = depth && s.fast_interleaved_depth_disocclusion;
+    const bool il_ag_jfill = depth;
     IlPush ip{};
     ip.size[0] = mw; ip.size[1] = mh;
     ip.mbase[0] = f.motion_rect.x; ip.mbase[1] = f.motion_rect.y;
@@ -511,6 +521,9 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
         ip.flags = (stable && (mode == 6u || mode == 1u) && L.lf_valid ? 16u : 0u) | (stable && depth ? 131072u : 0u) | (move ? 1u : 0u) | (mode == 0u && move ? 2u : 0u) | (move && il_trust_on ? 4u : 0u) | 268435456u | (move ? 8u : 0u) | (mode == 1u && il_judge_on && moved ? 32u : 0u) | (moved ? 64u : 0u) |
                    (mode == 0u && move ? 536870912u : 0u) | (mode == 0u && move && depth ? 1073741824u : 0u) |
                    (move ? 128u : 0u) | (depth && move ? 256u : 0u) | (depth && move && s.fast_interleaved_depth_disocclusion ? 512u : 0u) | (tmpl.depth_inverted ? 1024u : 0u) |
+                   (il_ag_splat && move ? 4096u : 0u) |
+                   (il_ag_splat && move && L.ctx_valid ? 16384u : 0u) |
+                   (il_ag_jfill && moved ? 8192u : 0u) |
                    (graded ? 2048u : 0u) | (mode == 1u && moved ? 65536u : 0u) | (move ? 524288u | 1048576u : 0u) |
                    (move ? vprev_flag : 0u) |
                    (move ? 33554432u : 0u) | (mode == 4u && depth ? 67108864u : 0u) |
@@ -518,7 +531,9 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
         std::vector<Use> u{{0, o.f_in, true}, {1, o.f_out, true}, {2, L.base[L.bcur], true}, {3, f.motion, false},
                            {20, L.hist, true}, {21, L.base[L.bcur ^ 1u], false}, {22, L.trust, true},
                            {29, depth ? f.depth : L.depth[L.dcur ^ 1u], false}, {30, L.depth[L.dcur], true},
-                           {31, L.depth[L.dcur ^ 1u], false}, {36, L.ring[(L.ring_cur + 2u) % 3u], false}, {43, L.tdbg, true}};
+                           {31, L.depth[L.dcur ^ 1u], false}, {32, L.splat, false}, {33, L.ctx[L.dcur], false},
+                           {34, L.ctx[L.dcur ^ 1u], false}, {35, L.jconf, false},
+                           {36, L.ring[(L.ring_cur + 2u) % 3u], false}, {43, L.tdbg, true}};
         for (uint32_t i = 0; i < 8; ++i) {
             u.push_back({4 + i, L.inc[od][i < n ? i : 0], false});
             u.push_back({12 + i, L.inc[d][i < n ? i : 0], true});
@@ -571,7 +586,21 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
         }
         if (!run(8u, 0u, vb, &vp, sizeof vp, (mw + 15) / 16, (mh + 15) / 16)) return false;
     }
-    if (depth) { L.dcur ^= 1u; if (!il(5u, 0u, false)) return false; L.depth_const = false; }
+    const auto ag_dispatch = [&](uint32_t ag_mode) {
+        const struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, n, flags, pad0; } ag{
+            {mw, mh}, {ip.mbase[0], ip.mbase[1]}, {ip.mgrid[0], ip.mgrid[1]}, {ip.mscale[0], ip.mscale[1]},
+            ag_mode, n, (depth ? 256u : 0u), 0u};
+        std::vector<Use> av{{0u, L.splat, true}, {1u, f.motion, false}, {2u, L.depth[L.dcur], false}, {3u, L.ctx[L.dcur], true},
+                            {4u, o.f_in, false}, {5u, L.trust, false}, {22u, L.jconf, true}};
+        for (uint32_t i = 0; i < 8u; ++i) {
+            av.push_back({6u + i, L.inc[L.cur][i < n ? i : 0], false});
+            av.push_back({14u + i, L.inc[L.cur ^ 1u][i < n ? i : 0], true});
+        }
+        const uint32_t gw = ag_mode == 2u ? (((mw + 1u) / 2u) + 15u) / 16u : (mw + 15u) / 16u;
+        const uint32_t gh = ag_mode == 2u ? (((mh + 1u) / 2u) + 15u) / 16u : (mh + 15u) / 16u;
+        return run(9u, 0u, av, &ag, sizeof ag, gw, gh);
+    };
+    if (depth) { L.dcur ^= 1u; if (!il(5u, 0u, false)) return false; L.depth_const = false; if (il_ag_splat && !ag_dispatch(2u)) return false; }
     else if (stable && !L.depth_const) {
         if (!il(5u, 0u, false)) return false;
         L.dcur ^= 1u;
@@ -580,6 +609,7 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
     }
     if (!L.valid) {
         L.lf_valid = false;
+        L.ctx_valid = false;
         for (uint32_t j = 0; j < n; ++j) {
             if (!il(3u, j, false) || !il(0u, j, false) || !network(j, true, false) || !il(1u, j, false)) return false;
             L.last[j] = 0;
@@ -590,7 +620,8 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
         const uint32_t slot = L.frame % n;
         if (!il(3u, slot, true)) return false;
         moved = true;
-        if (!il(0u, slot, true) || !pyramid() || !il(4u, slot, true) || !network(slot, false, true))
+        if (il_ag_splat && !ag_dispatch(1u)) return false;
+        if (!il(0u, slot, true) || !pyramid() || (il_ag_jfill && !ag_dispatch(3u)) || !il(4u, slot, true) || !network(slot, false, true))
             return false;
         if (stable) { L.lfcur ^= 1u; if (!il(6u, slot, false)) return false; L.lf_valid = true; }
         if (!il(1u, slot, false)) return false;
@@ -598,6 +629,7 @@ inline bool il_run1(FlowIo& io, FlowState& o, const FlowFrame& f, const Settings
     }
     L.ring_cur = (L.ring_cur + 1u) % 3u;
     if (il_vprev_mode) L.vprev_valid = true;
+    L.ctx_valid = il_ag_splat;
     for (uint32_t k = 0; k < n && k < o.fresh.size(); ++k) o.fresh[k] = false;
     return true;
 }

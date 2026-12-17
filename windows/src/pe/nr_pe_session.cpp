@@ -6549,6 +6549,8 @@ public:
             case nr::wilsjo2::Fmt::kF32: f = VK_FORMAT_R32G32B32A32_SFLOAT; break;
             case nr::wilsjo2::Fmt::kRG16F: f = VK_FORMAT_R16G16_SFLOAT; break;
             case nr::wilsjo2::Fmt::kR16F: f = VK_FORMAT_R16_SFLOAT; break;
+            case nr::wilsjo2::Fmt::kR32U: f = VK_FORMAT_R32_UINT; break;
+            case nr::wilsjo2::Fmt::kR8: f = VK_FORMAT_R8_UNORM; break;
         }
         return {s_.w2_make(cmd_, f, w, h)};
     }

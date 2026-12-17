@@ -1097,13 +1097,13 @@ struct Stage::Impl {
     d3d12_outer::OuterKernel il_ga_kernels[2][7]{};
     bool il_ga_loaded = false;
     int il_grade_form_said = 0;   // the grade's form last said in the log (1 step by step, 2 closed form)
-    d3d12_outer::OuterKernel ilpp_kernel{}, ilmv_kernel{};
+    d3d12_outer::OuterKernel ilpp_kernel{}, ilmv_kernel{}, ilag_kernel{};
     bool il_loaded = false;
     Tex il_base, il_base2, il_trust, il_tdbg, il_hist, il_inc[2][kIlSlots], il_pyr[6], il_dpyr[6], il_depth[2];
-    Tex il_ring[3], il_comp, il_mv_dummy;
+    Tex il_ring[3], il_comp, il_mv_dummy, il_splat, il_ctx[2], il_jconf;
     Tex il_lf[2];
     uint32_t il_preset = 0, il_lfcur = 0, il_ring_cur = 0;
-    bool il_lf_valid = false, il_depth_const = false, il_vprev_valid = false;
+    bool il_lf_valid = false, il_depth_const = false, il_vprev_valid = false, il_ctx_valid = false;
     static uint32_t selected_il_preset(const Settings& s) {
         static const uint32_t env = [] {
             const char* e = std::getenv("NR_IL_PRESET");
@@ -1125,6 +1125,7 @@ struct Stage::Impl {
         }
         if (!arch.build_kernel(device, "il/il_pp", &ilpp_kernel, why)) return false;
         if (!arch.build_kernel(device, "il/il_mv", &ilmv_kernel, why)) return false;
+        if (!arch.build_kernel(device, "il/il_ag", &ilag_kernel, why)) return false;
         il_loaded = true;
         std::string ga_why;
         il_ga_loaded = true;
@@ -1137,7 +1138,8 @@ struct Stage::Impl {
         return true;
     }
     void drop_il() {
-        for (Tex* t : {&il_base, &il_base2, &il_trust, &il_tdbg, &il_hist, &il_comp, &il_mv_dummy}) drop(*t);
+        for (Tex* t : {&il_base, &il_base2, &il_trust, &il_tdbg, &il_hist, &il_comp, &il_mv_dummy, &il_splat, &il_jconf}) drop(*t);
+        for (Tex& t : il_ctx) drop(t);
         for (Tex& t : il_ring) drop(t);
         for (auto& a : il_inc) for (Tex& t : a) drop(t);
         for (Tex& t : il_pyr) drop(t);
@@ -1148,7 +1150,7 @@ struct Stage::Impl {
         il_valid = false;
         il_slots = 0;
         il_pyr_slots = 0;
-        il_preset = 0; il_lf_valid = false; il_depth_const = false; il_ring_cur = 0; il_vprev_valid = false;
+        il_preset = 0; il_lf_valid = false; il_depth_const = false; il_ring_cur = 0; il_vprev_valid = false; il_ctx_valid = false;
     }
     // Interleaved's images at the network's extent for `slots` passes (nr_renodx.cpp ensure_il), and the slot history's
     // linear buffer for the network's history texel of `hist_bytes`; before the frame's first command.
@@ -1164,6 +1166,9 @@ struct Stage::Impl {
             for (Tex& t : il_ring) t = make_tex(nw, nh, DXGI_FORMAT_R32G32_FLOAT, true, why);
             il_comp = make_tex(1, 1, DXGI_FORMAT_R16G16_FLOAT, true, why);
             il_mv_dummy = make_tex(1, 1, DXGI_FORMAT_R32G32_FLOAT, true, why);
+            il_splat = make_tex(nw, nh, DXGI_FORMAT_R32_UINT, true, why);
+            for (Tex& t : il_ctx) t = make_tex((nw + 1) / 2, (nh + 1) / 2, DXGI_FORMAT_R8_UNORM, true, why);
+            il_jconf = make_tex(nw, nh, DXGI_FORMAT_R16_FLOAT, true, why);
             uint32_t pw = nw, ph = nh;
             for (Tex& t : il_dpyr) { pw = (pw + 1) / 2; ph = (ph + 1) / 2; t = make_tex(pw, ph, DXGI_FORMAT_R32G32_FLOAT, true, why); }
             for (Tex& t : il_depth) t = make_tex(nw, nh, DXGI_FORMAT_R32_FLOAT, true, why);
@@ -1191,7 +1196,8 @@ struct Stage::Impl {
             il_valid = false;
         }
         {
-            bool ok = il_base.res && il_base2.res && il_trust.res && il_tdbg.res && il_hist.res && il_comp.res && il_mv_dummy.res;
+            bool ok = il_base.res && il_base2.res && il_trust.res && il_tdbg.res && il_hist.res && il_comp.res && il_mv_dummy.res &&
+                      il_splat.res && il_ctx[0].res && il_ctx[1].res && il_jconf.res;
             for (Tex& t : il_ring) ok = ok && t.res;
             for (auto& a : il_inc) for (uint32_t i = 0; i < slots; ++i) ok = ok && a[i].res;
             for (Tex& t : il_pyr) ok = ok && t.res;
@@ -1307,6 +1313,8 @@ struct Stage::Impl {
             dh = f.depth_h ? f.depth_h : uint32_t(dd.Height);
             if (dfmt == DXGI_FORMAT_UNKNOWN) depth = nullptr;
         }
+        const bool il_ag_splat = il_ag && depth != nullptr && (il_depth_mode == 1u || il_depth_mode == 2u);
+        const bool il_ag_jfill = il_fill && il_ag && depth != nullptr;
         bool inverted = f.depth_inverted;
         if (s.depth_mode == 1u) inverted = false;
         if (s.depth_mode == 2u) inverted = true;
@@ -1346,9 +1354,6 @@ struct Stage::Impl {
                         grade_closed ? "in closed form (Style Grade Acceleration)" : "step by step");
         }
         bool moved = false;
-        static const bool il_trust_on = [] { const char* e = std::getenv("NR_IL_TRUST"); return !(e && e[0] == '0'); }();
-        // (NR_IL_JUDGE off by default: overwriting other slots with this slot's single-pass `fresh` causes 4-frame flicker)
-        static const bool il_judge_on = [] { const char* e = std::getenv("NR_IL_JUDGE"); return e && e[0] == '1'; }();
         static const uint32_t il_vprev_mode = [] {
             const char* e = std::getenv("NR_IL_VPREV");
             return e && e[0] ? uint32_t(std::atoi(e)) : 2u;
@@ -1372,6 +1377,9 @@ struct Stage::Impl {
                        (move && il_box ? 128u : 0u) |
                        (depth && move && (il_depth_mode == 1u || il_depth_mode == 3u) ? 256u : 0u) |
                        (depth && move && (il_depth_mode == 1u || il_depth_mode == 2u) ? 512u : 0u) |
+                       (il_ag_splat && move ? 4096u : 0u) |
+                       (il_ag_splat && move && il_ctx_valid ? 16384u : 0u) |
+                       (il_ag_jfill && moved ? 8192u : 0u) |
                        (inverted ? 1024u : 0u) | (graded ? 2048u : 0u) |
                        (mode == 1u && moved && (il_trust_on || il_vtrust || il_box || (depth && (il_depth_mode == 1u || il_depth_mode == 2u))) ? 65536u : 0u) |
                        (move && il_vlin ? 524288u : 0u) | (move && il_vlin > 1u ? 1048576u : 0u) |
@@ -1400,6 +1408,7 @@ struct Stage::Impl {
             if (stable) { rd(46, il_lf[il_lfcur ^ 1u]); wr(47, il_lf[il_lfcur]); }
             if (depth) b.push_back({29, depth, dfmt, false});
             wr(30, il_depth[il_dcur]); rd(31, il_depth[il_dcur ^ 1u]);
+            rd(32, il_splat); rd(33, il_ctx[il_dcur]); rd(34, il_ctx[il_dcur ^ 1u]); rd(35, il_jconf);
             rd(36, il_ring[(il_ring_cur + 2u) % 3u]);
             for (uint32_t i = 0; i < kIlSlots; ++i) {
                 rd(4 + i, il_inc[o][i < n ? i : 0]);
@@ -1437,6 +1446,35 @@ struct Stage::Impl {
                 dispatch_il(cmd, ilpp_kernel, used, pp, 7u, (dw2 * n + 15) / 16, (dh2 + 15) / 16);
                 sw = dw2; sh = dh2;
             }
+        };
+        const auto ag_dispatch = [&](uint32_t ag_mode) {
+            struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, n, flags, pad0; } ag{
+                {NW, NH}, {motion_direct ? m_rx : 0u, motion_direct ? m_ry : 0u},
+                {motion_direct ? m_rw : f.motion_w, motion_direct ? m_rh : f.motion_h},
+                {f.motion_scale_x * mvec(0) * float(NW), f.motion_scale_y * mvec(1) * float(NH)},
+                ag_mode, n, (depth && (il_depth_mode == 1u || il_depth_mode == 3u) ? 256u : 0u), 0u};
+            std::vector<d3d12_il::Bind> b;
+            const auto rd = [&](uint32_t binding, const Tex& t) { b.push_back({binding, t.res, srv_format_of(t.format), false}); };
+            const auto wr = [&](uint32_t binding, const Tex& t) { b.push_back({binding, t.res, uav_format_of(t.format), true}); };
+            wr(0, il_splat);
+            if (motion_direct) b.push_back({1, f.motion, srv_format_of(f.motion->GetDesc().Format), false});
+            else rd(1, motion);
+            rd(2, il_depth[il_dcur]);
+            wr(3, il_ctx[il_dcur]);
+            rd(4, in);
+            rd(5, il_trust);
+            for (uint32_t i = 0; i < kIlSlots; ++i) {
+                rd(6 + i, il_inc[il_cur][i < n ? i : 0]);
+                wr(14 + i, il_inc[il_cur ^ 1u][i < n ? i : 0]);
+            }
+            wr(22, il_jconf);
+            std::vector<d3d12_il::Bind> used;
+            for (const auto& x : b) {
+                if (d3d12_il::has_binding(ilag_kernel, x.binding, x.write)) used.push_back(x);
+            }
+            const uint32_t gw = ag_mode == 2u ? (((NW + 1u) / 2u) + 15u) / 16u : nx;
+            const uint32_t gh = ag_mode == 2u ? (((NH + 1u) / 2u) + 15u) / 16u : ny;
+            dispatch_il(cmd, ilag_kernel, used, &ag, sizeof ag / 4, gw, gh);
         };
         // a slot's history (il_hist, made by step 0) in the network's history layout, for its network call (no layout
         // known: the network's own history)
@@ -1477,7 +1515,10 @@ struct Stage::Impl {
             vb.push_back({7u, il_comp.res, uav_format_of(il_comp.format), true});
             dispatch_il(cmd, ilmv_kernel, vb, &vp, sizeof vp / 4, nx, ny);
         }
-        if (depth) { il_dcur ^= 1u; il(5u, 0u, false); il_depth_const = false; }
+        if (depth) {
+            il_dcur ^= 1u; il(5u, 0u, false); il_depth_const = false;
+            if (il_ag_splat) ag_dispatch(2u);
+        }
         else if (stable && !il_depth_const) {
             il(5u, 0u, false); il_dcur ^= 1u; il(5u, 0u, false);
             il_depth_const = true;
@@ -1486,6 +1527,7 @@ struct Stage::Impl {
         const bool ext_hist_ok = f.net_history_bytes == 8u || f.net_history_bytes == 16u;
         if (reset || !il_valid) {
             il_lf_valid = false;
+            il_ctx_valid = false;
             for (uint32_t j = 0; j < n; ++j) {
                 il(3u, j, false); il(0u, j, false);
                 Tex& slot_in = il_bcur ? il_base2 : il_base;
@@ -1499,9 +1541,13 @@ struct Stage::Impl {
             const uint32_t slot = il_frame % n;
             il(3u, slot, true);
             moved = true;
+            if (il_ag_splat) {
+                ag_dispatch(1u);
+            }
             il(0u, slot, true);
             if (il_fill) {
                 pyramid();
+                if (il_ag_jfill) ag_dispatch(3u);
                 il(4u, slot, true);
             }
             if (!record_ok_) return false;
@@ -1514,6 +1560,7 @@ struct Stage::Impl {
         }
         il_ring_cur = (il_ring_cur + 1u) % 3u;
         if (il_vprev_mode) il_vprev_valid = true;
+        il_ctx_valid = (depth != nullptr && il_ag_splat);
         return record_ok_;
     }
 };
@@ -2149,6 +2196,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 } else { il_valid = false; il_lf_valid = false; }
                 il_depth_const = false;
                 il_vprev_valid = false;
+                il_ctx_valid = false;
                 il_lw = NW; il_lh = NH;
             }
         } else if (il_slots) {
@@ -2319,7 +2367,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             original = make_tex(W, H, cfg.frame_format, false, &why);
             if (!original.res) { record_ok_ = false; return 0; }
         }
-        const uint32_t slot_budget = 8u + passes * (26u + (il_on ? il_n * 6u + 10u : 0u));
+        const uint32_t slot_budget = 8u + passes * (26u + (il_on ? il_n * 6u + 16u : 0u));
         std::string pool_err;
         if (!outer_pool.reserve(slot_budget, &pool_err)) {
             record_ok_ = false;

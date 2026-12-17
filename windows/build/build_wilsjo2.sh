@@ -33,7 +33,7 @@ par run_glsl "$out/wilsjo2_prep_meter.spv" "$tmp_dir/prep_meter.log" -I"$src" -I
 par run_glsl "$out/wilsjo2_classic.spv" "$tmp_dir/classic.log" -I"$src" -Iwindows/shaders/passes/include "$src/wilsjo2_classic.comp"
 # Passes (fast): the RenoDX-style stage's programs (windows/shaders/renodx-fast, the same sources as renodx_st_*.spv and
 # renodx_il*.spv: Interleaved's too), and the network's input in 16-bit float for them
-for k in st_fb_in st_prep st_box st_apply il il0 il_pp il_mv; do
+for k in st_fb_in st_prep st_box st_apply il il0 il_pp il_mv il_ag; do
     par run_glsl "$out/wilsjo2_$k.spv" "$tmp_dir/fast_$k.log" -Iwindows/shaders/renodx-fast "windows/shaders/renodx-fast/$k.comp"
 done
 # Interleaved with the Style grade in closed form ([Network] Style Grade Acceleration)
