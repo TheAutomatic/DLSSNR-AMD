@@ -5626,8 +5626,11 @@ void on_render_technique(effect_runtime* rt, effect_technique t, command_list* c
 // ReShade calls this before its FreeLibrary of the add-on (addon_manager.cpp unload_addons), outside the loader lock:
 // the stall watcher, which holds this module while it runs, ends here, so the FreeLibrary unloads it as before (and
 // DLL_PROCESS_DETACH takes the vulkan-1 hooks with it, DIRT 5).
+namespace ffxp { void uninstall(); }
+
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE, HMODULE) {
-    // (Even frame pacing's and Anti-Latency's threads end here, outside the loader lock - they run this module's code)
+    // (ffxp's DLL notification, Even frame pacing's and Anti-Latency's threads end here, outside the loader lock)
+    ffxp::uninstall();
     pace::shutdown();
     al::shutdown();
     nr::pe::watchdog::stop_and_wait();
@@ -5667,7 +5670,7 @@ template <int S> int32_t destroy(void** ctx, const void* alloc) {
 std::mutex hook_m;
 std::set<HMODULE> hooked;
 int used = 0;
-PVOID cookie = nullptr;
+std::atomic<PVOID> cookie{nullptr};
 void hook(HMODULE mod) {
     if (!mod) return;
     wchar_t path[MAX_PATH] = {};
@@ -5712,14 +5715,16 @@ void install() {
     using Register = LONG(NTAPI*)(ULONG, VOID(NTAPI*)(ULONG, const LdrLoaded*, PVOID), PVOID, PVOID*);
     const auto reg = reinterpret_cast<Register>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
                                                                                        "LdrRegisterDllNotification")));
-    if (reg && reg(0, &loaded, nullptr, &cookie) != 0) cookie = nullptr;
+    PVOID c = nullptr;
+    if (reg && reg(0, &loaded, nullptr, &c) == 0) cookie.store(c, std::memory_order_release);
 }
-void uninstall() {   // (before MinHook goes: the hooks go with it)
+void uninstall() {   // (before MinHook goes: the hooks go with it; also when MinHook was never started)
+    const PVOID c = cookie.exchange(nullptr, std::memory_order_acq_rel);
+    if (!c) return;
     using Unregister = LONG(NTAPI*)(PVOID);
     const auto unreg = reinterpret_cast<Unregister>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
                                                                                            "LdrUnregisterDllNotification")));
-    if (cookie && unreg) unreg(cookie);
-    cookie = nullptr;
+    if (unreg) unreg(c);
 }
 }  // namespace ffxp
 
@@ -5828,13 +5833,15 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
             (void)pq.stage.release();
             (void)inspect_fit.stage.release();
         }
-        if (minhook_initialized && !reserved) {
-            unhook_d3dcompile();
-            if (vk_watch) nr::pe::vkdevice::uninstall();
+        if (!reserved) {
             ffxp::uninstall();
-            MH_Uninitialize();
-            minhook_initialized = false;
-            vk_watch = false;
+            if (minhook_initialized) {
+                unhook_d3dcompile();
+                if (vk_watch) nr::pe::vkdevice::uninstall();
+                MH_Uninitialize();
+                minhook_initialized = false;
+                vk_watch = false;
+            }
         }
         reshade::unregister_overlay(nullptr, draw_overlay);
         reshade::unregister_event<reshade::addon_event::reshade_overlay>(on_reshade_overlay);

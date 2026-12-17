@@ -11125,6 +11125,23 @@ bool d11_clone(ID3D11Texture2D*& copy, ID3D11Resource* src) {
     return true;
 }
 
+// D3D11 CopyResource / CopySubresourceRegion honour active predication; suspend any game predicate around our copies.
+struct D11NoPredication {
+    ID3D11DeviceContext* ctx;
+    ID3D11Predicate* pred = nullptr;
+    BOOL value = FALSE;
+    explicit D11NoPredication(ID3D11DeviceContext* c) : ctx(c) {
+        if (!ctx) return;
+        ctx->GetPredication(&pred, &value);
+        if (pred) ctx->SetPredication(nullptr, FALSE);
+    }
+    ~D11NoPredication() {
+        if (ctx && pred) { ctx->SetPredication(pred, value); pred->Release(); }
+    }
+    D11NoPredication(const D11NoPredication&) = delete;
+    D11NoPredication& operator=(const D11NoPredication&) = delete;
+};
+
 // At a D3D11 evaluate while the chain has Present layers: its depth and motion copied (by the game's context, before
 // the upscaler) into the oldest guide set.
 void d11_capture_guides(ID3D11DeviceContext* ctx, const D11Image& depth, const D11Image& motion, const VkFrame& f,uint32_t feature) {
@@ -11134,8 +11151,11 @@ void d11_capture_guides(ID3D11DeviceContext* ctx, const D11Image& depth, const D
     auto& g = g_d11_present.sets[k];
     if (!depth.res && g_d11_guides[k][0]) retire_texture(g_d11_guides[k][0]);
     if ((depth.res && !d11_clone(g_d11_guides[k][0], depth.res)) || !d11_clone(g_d11_guides[k][1], motion.res)) { g.serial = 0; return; }
-    if (depth.res) ctx->CopyResource(g_d11_guides[k][0], depth.res);
-    ctx->CopyResource(g_d11_guides[k][1], motion.res);
+    {
+        D11NoPredication no_pred(ctx);
+        if (depth.res) ctx->CopyResource(g_d11_guides[k][0], depth.res);
+        ctx->CopyResource(g_d11_guides[k][1], motion.res);
+    }
     vk_guide_stamp(g_d11_present, g, f,feature);
     g.w2 = nr::asi::Wilsjo2VkFrame{};
     g.w2.flags = f.flags_known ? f.flags : 0u;
@@ -11291,6 +11311,7 @@ void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device) {
     device->GetImmediateContext(&ctx);
     if (!ctx) return;
     struct Ctx { ID3D11DeviceContext* c; ~Ctx() { c->Release(); } } ctx_hold{ctx};
+    D11NoPredication no_pred(ctx);
     // The first layer reads the back buffer where it is (DXVK's image, sampled) and stores into our copy - the
     // context's copy of the back buffer into ours goes; vk_present_run copies it in itself when something reads our copy
     // first. Only for a back buffer in our copy's format that can be sampled. NR_PRESENT_READ_BACK=0: as before.
@@ -11515,7 +11536,10 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
             }
             if (t.copy && d11_image(t.copy, copy)) {
                 const D3D11_BOX box{rx, ry, 0, rx + rw, ry + rh, 1};
-                ctx->CopySubresourceRegion(t.copy, 0, 0, 0, 0, colour.res, 0, &box);
+                {
+                    D11NoPredication no_pred(ctx);
+                    ctx->CopySubresourceRegion(t.copy, 0, 0, 0, 0, colour.res, 0, &box);
+                }
                 cmd = d11_begin();
             }
         }
@@ -11557,7 +11581,10 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
                     if (FAILED(g_d11.device->CreateTexture2D(&md, nullptr, &t.mirror))) t.mirror = nullptr;
                 }
                 if (t.mirror) {
-                    ctx->CopyResource(t.mirror, t.copy);
+                    {
+                        D11NoPredication no_pred(ctx);
+                        ctx->CopyResource(t.mirror, t.copy);
+                    }
                     mine = t.mirror;
                 } else {
                     own = true;
