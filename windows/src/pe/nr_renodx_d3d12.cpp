@@ -1097,12 +1097,13 @@ struct Stage::Impl {
     d3d12_outer::OuterKernel il_ga_kernels[2][7]{};
     bool il_ga_loaded = false;
     int il_grade_form_said = 0;   // the grade's form last said in the log (1 step by step, 2 closed form)
-    d3d12_outer::OuterKernel ilpp_kernel{};
+    d3d12_outer::OuterKernel ilpp_kernel{}, ilmv_kernel{};
     bool il_loaded = false;
     Tex il_base, il_base2, il_trust, il_tdbg, il_hist, il_inc[2][kIlSlots], il_pyr[6], il_dpyr[6], il_depth[2];
+    Tex il_ring[3], il_comp, il_mv_dummy;
     Tex il_lf[2];
-    uint32_t il_preset = 0, il_lfcur = 0;
-    bool il_lf_valid = false, il_depth_const = false;
+    uint32_t il_preset = 0, il_lfcur = 0, il_ring_cur = 0;
+    bool il_lf_valid = false, il_depth_const = false, il_vprev_valid = false;
     static uint32_t selected_il_preset(const Settings& s) {
         static const uint32_t env = [] {
             const char* e = std::getenv("NR_IL_PRESET");
@@ -1123,6 +1124,7 @@ struct Stage::Impl {
             if (!arch.build_kernel(device, "il/il_" + std::to_string(step), &il_kernels[1][step], why)) return false;
         }
         if (!arch.build_kernel(device, "il/il_pp", &ilpp_kernel, why)) return false;
+        if (!arch.build_kernel(device, "il/il_mv", &ilmv_kernel, why)) return false;
         il_loaded = true;
         std::string ga_why;
         il_ga_loaded = true;
@@ -1135,7 +1137,8 @@ struct Stage::Impl {
         return true;
     }
     void drop_il() {
-        for (Tex* t : {&il_base, &il_base2, &il_trust, &il_tdbg, &il_hist}) drop(*t);
+        for (Tex* t : {&il_base, &il_base2, &il_trust, &il_tdbg, &il_hist, &il_comp, &il_mv_dummy}) drop(*t);
+        for (Tex& t : il_ring) drop(t);
         for (auto& a : il_inc) for (Tex& t : a) drop(t);
         for (Tex& t : il_pyr) drop(t);
         for (Tex& t : il_dpyr) drop(t);
@@ -1145,7 +1148,7 @@ struct Stage::Impl {
         il_valid = false;
         il_slots = 0;
         il_pyr_slots = 0;
-        il_preset = 0; il_lf_valid = false; il_depth_const = false;
+        il_preset = 0; il_lf_valid = false; il_depth_const = false; il_ring_cur = 0; il_vprev_valid = false;
     }
     // Interleaved's images at the network's extent for `slots` passes (nr_renodx.cpp ensure_il), and the slot history's
     // linear buffer for the network's history texel of `hist_bytes`; before the frame's first command.
@@ -1158,6 +1161,9 @@ struct Stage::Impl {
             il_trust = make_tex(nw, nh, DXGI_FORMAT_R16_FLOAT, true, why);
             il_tdbg = make_tex(1, 1, h4, true, why);
             il_hist = make_tex(nw, nh, h4, true, why);
+            for (Tex& t : il_ring) t = make_tex(nw, nh, DXGI_FORMAT_R32G32_FLOAT, true, why);
+            il_comp = make_tex(1, 1, DXGI_FORMAT_R16G16_FLOAT, true, why);
+            il_mv_dummy = make_tex(1, 1, DXGI_FORMAT_R32G32_FLOAT, true, why);
             uint32_t pw = nw, ph = nh;
             for (Tex& t : il_dpyr) { pw = (pw + 1) / 2; ph = (ph + 1) / 2; t = make_tex(pw, ph, DXGI_FORMAT_R32G32_FLOAT, true, why); }
             for (Tex& t : il_depth) t = make_tex(nw, nh, DXGI_FORMAT_R32_FLOAT, true, why);
@@ -1181,7 +1187,8 @@ struct Stage::Impl {
             il_valid = false;
         }
         {
-            bool ok = il_base.res && il_base2.res && il_trust.res && il_tdbg.res && il_hist.res;
+            bool ok = il_base.res && il_base2.res && il_trust.res && il_tdbg.res && il_hist.res && il_comp.res && il_mv_dummy.res;
+            for (Tex& t : il_ring) ok = ok && t.res;
             for (auto& a : il_inc) for (uint32_t i = 0; i < slots; ++i) ok = ok && a[i].res;
             for (Tex& t : il_pyr) ok = ok && t.res;
             for (Tex& t : il_dpyr) ok = ok && t.res;
@@ -1300,6 +1307,16 @@ struct Stage::Impl {
                         grade_closed ? "in closed form (Style Grade Acceleration)" : "step by step");
         }
         bool moved = false;
+        static const bool il_trust_on = [] { const char* e = std::getenv("NR_IL_TRUST"); return !(e && e[0] == '0'); }();
+        // (NR_IL_JUDGE off by default: overwriting other slots with this slot's single-pass `fresh` causes 4-frame flicker)
+        static const bool il_judge_on = [] { const char* e = std::getenv("NR_IL_JUDGE"); return e && e[0] == '1'; }();
+        static const uint32_t il_vprev_mode = [] {
+            const char* e = std::getenv("NR_IL_VPREV");
+            return e && e[0] ? uint32_t(std::atoi(e)) : 2u;
+        }();
+        const uint32_t vprev_flag = !il_vprev_valid ? 0u
+                                  : il_vprev_mode == 1u ? 8388608u
+                                  : il_vprev_mode == 2u ? 16777216u : 0u;
         const auto il = [&](uint32_t mode, uint32_t slot, bool move) {
             if (mode == 3u) { il_bcur ^= 1u; return; }   // (the proxy kept, il.comp flags & 268435456: no Base copy - the pair's turn only)
             if (mode == 0u) il_cur ^= 1u;
@@ -1307,13 +1324,16 @@ struct Stage::Impl {
             Tex& base_prev = il_bcur ? il_base : il_base2;
             const uint32_t d = il_cur, o = d ^ 1u;
             ip.mode = mode; ip.slot = slot;
-            // the product's flags (nr_renodx.cpp: fresh history, vector test with its gradient prediction, box test, depth
-            // disocclusion and dilation, edge, the fill and its depth-aware pyramid, the proxy kept, step 0's pyr1)
-            ip.flags = (move ? 1u : 0u) | (mode == 0u && move ? 2u : 0u) | 268435456u | (move ? 8u : 0u) | (moved ? 64u : 0u) |
+            // the product's flags (nr_renodx.cpp: fresh history, trust, vector test with MvPrev + gradient prediction,
+            // box test, judge, depth disocclusion and dilation, edge, the fill and its depth-aware pyramid, the proxy kept)
+            ip.flags = (move ? 1u : 0u) | (mode == 0u && move ? 2u : 0u) | (move && il_trust_on ? 4u : 0u) |
+                       268435456u | (move ? 8u : 0u) | (mode == 1u && il_judge_on && moved ? 32u : 0u) | (moved ? 64u : 0u) |
                        (mode == 0u && move ? 536870912u : 0u) | (mode == 0u && move && depth ? 1073741824u : 0u) |
                        (move ? 128u : 0u) | (depth && move ? 256u : 0u) | (depth && move && s.fast_interleaved_depth_disocclusion ? 512u : 0u) |
                        (inverted ? 1024u : 0u) | (graded ? 2048u : 0u) |
-                       (mode == 1u && moved ? 65536u : 0u) | (move ? 524288u | 1048576u : 0u) | (move ? 33554432u : 0u) |
+                       (mode == 1u && moved ? 65536u : 0u) | (move ? 524288u | 1048576u : 0u) |
+                       (move ? vprev_flag : 0u) |
+                       (move ? 33554432u : 0u) |
                        (mode == 4u && depth ? 67108864u : 0u) |
                        (stable && depth ? 131072u : 0u) |
                        (stable && (mode == 6u || mode == 1u) && il_lf_valid ? 16u : 0u);
@@ -1334,6 +1354,7 @@ struct Stage::Impl {
             if (stable) { rd(46, il_lf[il_lfcur ^ 1u]); wr(47, il_lf[il_lfcur]); }
             if (depth) b.push_back({29, depth, dfmt, false});
             wr(30, il_depth[il_dcur]); rd(31, il_depth[il_dcur ^ 1u]);
+            rd(36, il_ring[(il_ring_cur + 2u) % 3u]);
             for (uint32_t i = 0; i < kIlSlots; ++i) {
                 rd(4 + i, il_inc[o][i < n ? i : 0]);
                 wr(12 + i, il_inc[d][i < n ? i : 0]);
@@ -1392,6 +1413,23 @@ struct Stage::Impl {
             ~DepthHeld() { if (r) m.ensure(cmd, r, st); }
         } held{*this, cmd, depth, f.depth_state};
         if (depth) ensure(cmd, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (il_vprev_mode) {
+            struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, cur, age; } vp{
+                {NW, NH}, {motion_direct ? m_rx : 0u, motion_direct ? m_ry : 0u},
+                {motion_direct ? m_rw : f.motion_w, motion_direct ? m_rh : f.motion_h},
+                {f.motion_scale_x * mvec(0) * float(NW), f.motion_scale_y * mvec(1) * float(NH)}, 0u, il_ring_cur, 0u};
+            std::vector<d3d12_il::Bind> vb;
+            if (motion_direct) vb.push_back({0, f.motion, srv_format_of(f.motion->GetDesc().Format), false});
+            else vb.push_back({0, motion.res, srv_format_of(motion.format), false});
+            const Tex& idle_r = il_ring[(il_ring_cur + 1u) % 3u];
+            for (uint32_t i = 0; i < 3u; ++i) {
+                vb.push_back({1u + i, idle_r.res, srv_format_of(idle_r.format), false});
+                const Tex& w_tex = i == il_ring_cur ? il_ring[i] : il_mv_dummy;
+                vb.push_back({4u + i, w_tex.res, uav_format_of(w_tex.format), true});
+            }
+            vb.push_back({7u, il_comp.res, uav_format_of(il_comp.format), true});
+            dispatch_il(cmd, ilmv_kernel, vb, &vp, sizeof vp / 4, nx, ny);
+        }
         if (depth) { il_dcur ^= 1u; il(5u, 0u, false); il_depth_const = false; }
         else if (stable && !il_depth_const) {
             il(5u, 0u, false); il_dcur ^= 1u; il(5u, 0u, false);
@@ -1425,6 +1463,8 @@ struct Stage::Impl {
             il(1u, slot, false);
             il_last[slot] = il_frame++;
         }
+        il_ring_cur = (il_ring_cur + 1u) % 3u;
+        if (il_vprev_mode) il_vprev_valid = true;
         return record_ok_;
     }
 };
@@ -2057,6 +2097,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                     if (!il_carried++) nr::pe::log("[nr] RenoDX stage (D3D12): Interleaved's state carried into a new frame size (a dynamic resolution)");
                 } else { il_valid = false; il_lf_valid = false; }
                 il_depth_const = false;
+                il_vprev_valid = false;
                 il_lw = NW; il_lh = NH;
             }
         } else if (il_slots) {
@@ -2227,7 +2268,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             original = make_tex(W, H, cfg.frame_format, false, &why);
             if (!original.res) { record_ok_ = false; return 0; }
         }
-        const uint32_t slot_budget = 8u + passes * (26u + (il_on ? il_n * 6u + 8u : 0u));
+        const uint32_t slot_budget = 8u + passes * (26u + (il_on ? il_n * 6u + 10u : 0u));
         std::string pool_err;
         if (!outer_pool.reserve(slot_budget, &pool_err)) {
             record_ok_ = false;

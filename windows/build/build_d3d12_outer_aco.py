@@ -31,7 +31,7 @@ GLSLANG = ROOT / 'toolchain' / 'glslang' / 'bin' / 'glslang'
 MESA = Path(os.environ.get('NR_ACO_MESA', '/opt/mesa26.2.7'))
 
 ARCHIVE_MAGIC = b'NRD12OUT'
-KERNELS = 144   # 83 + the 14 closed-form grade twins of Interleaved (il_ga_0..6, il0_ga_0..6) + 16 of frame reuse + 2 history resize (Resize History)
+KERNELS = 145   # 83 + the 14 closed-form grade twins of Interleaved (il_ga_0..6, il0_ga_0..6) + il_mv + 16 of frame reuse + 2 history resize (Resize History)
                 # + 13 of NRSpatialCompression (10 RenoDX codec / look _fov builds, prep_encode / debug _fov, fov_guides)
                 # + 10 of unidirectional frame reuse (uni.comp's groups: uni_field .. uni_shown, uni_shown16u, uni_quant,
                 # uni_screen, uni_join) + 2 of unsplit's display (uni_display, uni_display16u)
@@ -550,10 +550,12 @@ def build_glsl_sets(tmp: Path) -> tuple[list[tuple[str, Path, bool]], list[tuple
     il_spv = gdir / 'il.spv'
     il0_spv = gdir / 'il0.spv'
     ilpp_spv = gdir / 'il_pp.spv'
+    ilmv_spv = gdir / 'il_mv.spv'
     # (+ the Style grade in closed form, [Network] Style Grade Acceleration: il_ga / il0_ga, the Vulkan routes' *_ga)
     il_ga_spv = gdir / 'il_ga.spv'
     il0_ga_spv = gdir / 'il0_ga.spv'
     for src, dst, defs in (('il.comp', il_spv, []), ('il0.comp', il0_spv, []), ('il_pp.comp', ilpp_spv, []),
+                           ('il_mv.comp', ilmv_spv, []),
                            ('il.comp', il_ga_spv, ['-DNR_STYLE_GRADE_CLOSED']),
                            ('il0.comp', il0_ga_spv, ['-DNR_STYLE_GRADE_CLOSED'])):
         run_checked([str(GLSLANG), '-V', '--target-env', 'vulkan1.3', *defs,
@@ -564,6 +566,7 @@ def build_glsl_sets(tmp: Path) -> tuple[list[tuple[str, Path, bool]], list[tuple
         il_list.append((f'il/il_{s}', il_spv, s))
         il_list.append((f'il/il0_{s}', il0_spv, s))
     il_list.append(('il/il_pp', ilpp_spv, None))
+    il_list.append(('il/il_mv', ilmv_spv, None))
     for s in range(7):
         il_list.append((f'il/il_ga_{s}', il_ga_spv, s))
         il_list.append((f'il/il0_ga_{s}', il0_ga_spv, s))
