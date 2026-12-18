@@ -205,7 +205,7 @@ public:
     void record_il(uint32_t program, uint32_t step, const w2::Stage::FastImage* images, uint32_t count, const void* push,
                    uint32_t bytes, uint32_t gx, uint32_t gy) override {
         if (!cmd_) throw std::runtime_error("wilsjo2 stage (D3D12): Interleaved recorded outside a recording");
-        if (!il_loaded_ || program > 7u || step >= 7u || !il_kernels_[program][step].pso || !rs_outer_)
+        if (!il_loaded_ || program > 9u || step >= 7u || !il_kernels_[program][step].pso || !rs_outer_)
             throw std::runtime_error("wilsjo2 stage (D3D12): no Interleaved program " + std::to_string(program) + "/" + std::to_string(step));
         const d3d12_outer::OuterKernel& k = il_kernels_[program][step];
         std::vector<d3d12_il::Bind> binds;
@@ -369,7 +369,7 @@ public:
 private:
     // P2, pyramid, P1, and P2 / P1 with the Style grade in closed form (Style Grade Acceleration: the archive's il_ga /
     // il0_ga; without them the table form - il_ga_loaded_ false)
-    d3d12_outer::OuterKernel il_kernels_[8][7]{};   // ([5] / [6] / [7] step 0: il_carry RGBA16F / RGBA32F / R32F)
+    d3d12_outer::OuterKernel il_kernels_[10][7]{};   // ([5] / [6] / [7] step 0: il_carry RGBA16F / RGBA32F / R32F; [8]: il_mv; [9]: il_ag)
     bool il_loaded_ = false, il_ga_loaded_ = false;
 
     bool load_il(d3d12_outer::OuterArchive& arch, std::string* why) {
@@ -377,6 +377,8 @@ private:
             if (!arch.build_kernel(device_, "il/il_" + std::to_string(step), &il_kernels_[0][step], why)) return false;
         }
         if (!arch.build_kernel(device_, "il/il_pp", &il_kernels_[1][0], why)) return false;
+        if (!arch.build_kernel(device_, "il/il_mv", &il_kernels_[8][0], why)) return false;
+        if (!arch.build_kernel(device_, "il/il_ag", &il_kernels_[9][0], why)) return false;
         // (a dynamic resolution) Interleaved's / Passes (fast) feedback's state into a new frame size (il_carry.comp)
         if (!arch.build_kernel(device_, "renodx/il_carry16f", &il_kernels_[5][0], why) ||
             !arch.build_kernel(device_, "renodx/il_carry32f", &il_kernels_[6][0], why) ||

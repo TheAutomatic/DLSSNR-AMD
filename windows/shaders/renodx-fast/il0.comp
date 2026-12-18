@@ -66,6 +66,11 @@ layout(set = 0, binding = 30, r32f) uniform image2D DepthCur;
 layout(set = 0, binding = 31) uniform texture2D DepthPrev;
 // last frame's vectors at this size, in pixels (il_mv.comp's ring; flags & 8388608, NR_IL_VPREV)
 layout(set = 0, binding = 36) uniform texture2D MvPrev;
+// anti-ghosting helpers (il_ag.comp, flags & 4096 / 8192): forward depth splat, half-res outline context, JFill confidence
+layout(set = 0, binding = 32) uniform utexture2D Splat;
+layout(set = 0, binding = 33) uniform texture2D CtxNow;
+layout(set = 0, binding = 34) uniform texture2D CtxPrev;
+layout(set = 0, binding = 35) uniform texture2D JConf;
 // the depth pyramid (il_pp.comp, flags & 67108864, research NR_IL_DFILL): levels 1..6, mean nearness x weight, mean weight
 layout(set = 0, binding = 37) uniform texture2D DP1;
 layout(set = 0, binding = 38) uniform texture2D DP2;
@@ -111,12 +116,25 @@ vec4 src(uint i, ivec2 c) {
         case 6u: return texelFetch(S6, c, 0); default: return texelFetch(S7, c, 0);
     }
 }
-vec3 bil(uint i, vec2 p) {   // bilinear at p (texel centres at +0.5), edges clamped
-    const vec2 f = p - 0.5, b0 = floor(f), w = f - b0;
+vec3 bil(uint i, vec2 p) {   // clamped Catmull-Rom at p (texel centres at +0.5), edges clamped
+    const vec2 f = p - 0.5, b0 = floor(f), t = f - b0;
     const ivec2 i0 = ivec2(b0), hi = ivec2(pc.size) - 1;
     const vec3 a = src(i, clamp(i0, ivec2(0), hi)).rgb, b = src(i, clamp(i0 + ivec2(1, 0), ivec2(0), hi)).rgb;
     const vec3 c = src(i, clamp(i0 + ivec2(0, 1), ivec2(0), hi)).rgb, d = src(i, clamp(i0 + ivec2(1, 1), ivec2(0), hi)).rgb;
-    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+    if ((pc.flags & 8192u) == 0u) return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+    const vec2 t2 = t * t, t3 = t2 * t;
+    const float wx[4] = float[4](-0.5 * t.x + t2.x - 0.5 * t3.x, 1.0 - 2.5 * t2.x + 1.5 * t3.x, 0.5 * t.x + 2.0 * t2.x - 1.5 * t3.x, -0.5 * t2.x + 0.5 * t3.x);
+    const float wy[4] = float[4](-0.5 * t.y + t2.y - 0.5 * t3.y, 1.0 - 2.5 * t2.y + 1.5 * t3.y, 0.5 * t.y + 2.0 * t2.y - 1.5 * t3.y, -0.5 * t2.y + 0.5 * t3.y);
+    vec3 res = vec3(0.0);
+    for (int dy = -1; dy <= 2; ++dy) {
+        vec3 row = vec3(0.0);
+        const int cy = clamp(i0.y + dy, 0, hi.y);
+        for (int dx = -1; dx <= 2; ++dx)
+            row += wx[dx + 1] * src(i, ivec2(clamp(i0.x + dx, 0, hi.x), cy)).rgb;
+        res += wy[dy + 1] * row;
+    }
+    const vec3 lo = min(min(a, b), min(c, d)), hi_v = max(max(a, b), max(c, d));
+    return clamp(res, lo, hi_v);
 }
 vec3 prevb(vec2 p) {   // last frame's Base, bilinear at p, edges clamped
     const vec2 f = p - 0.5, b0 = floor(f), w = f - b0;
@@ -338,17 +356,23 @@ void body(uvec2 px) {
         // neighbours' (the room around a hole, not what was in front of it); then the slot's input as in mode 0
         const float trust = imageLoad(Trust, ip).r;
         if (trust >= 1.0) return;   // (all used: mode 0's input and increments stand)
+        const bool jfill = (pc.flags & 8192u) != 0u;
+        const float jconf = jfill ? texelFetch(JConf, ip, 0).r : 0.0;
+        const bool need_pyr = !(jfill && jconf >= 0.99);
         const bool bil = (pc.flags & 67108864u) != 0u;
         vec4 wl[6];
-        if (bil) {
+        if (bil && need_pyr) {
             const float near = imageLoad(DepthCur, ip).r;
             for (uint l = 1u; l <= 6u; ++l) wl[l - 1u] = lvw(l, vec2(px) + 0.5, near);
         }
         const bool keep = (pc.flags & 268435456u) != 0u;
         vec3 z = keep ? imageLoad(Proxy, ip).rgb : imageLoad(Base, ip).rgb;
         for (uint i = 0u; i < pc.n; ++i) {
-            const vec3 v = mix(pull(i, vec2(px) + 0.5, bil, bil ? imageLoad(DepthCur, ip).r : 0.0, wl), ld(i, ip), trust);
-            st(i, ip, v);
+            const vec3 v_moved = ld(i, ip);
+            const vec3 v_pyr = need_pyr ? pull(i, vec2(px) + 0.5, bil, bil ? imageLoad(DepthCur, ip).r : 0.0, wl) : vec3(0.0);
+            const vec3 v_fill = jfill ? mix(v_pyr, src(i, ip).rgb, jconf) : v_pyr;
+            const vec3 v = mix(v_fill, v_moved, trust);
+            if (!jfill) st(i, ip, v);
             if (i < pc.slot) z = post(i, z, z + v);
         }
         if (keep) imageStore(Base, ip, vec4(clamp(z, 0.0, 1.0), imageLoad(Proxy, ip).a));
@@ -372,6 +396,7 @@ void body(uvec2 px) {
             // vector dilation (flags & 256, FSR2/3): the vector of the nearest of the 3 x 3 motion texels, so an object's
             // edge moves with the object, not with what is behind it
             if ((pc.flags & 256u) != 0u) {
+                const float nc0 = imageLoad(DepthCur, ip).r;
                 uvec2 best = t; float bn = near_at(t);
                 for (int y = -1; y <= 1; ++y)
                     for (int x = -1; x <= 1; ++x) {
@@ -379,7 +404,7 @@ void body(uvec2 px) {
                         const float nn = near_at(c);
                         if (nn > bn) { bn = nn; best = c; }
                     }
-                t = best;
+                if ((bn - nc0) / max(nc0, 1e-7) <= 0.05) t = best;
             }
             q += texelFetch(Motion, ivec2(t), 0).xy * pc.mscale;
             inside = all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(pc.size)));
@@ -405,7 +430,8 @@ void body(uvec2 px) {
                     if (x == 0 && y == 0) pq = pm;
                 }
             em = abs(l - em) / 9.0; es = abs(l - es) / 9.0;
-            stay = smoothstep(0.0, 0.03, em - es);
+            const float lgrad = max(hi.r - lo.r, max(hi.g - lo.g, hi.b - lo.b));
+            stay = smoothstep(0.0, 0.03, em - es) * smoothstep(0.04, 0.10, lgrad) * (1.0 - smoothstep(0.015, 0.04, es));
             if (stay > 0.0) inside = true;
             // Neither fits (the vectors are wrong here: object edges, hair, disocclusion): the moved increments belong
             // to what was here, not to this - not used (flags & 4); after the network this slot's own takes their place.
@@ -455,7 +481,9 @@ void body(uvec2 px) {
         if ((pc.flags & 129u) == 129u) {
             // (where they stay in place - a HUD - last frame's picture in place is where they come from)
             const vec3 pv = mix(pq, texelFetch(BasePrev, ip, 0).rgb, stay), o = max(pv - hi, lo - pv);
-            t_b = 1.0 - smoothstep(pc.k0, pc.k1, max(o.r, max(o.g, o.b)));
+            const float lspan = max(hi.r - lo.r, max(hi.g - lo.g, hi.b - lo.b));
+            const float k_adapt = 0.08 * smoothstep(0.06, 0.30, lspan);
+            t_b = 1.0 - smoothstep(pc.k0 + k_adapt, pc.k1 + k_adapt * 1.5, max(o.r, max(o.g, o.b)));
             trust = min(trust, t_b);
         }
         // Disocclusion by depth (flags & 512, FSR2/3): last frame, where this pixel's content comes from, something nearer
@@ -469,11 +497,35 @@ void body(uvec2 px) {
             t_d = mix(1.0 - smoothstep(0.05, 0.2, r), 1.0, stay);
             trust = min(trust, t_d);
         }
+        if ((pc.flags & 4096u) != 0u && (pc.flags & 1u) != 0u && inside) {
+            const float nc = imageLoad(DepthCur, ip).r;
+            const ivec2 hi_s = ivec2(pc.size) - 1;
+            float clo = 1e30, chi = -1e30;
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x) {
+                    const float dn = imageLoad(DepthCur, clamp(ip + ivec2(x, y), ivec2(0), hi_s)).r;
+                    clo = min(clo, dn); chi = max(chi, dn);
+                }
+            const ivec2 iq = clamp(ivec2(floor(q)), ivec2(0), hi_s);
+            const float win = uintBitsToFloat(texelFetch(Splat, iq, 0).r);
+            const float tol = 0.01 * nc + 0.5 * (chi - clo);
+            const float t_splat = 1.0 - clamp((win - nc - tol) / max(tol, 1e-9), 0.0, 1.0);
+            float wc = 1.0;
+            if ((pc.flags & 16384u) != 0u) {
+                const ivec2 hhi = (ivec2(pc.size) + 1) / 2 - 1;
+                const float ctx_now = floor(texelFetch(CtxNow, clamp(ip / 2, ivec2(0), hhi), 0).r * 255.0 + 0.5);
+                const float ctx_prev = floor(texelFetch(CtxPrev, clamp(iq / 2, ivec2(0), hhi), 0).r * 255.0 + 0.5);
+                const float dcl = ctx_now - ctx_prev;
+                wc = dcl <= 1.0 ? 1.0 : dcl <= 2.0 ? (t_splat > 0.95 && t_b > 0.9 ? 0.45 : 0.15) : 0.05;
+            }
+            t_d = min(t_d, mix(min(t_splat, wc), 1.0, stay));
+            trust = min(trust, t_d);
+        }
         // Content coming in from outside the picture (flags & 33554432, research NR_IL_EDGE): nothing was moved here (the
         // increments are 0) - marked not used, so the fill continues the neighbours' into the strip instead of leaving
         // it with this frame's slot alone (a bright band along the edge the camera turns or shakes towards)
         if ((pc.flags & 33554433u) == 33554433u && !inside) trust = 0.0;
-        if ((pc.flags & 652u) != 0u) imageStore(Trust, ip, vec4(trust));
+        if ((pc.flags & (652u | 4096u)) != 0u) imageStore(Trust, ip, vec4(trust));
         if ((pc.flags & 2097152u) != 0u) imageStore(TrustDbg, ip, vec4(trust, t_v, t_b, t_d));
         vec3 z = b.rgb;
         for (uint i = 0u; i < pc.n; ++i) {
@@ -498,14 +550,26 @@ void body(uvec2 px) {
         if ((pc.flags & 32u) != 0u) {
             const vec3 old = ld(pc.slot, ip);
             const float dl = length(fresh - old), r = dl / (max(length(fresh), length(old)) + 0.004);
-            trust = min(trust, 1.0 - smoothstep(pc.k0, pc.k1, r) * smoothstep(0.006, 0.02, dl));
+            const float j0 = pc.k0 > 0.2 ? pc.k0 : 0.6, j1 = pc.k0 > 0.2 ? pc.k1 : 1.2;
+            trust = min(trust, 1.0 - smoothstep(j0, j1, r) * smoothstep(0.006, 0.02, dl));
         }
         st(pc.slot, ip, fresh);
+        const bool jfill = (pc.flags & 8192u) != 0u && (pc.flags & 64u) != 0u;
+        const float trust0 = jfill ? imageLoad(Trust, ip).r : 1.0;
+        const float jconf = (jfill && trust0 < 1.0) ? texelFetch(JConf, ip, 0).r : 1.0;
+        const float fb_scale = (min(1.0 + float(pc.n - 1u) * 0.65, 3.3) - 1.0) / float(max(pc.n, 2u) - 1u);
+        const vec3 fresh_fb = fresh * (fb_scale / (1.0 + 3.0 * length(fresh)));
         vec3 o = b.rgb;
         for (uint i = 0u; i < pc.n; ++i) {
             vec3 v = i == pc.slot ? fresh : ld(i, ip);
-            // kept: the next frames start clean
-            if (i != pc.slot && trust < 1.0) { v = mix(fresh, v, trust); st(i, ip, v); }
+            if (i != pc.slot) {
+                if (jfill && trust0 < 1.0) {
+                    v = mix(mix(fresh_fb, src(i, ip).rgb, jconf), v, trust0);
+                    st(i, ip, v);
+                } else if (trust < 1.0) {
+                    v = mix(fresh, v, trust); st(i, ip, v);
+                }
+            }
             o = post(i, o, o + v);
         }
         // (flags & 262144, research NR_IL_DEBUG=1: mode 0's trust shown - not used = red)

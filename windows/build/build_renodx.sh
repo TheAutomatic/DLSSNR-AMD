@@ -80,7 +80,7 @@ for v in "16f:" "32f:-DCARRY_32F" "r32f:-DCARRY_R32F"; do
     def=${v#*:}
     par run_glsl "$out/renodx_il_carry${v%%:*}.spv" "$tmp/il_carry_${v%%:*}.log" ${def:+"$def"} windows/shaders/renodx-fast/il_carry.comp
 done
-for k in st_fb_in st_prep st_box st_apply il il0 il_mv il_pp; do
+for k in st_fb_in st_prep st_box st_apply il il0 il_mv il_pp il_ag; do
     par run_glsl "$out/renodx_$k.spv" "$tmp/fast_$k.log" -Iwindows/shaders/renodx-fast "windows/shaders/renodx-fast/$k.comp"
 done
 # Interleaved with the Style grade in closed form ([Network] Style Grade Acceleration)

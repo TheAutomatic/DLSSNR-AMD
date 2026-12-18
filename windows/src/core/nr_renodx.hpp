@@ -56,6 +56,24 @@ struct Settings {
     // the vector dilation reads depth - for games where the test turns into a grid of light squares (upscaling with
     // sub-pixel jitter, e.g. Ray Reconstruction): the render-size depth taken nearest at work size false-triggers in blocks.
     bool fast_interleaved_depth_disocclusion = true;
+    // Interleaved diagnostic & anti-ghost switches (NRIL* in [RenoDX]; env vars NR_IL_* override when set)
+    bool il_hist = true;                // NRILHist: 1 = fresh 1-frame history (il_hist), 0 = slot's own history
+    bool il_antighost = true;           // NRILAntiGhost: master switch for anti-ghosting (0 turns off VTrust/Box/Fill/DFill/Edge/Depth)
+    bool il_trust = false;              // NRILTrust: 3x3 luma fit trust test (flags & 4)
+    bool il_vtrust = true;              // NRILVTrust: motion-vector disocclusion test (flags & 8)
+    uint32_t il_vlin = 2;               // NRILVLin: 0..2 MV gradient prediction (flags & 524288 / 1048576)
+    uint32_t il_vprev = 0;              // NRILVPrev: 0..2 compare against previous frame's MV (flags & 8388608 / 16777216)
+    bool il_box = true;                 // NRILBox: 3x3 neighbourhood box test (flags & 128)
+    float il_box_k0 = 0.02f;            // NRILBoxK0: box test lower threshold
+    float il_box_k1 = 0.06f;            // NRILBoxK1: box test upper threshold
+    bool il_judge = false;              // NRILJudge: network self-judge in step 1 (flags & 32)
+    float il_judge_k0 = 0.6f;           // NRILJudgeK0: judge relative diff lower threshold
+    float il_judge_k1 = 1.2f;           // NRILJudgeK1: judge relative diff upper threshold
+    bool il_fill = true;                // NRILFill: push-pull pyramid fill for low-trust pixels (flags & 64)
+    bool il_dfill = true;               // NRILDFill: depth-aware bilateral fill (flags & 1073741824 / 67108864)
+    bool il_edge = true;                // NRILEdge: fill newly entered screen-edge strips (flags & 33554432)
+    int32_t il_depth = -1;              // NRILDepth: -1 = follow NRFastInterleavedDepthDisocclusion, 0 = off, 1 = both, 2 = disocc only, 3 = dilation only
+    uint32_t il_debug = 0;              // NRILDebug: 0 = off, 1 = low-trust red, 2 = MV/Box/Depth RGB, 3 = depth map
     bool unlock_passes = false;         // NRUnlockPasses: ours, as OptiScaler's UnlockPasses (passes 5.. take pass 4's)
     float pass_intensity[3] = {1.0f, 1.0f, 1.0f};
     bool pass_follow[3] = {true, true, true};
