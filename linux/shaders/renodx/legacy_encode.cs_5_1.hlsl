@@ -19,6 +19,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     const float2 footprint_min = max(FovToFrame(float2(pixel)), float2(0.0, 0.0));
     const float2 footprint_max = min(FovToFrame(float2(pixel) + 1.0), float2(source_size));
 #else
+    if (all(source_size == Size)) {
+      const float3 texel = Original.Load(int3(int2(SourceBase) + int2(pixel), 0)).rgb;
+      proxy = max((asuint(texel) & 0x7F800000u) != 0x7F800000u
+                      ? texel
+                      : (texel > 0.0 ? 65504.0 : 0.0),
+                  0.0);
+    } else {
     const float2 scale = float2(source_size) / float2(Size);
     const float2 center = (float2(pixel) + 0.5) * scale;
     const float2 footprint_min = max(center - 0.5 * scale, float2(0.0, 0.0));
@@ -47,6 +54,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     }
     const float3 mean = weight > 0.0 ? sum / weight : float3(0.0, 0.0, 0.0);
     proxy = HdrMode == 1 ? mean : HdrMode == 2 ? LinearToPQ(mean) : SrgbEncode(mean);
+#ifndef NR_FOVEATE
+    }
+#endif
   } else {
 #ifdef NR_FOVEATE
     // DLSSNR-AMD: the frame pixel under this network pixel's centre (the packed grid)

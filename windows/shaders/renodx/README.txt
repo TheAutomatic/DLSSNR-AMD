@@ -24,6 +24,14 @@ Changes (DLSSNR-AMD):
   v6_common.hlsli          NR_PREP_RESOLVE only: include our prep_resolve.hlsli after DisplayCurveInverse, so the
                              Preprocess Curve=none inverse can match v6_encode's toe/shoulder (or shoulder alone).
                              Other Preprocess curves and builds without NR_PREP_RESOLVE keep their formulas.
+  v6_encode.cs_5_1.hlsl,     1:1 direct-load fast path (outside NR_FOVEATE) when source_size == Size, avoiding
+  legacy_encode.cs_5_1.hlsl  reciprocal rounding cross-pixel bleed and the area integration loop on 1:1 frames.
+  v6_lin_enc.cs_5_1.hlsl (new)  fuses v6_linearize and 1:1 v6_encode (tiled OutputProxy or NR_LIN_IO OutputLin)
+                             into one dispatch on D3D12 HDR when passes == 1, Divisor > 0, and no Preprocess.
+  legacy_decode_up.cs_5_1.hlsl  drops unused tile_proxy LDS and uses separable exp2 Gaussian weights.
+  look_band.cs_5_1.hlsl      merges duplicate BoxMoments and Dilate passes into BoxMomentsPair / DilatePair.
+  look_upsample.cs_5_1.hlsl, uses separable exp2 Gaussian weights in the 4x4 joint bilateral filter.
+  v6_resolve_commit_up.cs_5_1.hlsl
 
 The none-curve Preprocess ratio explicitly returns one on unchanged channels to avoid reciprocal rounding; other curve branches keep their previous arithmetic.
 

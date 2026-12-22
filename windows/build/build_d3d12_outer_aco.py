@@ -31,10 +31,11 @@ GLSLANG = ROOT / 'toolchain' / 'glslang' / 'bin' / 'glslang'
 MESA = Path(os.environ.get('NR_ACO_MESA', '/opt/mesa26.2.7'))
 
 ARCHIVE_MAGIC = b'NRD12OUT'
-KERNELS = 144   # 83 + the 14 closed-form grade twins of Interleaved (il_ga_0..6, il0_ga_0..6) + 16 of frame reuse + 2 history resize (Resize History)
+KERNELS = 146   # 83 + the 14 closed-form grade twins of Interleaved (il_ga_0..6, il0_ga_0..6) + 16 of frame reuse + 2 history resize (Resize History)
                 # + 13 of NRSpatialCompression (10 RenoDX codec / look _fov builds, prep_encode / debug _fov, fov_guides)
                 # + 10 of unidirectional frame reuse (uni.comp's groups: uni_field .. uni_shown, uni_shown16u, uni_quant,
                 # uni_screen, uni_join) + 2 of unsplit's display (uni_display, uni_display16u)
+                # + 2 of fused HDR linearize+encode (v6_lin_enc, v6_lin_enc_lin)
 ARCHIVE_VERSION = 1
 
 KIND_SRV_TEX = 1
@@ -349,6 +350,8 @@ def build_renodx_hlsl(tmp: Path, align: int) -> list[tuple[str, Path, bool]]:
         ('renodx/v6_resolve_commit_prep', 'v6_resolve_commit', 'NR_PREP_RESOLVE'),
         ('renodx/v6_pedestal_reduce_unshaped_prep', 'v6_pedestal_reduce_unshaped', 'NR_PREP_RESOLVE'),
         ('renodx/v6_encode_lin', 'v6_encode', 'NR_LIN_IO'),
+        ('renodx/v6_lin_enc', 'v6_lin_enc', None),
+        ('renodx/v6_lin_enc_lin', 'v6_lin_enc', 'NR_LIN_IO'),
         ('renodx/v6_resolve_lin', 'v6_resolve', 'NR_LIN_IO'),
         ('renodx/v6_resolve_commit_lin', 'v6_resolve_commit', 'NR_LIN_IO'),
         ('renodx/v6_resolve_commit_up', 'v6_resolve_commit_up', None),

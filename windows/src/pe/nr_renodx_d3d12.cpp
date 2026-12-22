@@ -564,7 +564,7 @@ struct Stage::Impl {
              kCommitExposure, kResolveCommit6, kPrepEncode,
              // the resolve when [Preprocess] made the proxy (NR_PREP_RESOLVE builds of v6_resolve & co)
              kResolve6Prep, kResolveCommit6Prep, kReduce6UPrep,
-             kEncode6Lin, kResolve6Lin, kResolveCommit6Lin,
+             kEncode6Lin, kResolve6Lin, kResolveCommit6Lin, kLinEnc6, kLinEnc6Lin,
              kDecodeUpL,          // look_upsample + legacy_decode (SDR, the network below the frame's extent)
              kResolveCommit6Up,   // look_upsample + v6_resolve_commit (HDR, the same; nr_renodx.cpp's)
              kDebug,
@@ -1486,6 +1486,18 @@ bool Stage::Impl::build(std::string* why) {
     if (hdr) {
         for (const Entry& e : hdr_only) {
             if (!build_one(e.p, e.key, why)) return false;
+        }
+    }
+    // Optional fused v6_linearize + 1:1 v6_encode (NR_RDX_LIN_ENC_FUSE=0: separate passes; absent in older .nra).
+    static const bool lin_enc_fuse_off = [] { const char* e = std::getenv("NR_RDX_LIN_ENC_FUSE"); return e && e[0] == '0'; }();
+    if (hdr && !lin_enc_fuse_off) {
+        std::string le_why;
+        if (!arch->build_kernel(device, "renodx/v6_lin_enc", &kernels[kLinEnc6], &le_why)) {
+            nr::pe::log("[nr] RenoDX stage (D3D12): renodx/v6_lin_enc not made (%s); running separate passes", le_why.c_str());
+        }
+        le_why.clear();
+        if (!arch->build_kernel(device, "renodx/v6_lin_enc_lin", &kernels[kLinEnc6Lin], &le_why)) {
+            nr::pe::log("[nr] RenoDX stage (D3D12): renodx/v6_lin_enc_lin not made (%s); running separate passes", le_why.c_str());
         }
     }
     if (cfg.spatial.active) {
@@ -2451,12 +2463,38 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
         ensure(cmd, original.res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
+    float t0 = 1.f, c0 = 1.f;
+    if (v6) strengths(settings, 0, &t0, &c0);
     const bool w0_frame = v6 && f.colour != f.output && !prep_on && f6.encoding == 1u && linear_float_src;
+    const bool lin_enc_use_lin = v6_fast_lin && !v6_tiled_io;
+    const P lin_enc_p = lin_enc_use_lin ? kLinEnc6Lin : kLinEnc6;
+    const bool lin_enc_fused = v6 && !w0_frame && !prep_on && !cfg.spatial.active && passes == 1u &&
+                               NW == W && NH == H && units.absolute && f6.divisor > 0.f &&
+                               (t0 > 0.f || c0 > 0.f) && kernels[lin_enc_p].pso != nullptr;
     Tex& w0 = w0_frame ? in_src : work0;
 
     if (v6) {
-        // 2a. linearize: in_src -> work0, the linear source everything after reads (skipped when w0_frame aliases in_src).
-        if (!w0_frame) {
+        // 2a. linearize: in_src -> work0 (or fused linearize + 1:1 encode into work0 + proxy/hdr_proxy/lin_proxy).
+        if (lin_enc_fused) {
+            const V6Constants le = make_v6(s, f6, W, H, W, H, W, H, W, H, t0, c0, 0.f);
+            View srv[8] = {};
+            srv[0] = tv(in_src, false);
+            View uav[14] = {};
+            uav[0] = tv(work0, true);
+            if (v6_tiled_io) {
+                if (hdr_proxy_aliased) use_alias(cmd, alias_a_active, alias_a_dirty, hdr_proxy.res);
+                uav[1] = tv(hdr_proxy, true);
+            } else if (lin_enc_use_lin) {
+                if (alias_heap_a && (neural_aliased || alias_a_dirty))
+                    use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
+                uav[1] = bv(lin_proxy, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, true);
+            } else {
+                uav[1] = tv(proxy, true);
+            }
+            dispatch(cmd, lin_enc_p, srv, uav, &le, sizeof le / 4, gx, gy, !(v6_tiled_io || lin_enc_use_lin));
+            if (!record_ok_) return 0;
+            if (direct_in && f.colour == f.output) ensure(cmd, f.colour, f.colour_state);
+        } else if (!w0_frame) {
             if (direct_in && f6.encoding == 1u && src_fmt == work0.format &&
                 src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && src_desc.SampleDesc.Count == 1 &&
                 src_desc.Width >= W && src_desc.Height >= H) {
@@ -2627,9 +2665,10 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             continue;
         }
         // 3a. encode: the running image -> the proxy at the network's extent.
-        if (fast_lin && !direct_io && !v6_tiled_io && alias_heap_a && (neural_aliased || alias_a_dirty))
+        if (fast_lin && !direct_io && !v6_tiled_io && !(lin_enc_fused && k == 0) && alias_heap_a && (neural_aliased || alias_a_dirty))
             use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
         if (v6) {
+            if (!(lin_enc_fused && k == 0)) {
             if (prep_on && k > 0) {
                 prep_forward_hdr(ref, false);
                 if (!record_ok_) return 0;
@@ -2660,6 +2699,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                     uav[0] = tv(proxy, true);
                     dispatch(cmd, kEncode6, srv, uav, &enc, sizeof enc / 4, nx, ny);
                 }
+            }
             }
         } else if (sdr_fast_lin && direct_io) {
             if (f.colour == f.output) {

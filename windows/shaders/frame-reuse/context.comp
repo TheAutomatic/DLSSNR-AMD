@@ -38,6 +38,7 @@ shared uint nearest,farthest;   // float bits (depths >= 0)
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy),n=extent();
     float z=depth(min(p,n-1));
+    if(isnan(z)||isinf(z)||z<=0.0) z=0.0;
     if(gl_LocalInvocationIndex==0u){nearest=0u;farthest=0xffffffffu;}
     barrier();
     if(pc.mode==0u) {
@@ -51,8 +52,11 @@ void main() {
     ivec2 tiles=textureSize(Tile,0),t0=ivec2(gl_WorkGroupID.xy)*16;
     ivec2 c0=clamp(ivec2(floor((vec2(t0)-reach)/16.0)),ivec2(0),tiles-1),c1=clamp(ivec2(floor((vec2(t0+15)+reach)/16.0)),ivec2(0),tiles-1);
     ivec2 cn=c1-c0+1;bool skip=cn.x*cn.y<=256;
-    if(skip && int(gl_LocalInvocationIndex)<cn.x*cn.y)
-        atomicMax(nearest,floatBitsToUint(texelFetch(Tile,c0+ivec2(int(gl_LocalInvocationIndex)%cn.x,int(gl_LocalInvocationIndex)/cn.x),0).r));
+    if(skip && int(gl_LocalInvocationIndex)<cn.x*cn.y) {
+        float tz=texelFetch(Tile,c0+ivec2(int(gl_LocalInvocationIndex)%cn.x,int(gl_LocalInvocationIndex)/cn.x),0).r;
+        if(isnan(tz)||isinf(tz)||tz<=0.0) tz=0.0;
+        atomicMax(nearest,floatBitsToUint(tz));
+    }
     float f=subgroupMin(z);
     if(subgroupElect())atomicMin(farthest,floatBitsToUint(f));
     barrier();

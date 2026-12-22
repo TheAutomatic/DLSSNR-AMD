@@ -27,8 +27,16 @@ void main() {
             vec2 uv=(vec2(p)+.5)/vec2(pc.depth_grid);
             ivec2 dp=ivec2(pc.depth_base)+min(ivec2(uv*pc.depth_size),ivec2(pc.depth_size)-1);
             z=texelFetch(Depth,dp,0).r;
+            if(isnan(z)||isinf(z)||z<=0.0) z=0.0;
         }
         imageStore(OutDepth,ivec2(p),vec4(z));
     }
-    if(all(equal(p,uvec2(0)))) imageStore(OutExposure,ivec2(0),vec4((pc.flags&2u)!=0u?texelFetch(Exposure,ivec2(0),0).r:1));
+    if(all(equal(p,uvec2(0)))) {
+        float e=1.0;
+        if((pc.flags&2u)!=0u) {
+            e=texelFetch(Exposure,ivec2(0),0).r;
+            if(isnan(e)||isinf(e)||e<=0.0) e=0.0;
+        }
+        imageStore(OutExposure,ivec2(0),vec4(e));
+    }
 }

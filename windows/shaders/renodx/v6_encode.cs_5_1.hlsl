@@ -5,11 +5,18 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const uint2 pixel = dispatch_id.xy;
   if (any(pixel >= Size)) return;
   const uint2 source_size = max(SourceSize, uint2(1, 1));
+  float3 proxy;
 #ifdef NR_FOVEATE
   // DLSSNR-AMD: the network's grid packed (fov_map.hlsli) - the frame's area this network pixel covers
   const float2 footprint_min = max(FovToFrame(float2(pixel)), float2(0.0, 0.0));
   const float2 footprint_max = min(FovToFrame(float2(pixel) + 1.0), float2(source_size));
 #else
+  if (all(source_size == Size)) {
+    const float3 texel = Original.Load(int3(pixel, 0)).rgb;
+    proxy = ((asuint(texel) & 0x7F800000u) != 0x7F800000u
+                 ? texel
+                 : (texel > 0.0 ? 65504.0 : 0.0));
+  } else {
   const float2 scale = float2(source_size) / float2(Size);
   const float2 center = (float2(pixel) + 0.5) * scale;
   const float2 footprint_min = max(center - 0.5 * scale, float2(0.0, 0.0));
@@ -34,7 +41,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       weight += w;
     }
   }
-  float3 proxy = weight > 0.0 ? sum / weight : float3(0.0, 0.0, 0.0);
+  proxy = weight > 0.0 ? sum / weight : float3(0.0, 0.0, 0.0);
+#ifndef NR_FOVEATE
+  }
+#endif
   // Divisor > 0 means calibrated absolute units.  Divisor == 0 means the
   // source is engine-relative and the 1x1 same-frame GPU scale is authoritative.
   const float divisor = Divisor > 0.0

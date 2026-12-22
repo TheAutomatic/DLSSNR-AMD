@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
         cpi.stage.pName = "main";
         cpi.stage.pNext = &rss;
         cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-        if (use_spec0 || refl.has_spec0) cpi.stage.pSpecializationInfo = &spec_info;
+        if (use_spec0) cpi.stage.pSpecializationInfo = &spec_info;
         cpi.layout = pl;
         VkPipeline pipe = VK_NULL_HANDLE;
         vk_check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe), "vkCreateComputePipelines");
