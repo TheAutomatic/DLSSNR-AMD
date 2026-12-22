@@ -545,7 +545,18 @@ struct Stage::Impl {
         ubank_frame[nb]=int64_t(f);ubank_ready[nb]=false;uslot[nb]=0;
         std::vector<size_t> parts;
         if(split)for(uint32_t k=1;k<uN;++k)parts.push_back(begin_tail());
-        {
+        auto discard_parts=[&]() {
+            splitting={};urest.clear();pieces_now=false;
+            for(size_t p:parts) {
+                Tail& t=tails[p];
+                vkEndCommandBuffer(t.cb);
+                t.recording->seal();
+                t.ran=true;
+                t.picture=false;
+            }
+            if(!parts.empty())nr::gpu::split_runs_abandoned.fetch_add(1,std::memory_order_acq_rel);
+        };
+        try {
             std::optional<nr::gpu::Scope> tail_scope;   // what the network touches lives to its last part
             if(split)tail_scope.emplace(tails[parts.back()].recording);
             uses.touch();
@@ -569,15 +580,22 @@ struct Stage::Impl {
                 result.completed=true;
                 if(!split)ubank_ready[nb]=true;   // (whole: shown this frame)
             }
+        } catch(...) {
+            discard_parts();
+            reset_requested=true;
+            throw;
+        }
+        if(result.network_calls==frame_pair::failed_calls) {
+            discard_parts();
+            ulast_net=int64_t(f);
+            result.ok=false;result.completed=false;result.network_calls=0;reset_requested=true;
+            return;
         }
         for(size_t k=0;k<parts.size();++k) {
             Tail& t=tails[parts[k]];memory(t.cb);check(vkEndCommandBuffer(t.cb));
-            uwait.push_back({parts[k],k+1==parts.size() && result.network_calls!=frame_pair::failed_calls?int(nb):-1});
+            uwait.push_back({parts[k],k+1==parts.size()?int(nb):-1});
         }
         ulast_net=int64_t(f);
-        if(result.network_calls==frame_pair::failed_calls) {
-            result.ok=false;result.completed=false;result.network_calls=0;reset_requested=true;
-        }
     }
     Result record_uni(VkCommandBuffer head,const renodx::StageFrame& fr,const Complete& complete) {
         if(abandoned)throw std::logic_error("retired frame reuse instance");
@@ -1055,8 +1073,10 @@ struct Stage::Impl {
     void transform_frames(VkCommandBuffer cmd,const nrvk::Kernel& kernel,const ColourFrame& src,const ColourFrame& dst) {
         Borrow b=pool(2,0);
         b.uses.touch();
-        copy_dispatch(cmd,b,kernel,src,dst);
-        borrowed.push_back(std::move(b));
+        try {
+            copy_dispatch(cmd,b,kernel,src,dst);
+            borrowed.push_back(std::move(b));
+        } catch(...) {destroy(b);throw;}
     }
     void copy_input(VkCommandBuffer cmd,const ColourFrame& src,Image& working) {
         if(!native_on){copy(cmd,src,working,0,0,src.width,src.height);return;}
@@ -1117,18 +1137,21 @@ struct Stage::Impl {
         Image* inputs[3]={&anchor[0],&anchor[1],&current};
         const Image* bind[8]={inputs[input],&nr,&mot,&dep,&display_history[display_bank^1u],inputs[display_prev],
                               &display_history[display_bank],&out};
-        Borrow b=pool(8,0);const VkDescriptorSet set=set_of(b,display);
-        VkDescriptorImageInfo ii[8];VkWriteDescriptorSet w[8]{};
-        for(uint32_t i=0;i<8;++i) {
-            const bool written=i>=6;ii[i]={written?VkSampler{}:bind[i]->sampler,bind[i]->view,VK_IMAGE_LAYOUT_GENERAL};
-            w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;
-            w[i].descriptorType=written?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;w[i].pImageInfo=&ii[i];
-        }
-        vkUpdateDescriptorSets(ctx.device,8,w,0,nullptr);
-        DisplayPush p{{cfg.width,cfg.height},{0,0},{motion[0].w,motion[0].h},{1.f,1.f},{0,0},{depth.w,depth.h},
-                      (display_valid?1u:0u)|(inverted?4u:0u),{0,0,0}};
-        dispatch(cmd,display,&p,sizeof p,cfg.width,cfg.height,set);
-        borrowed.push_back(std::move(b));
+        Borrow b=pool(8,0);
+        try {
+            const VkDescriptorSet set=set_of(b,display);
+            VkDescriptorImageInfo ii[8];VkWriteDescriptorSet w[8]{};
+            for(uint32_t i=0;i<8;++i) {
+                const bool written=i>=6;ii[i]={written?VkSampler{}:bind[i]->sampler,bind[i]->view,VK_IMAGE_LAYOUT_GENERAL};
+                w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;
+                w[i].descriptorType=written?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;w[i].pImageInfo=&ii[i];
+            }
+            vkUpdateDescriptorSets(ctx.device,8,w,0,nullptr);
+            DisplayPush p{{cfg.width,cfg.height},{0,0},{motion[0].w,motion[0].h},{1.f,1.f},{0,0},{depth.w,depth.h},
+                          (display_valid?1u:0u)|(inverted?4u:0u),{0,0,0}};
+            dispatch(cmd,display,&p,sizeof p,cfg.width,cfg.height,set);
+            borrowed.push_back(std::move(b));
+        } catch(...) {destroy(b);throw;}
         display_valid=true;display_bank^=1u;display_prev=input;
     }
     // ---- the two-sided rebuild ---------------------------------------------------------------------------------------
@@ -1181,7 +1204,7 @@ struct Stage::Impl {
             if(!q[1]||!q[3]||!q[5]||!q[7])return false;
             *out=double((q[2]-q[0])+(q[6]-q[4]))*tick_ns/1e6;return true;
         };
-        const auto rebuilt=[&](uint64_t f){return timed[f%kTimed].kind=='R';};
+        const auto rebuilt=[&](uint64_t f){return timed[f%kTimed].serial==f && timed[f%kTimed].kind=='R';};
         const uint64_t a=serial-4,b=serial-3;
         if(timed[a%kTimed].serial!=a||timed[a%kTimed].kind!='C'||!rebuilt(a-1)||!rebuilt(b))return;
         double sa=0,sb=0;

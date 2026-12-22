@@ -5360,10 +5360,26 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 T = std::max(T, wword(lb + 13u) * wword(lb + 14u));
             }
             if (q_ups) T = std::max(T, itx * ity);
+            if (P.kern.rfind("gemm", 0) == 0) {
+                const auto mw = gemm_mt_wn(NR_KBASE(P.kern));
+                T = std::max(T, P.gx * (mw.first / 16u));
+            } else if (P.kern == "vitattn") {
+                PushVAttn pv{}; std::memcpy(&pv, P.push.data(), sizeof pv);
+                const uint32_t nq = (pv.mode >> 20) ? (pv.mode >> 20) : (pv.tokens + 15u) / 16u;
+                T = std::max(T, nq);
+            } else if (NR_KBASE(P.kern) != "attn" && P.kern != "fswindsp32" && P.kern.rfind("fswinpds", 0) != 0 &&
+                       !is_persist_kern(P.kern)) {
+                PushFfwd3 pf{}; std::memcpy(&pf, P.push.data(), sizeof pf);
+                T = std::max(T, (pf.M + 15u) / 16u);
+            }
             // Table entry: counter | need << 20 (need = producer units a frame).
             std::vector<uint32_t> t(T, 0xFFFFFFFFu);
             uint32_t ncnt = T;
-            auto ent = [](uint32_t c, uint32_t need) { return c | (need << 20); };
+            bool ent_bad = false;
+            auto ent = [&](uint32_t c, uint32_t need) {
+                if (c >= (1u << 20) || need >= (1u << 12)) { ent_bad = true; return 0xFFFFFFFFu; }
+                return c | (need << 20);
+            };
             if (NR_KBASE(P.kern) == "attn") {                           // tile -> window
                 PushAttn pa{}; std::memcpy(&pa, P.push.data(), sizeof pa);
                 ncnt = P.gx * P.gy;
@@ -5425,6 +5441,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 PushFfwd3 pf{}; std::memcpy(&pf, P.push.data(), sizeof pf);
                 for (uint32_t k = 0; k < (pf.M + 15u) / 16u; ++k) t.at(k) = ent(k, 8u);
             }
+            if (ent_bad) continue;
             const uint32_t err = uint32_t(g_tc_base + g_tc_words.size());
             g_tc_err.push_back(g_tc_words.size());
             g_tc_words.push_back(0u);                                     // error word
@@ -6025,7 +6042,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
         std::vector<uint32_t> w(act_total / 4);
         ctx.download(act, 0, w.data(), w.size() * 4);
         if (!gaps.empty()) {
-            const size_t gap = size_t(std::atoll(std::getenv("NR_ARENA_GAP")));
+            const char* gs = std::getenv("NR_ARENA_GAP");
+            const size_t gap = gs ? size_t(std::atoll(gs)) : 0;
             for (size_t g = 0; g < gaps.size(); ++g) {
                 size_t hit = 0, last = 0;
                 for (size_t i = 0; i < gap / 4; ++i)
@@ -6050,7 +6068,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
         std::fflush(stdout);
     }
     if (const char* pg = std::getenv("NR_POISON_GAPS")) {
-        const size_t gap = size_t(std::atoll(std::getenv("NR_ARENA_GAP")));
+        const char* gs = std::getenv("NR_ARENA_GAP");
+        const size_t gap = gs ? size_t(std::atoll(gs)) : 0;
         const std::string sel = std::string(",") + pg + ",";
         for (size_t g = 0; g < gaps.size(); ++g)
             if (sel == ",all," || sel.find("," + std::to_string(g) + ",") != std::string::npos)

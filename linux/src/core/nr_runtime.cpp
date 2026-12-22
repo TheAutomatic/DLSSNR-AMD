@@ -412,6 +412,7 @@ struct Runtime::Impl {
         auto& t = temporal;
         nrvk::Kernel* ks[] = {&mask_pre, &t.pre, &t.pre_pp[0], &t.pre_pp[1]};
         for (nrvk::Kernel* k : ks) k->retarget_buffer(stand.handle, made.handle, retired_pools);
+        for (auto& v : t.vars) v.second.pre.retarget_buffer(stand.handle, made.handle, retired_pools);
         for (VkBuffer& b : t.pre_buffers) if (b == stand.handle) b = made.handle;
         retired_buffers.push_back(stand);
         s.noise_real = true;
@@ -434,6 +435,11 @@ struct Runtime::Impl {
                                   &t.post_grade_accel_pp[0], &t.post_grade_accel_pp[1], &t.post16_grade_accel_pp[0],
                                   &t.post16_grade_accel_pp[1]};
             for (nrvk::Kernel* k : ks) k->retarget(stand, im, retired_pools);
+            for (auto& v : t.vars)
+                for (nrvk::Kernel* k : {&v.second.pre, &v.second.post, &v.second.post_grade, &v.second.post16,
+                                        &v.second.post16_grade, &v.second.post_grade_accel,
+                                        &v.second.post16_grade_accel})
+                    k->retarget(stand, im, retired_pools);
             for (auto& row : t.luma_kernel) for (auto& k : row) k.retarget(stand, im, retired_pools);
             retired_images.push_back(stand);
         };
@@ -464,20 +470,28 @@ struct Runtime::Impl {
         auto& t = temporal;
         auto& s = session;
         if (!t.enabled || !t.pingpong || t.hp || !t.h16_ok || t.h16 == t.h16_want) return false;
-        drop_rotation();   // the images beyond the pair and their sets go; every feature starts afresh below
         const VkFormat fmt = t.h16_want ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
         nrvk::Context::Image old[2] = {t.history, t.history_b}, made[2];
         const bool defer = s.ctx.defer_transitions;
+        const size_t pending_before = s.ctx.pending.size();
         s.ctx.defer_transitions = true;   // inside a recording: the first transitions go into cmd
         try {
             for (unsigned c = 0; c < 2; ++c) {
                 made[c] = s.ctx.image(old[c].w, old[c].h, fmt, true);
-                vkDestroySampler(s.ctx.device, made[c].sampler, nullptr);
-                made[c].sampler = old[c].sampler;   // the LINEAR sampler the history is read with, now the new image's
                 s.ctx.transition(made[c], VK_IMAGE_LAYOUT_GENERAL);
             }
-        } catch (...) { s.ctx.defer_transitions = defer; throw; }
+        } catch (...) {
+            s.ctx.defer_transitions = defer;
+            s.ctx.pending.resize(pending_before);
+            for (unsigned c = 0; c < 2; ++c) if (made[c].handle) s.ctx.destroy(made[c]);
+            throw;
+        }
         s.ctx.defer_transitions = defer;
+        for (unsigned c = 0; c < 2; ++c) {
+            vkDestroySampler(s.ctx.device, made[c].sampler, nullptr);
+            made[c].sampler = old[c].sampler;   // the LINEAR sampler the history is read with, now the new image's
+        }
+        drop_rotation();   // the images beyond the pair and their sets go; every feature starts afresh below
         if (!s.ctx.pending.empty()) {
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
                                  0, nullptr, uint32_t(s.ctx.pending.size()), s.ctx.pending.data());
@@ -809,6 +823,8 @@ struct Runtime::Impl {
         for (auto& e : t.extra) { e.sampler = VK_NULL_HANDLE; retiring.emplace_back(e, recordings + kRetireAfter, gpu_uses); }
         t.extra.clear();
         for (auto& f : features) f.second.slot = -1;
+        t.hcur = 0;
+        slot_pairs.clear();
     }
     // Released features, and the recording count at which their images may be
     // destroyed. Never a wait: the render thread that releases a feature must
@@ -908,7 +924,7 @@ struct Runtime::Impl {
     // runtime_depth.comp (see there). The view is over the caller's image and
     // made per recording, in a ring retired like DirectSrc's.
     nrvk::Kernel depth_copy;
-    struct DepthSrc { VkImageView view{}; VkDescriptorPool pool{}; };
+    struct DepthSrc { VkImageView view{}; VkDescriptorPool pool{}; nr::gpu::Ticket gpu; };
     std::vector<DepthSrc> depth_ring;
     bool depth_src_failed{}, depth_src_logged{};
     bool depth_unread{};   // this recording's depth/stencil buffer could not be read
@@ -918,8 +934,9 @@ struct Runtime::Impl {
         auto& t = temporal;
         const VkDevice dev = session.ctx.device;
         if (depth_ring.empty()) depth_ring.resize(size_t(kRetireAfter) + 2);
-        DepthSrc& d = depth_ring[size_t(recordings % depth_ring.size())];
+        DepthSrc& d = nr::gpu::slot(depth_ring, size_t(recordings % depth_ring.size()));
         if (d.view) { vkDestroyImageView(dev, d.view, nullptr); d.view = VK_NULL_HANDLE; }
+        d.gpu = nr::gpu::current();
         bool ok = true;
         if (!d.pool) {
             const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
@@ -1092,6 +1109,7 @@ struct Runtime::Impl {
         uint64_t written_at{~0ull};   // the recording that copied, until read
         uint64_t feature{};           // the feature bound at that recording
         bool hist{};                  // that copy took the history
+        bool h16{};                   // that history was RGBA16F (8B/texel)
         size_t tc_errors{}, persist_errors{};
         size_t off_count{~size_t(0)};
         uint64_t beat_at{};
@@ -1137,12 +1155,14 @@ struct Runtime::Impl {
         if (!r.empty()) vkCmdCopyBuffer(cmd, s.act.handle, k.buf.handle, uint32_t(r.size()), r.data());
         k.hist = temporal.enabled;
         if (k.hist) {
+            k.h16 = temporal.h16;
             const auto& h = temporal.hist(temporal.hcur);   // what the next frame reads
             std::vector<VkBufferImageCopy> ir;
+            const VkDeviceSize texel_bytes = k.h16 ? 8 : 16;
             for (uint32_t y = 0; y < Check::kGrid; ++y)
                 for (uint32_t x = 0; x < Check::kGrid; ++x) {
                     VkBufferImageCopy c{};
-                    c.bufferOffset = k.hist_at + VkDeviceSize(y * Check::kGrid + x) * 16;
+                    c.bufferOffset = k.hist_at + VkDeviceSize(y * Check::kGrid + x) * texel_bytes;
                     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                     c.imageOffset = {int32_t((2 * x + 1) * h.w / (2 * Check::kGrid)),
                                      int32_t((2 * y + 1) * h.h / (2 * Check::kGrid)), 0};
@@ -1231,13 +1251,14 @@ struct Runtime::Impl {
         // The history the next frame reads.
         if (!k.hist) return;
         const float* h = reinterpret_cast<const float*>(w + k.hist_at / 4);
+        const uint16_t* h16 = reinterpret_cast<const uint16_t*>(w + k.hist_at / 4);
         const uint32_t n = Check::kGrid * Check::kGrid;
         uint32_t nonfinite = 0;
         float peak = 0.0f;
         double mean[3] = {};
         for (uint32_t i = 0; i < n; ++i)
             for (uint32_t c = 0; c < 4; ++c) {
-                const float x = h[i * 4 + c];
+                const float x = k.h16 ? tin::f16_to_f(h16[i * 4 + c]) : h[i * 4 + c];
                 if (!std::isfinite(x)) { ++nonfinite; continue; }
                 peak = std::max(peak, std::fabs(x));
                 if (c < 3) mean[c] += x / n;
@@ -2245,7 +2266,7 @@ std::shared_ptr<const RuntimeCore> Runtime::with_slot_of(const std::shared_ptr<c
         return nullptr;
     const GraphCore& g = *plan->graph;
     const GraphArenas& a = *s.arenas;
-    if (a.weights_hash != g.weights_hash || a.weights_end != g.weights_end || a.act->cap < g.act_total ||
+    if (a.weights_hash != g.weights_hash || a.weights_end != g.weights_end || !a.act || a.act->cap < g.act_total ||
         a.wgt_cap < g.weights_end + g.tail.size())
         return nullptr;
     auto c = std::make_shared<RuntimeCore>(*plan);
@@ -2573,6 +2594,7 @@ void Runtime::release_feature(uint64_t feature) {
         if (o != impl_->owners->owner.end() && o->second == this) impl_->owners->owner.erase(o);
     }
     impl_->plain_seeds.erase(feature);
+    impl_->slot_pairs.erase(feature);
     auto it = impl_->features.find(feature);
     if (it == impl_->features.end()) return;
     if (it->second.history.handle)

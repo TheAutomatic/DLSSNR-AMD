@@ -1625,24 +1625,31 @@ bool Session::Impl::ensure_own_command_buffer() {
         own_cmd = VK_NULL_HANDLE;
         own_pieces.clear();
     }
-    if (own_cmd) return true;
-    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pi.queueFamilyIndex = access.family;
-    pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    if (vkCreateCommandPool(handles.device, &pi, nullptr, &pool) != VK_SUCCESS) {
-        status = "could not create a command pool on the game's device";
-        return false;
+    if (own_cmd && own_fence) return true;
+    if (!own_cmd) {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = access.family;
+        pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateCommandPool(handles.device, &pi, nullptr, &pool) != VK_SUCCESS) {
+            pool = VK_NULL_HANDLE;
+            status = "could not create a command pool on the game's device";
+            return false;
+        }
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(handles.device, &ai, &own_cmd) != VK_SUCCESS) {
+            vkDestroyCommandPool(handles.device, pool, nullptr);
+            pool = VK_NULL_HANDLE;
+            own_cmd = VK_NULL_HANDLE;
+            status = "could not allocate a command buffer";
+            return false;
+        }
+        pool_family = access.family;
     }
-    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    ai.commandPool = pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(handles.device, &ai, &own_cmd) != VK_SUCCESS) {
-        status = "could not allocate a command buffer";
-        return false;
-    }
-    pool_family = access.family;
     if (own_fence) return true;
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vkCreateFence(handles.device, &fi, nullptr, &own_fence) != VK_SUCCESS) {
+        own_fence = VK_NULL_HANDLE;
         status = "could not create the fence that paces our own submits";
         return false;
     }
@@ -1682,6 +1689,7 @@ bool Session::Impl::ensure_slots(uint32_t count) {
     pi.queueFamilyIndex = access.family;
     pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     if (vkCreateCommandPool(handles.device, &pi, nullptr, &slot_pool) != VK_SUCCESS) {
+        slot_pool = VK_NULL_HANDLE;
         status = "could not create a command pool on the game's present family";
         return false;
     }
@@ -1690,6 +1698,8 @@ bool Session::Impl::ensure_slots(uint32_t count) {
     ai.commandPool = slot_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = count;
     if (vkAllocateCommandBuffers(handles.device, &ai, buffers.data()) != VK_SUCCESS) {
+        vkDestroyCommandPool(handles.device, slot_pool, nullptr);
+        slot_pool = VK_NULL_HANDLE;
         status = "could not allocate the per-image command buffers";
         return false;
     }
@@ -2759,8 +2769,15 @@ bool Session::Impl::inframe(uint32_t w, uint32_t h, VkFormat f, std::shared_ptr<
             }();
     } catch (const std::exception& e) {
         // once per extent, format and reason: the frames ask again until the background build is there
+        static std::mutex said_lock;
         static std::set<std::string> said;
-        if (said.insert(std::to_string(w) + "x" + std::to_string(h) + ":" + std::to_string(int(f)) + ":" + e.what()).second)
+        const std::string key = std::to_string(w) + "x" + std::to_string(h) + ":" + std::to_string(int(f)) + ":" + e.what();
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> guard(said_lock);
+            first = said.size() < 64 && said.insert(key).second;
+        }
+        if (first)
             log("[nr] %ux%u could not be built inside the frame (%s); building it in the background", w, h, e.what());
         *tried = core;
         return false;
@@ -2999,9 +3016,15 @@ void Session::Impl::heap_poll() {
     if (!target) return;
     const uint64_t region = target->image_heap_wanted();
     if (!region) return;
-    heap_busy = true; heap_for = target->network_id();
+    {
+        std::lock_guard<std::mutex> guard(heap_lock);
+        if (heap_busy) return;
+        heap_busy = true;
+        heap_for = target->network_id();
+    }
     const HostDevice host = make_host();
-    heap_thread = std::thread([this, host, region, net = running_net] {
+    const int net = net_of(*target);
+    heap_thread = std::thread([this, host, region, net] {
         nr::vram::Scope owner(nr::vram::kUnset, net);
         auto made = allocate_image_heap(host, region);
         std::lock_guard<std::mutex> guard(heap_lock);
@@ -3517,7 +3540,10 @@ Session::~Session() {
     if (impl_->neutral_mv_memory) vkFreeMemory(impl_->handles.device, impl_->neutral_mv_memory, nullptr);
     if (impl_->pool) vkDestroyCommandPool(impl_->handles.device, impl_->pool, nullptr);
     if (impl_->raw11_pool) {   // nothing freed while the GPU may still run it (not done in 2 s: left as it is)
-        if (vkWaitForFences(impl_->handles.device, Impl::kRaw11, impl_->raw11_fence, VK_TRUE, 2000000000ull) == VK_SUCCESS) {
+        bool idle = true;
+        for (VkFence f : impl_->raw11_fence)
+            if (f) idle = vkWaitForFences(impl_->handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && idle;
+        if (idle) {
             for (VkFence f : impl_->raw11_fence) if (f) vkDestroyFence(impl_->handles.device, f, nullptr);
             vkDestroyCommandPool(impl_->handles.device, impl_->raw11_pool, nullptr);
         }
@@ -3548,7 +3574,8 @@ bool Session::wait_idle() {
     bool done = impl_->wait_for_own_cmd();
     for (auto& slot : impl_->slots) done = impl_->wait_slot(slot) && done;
     if (impl_->raw11_pool)   // the D3D10/11 raw recordings (HUD FIX and the compare tools on the ReShade route)
-        done = vkWaitForFences(impl_->handles.device, Impl::kRaw11, impl_->raw11_fence, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
+        for (VkFence f : impl_->raw11_fence)
+            if (f) done = vkWaitForFences(impl_->handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
     for (VkFence f : impl_->part_fence)   // (ReShade's Vulkan path) frame reuse's parts submitted in lists of the session's
         if (f) done = vkWaitForFences(impl_->handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
     return done;
@@ -4288,6 +4315,8 @@ bool Session::Impl::neutral_motion(VkCommandBuffer cmd, uint32_t w, uint32_t h, 
         ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                    VK_IMAGE_USAGE_STORAGE_BIT;
         if (vkCreateImage(handles.device, &ci, nullptr, &neutral_mv) != VK_SUCCESS) {
+            neutral_mv = VK_NULL_HANDLE;
+            neutral_w = neutral_h = 0; neutral_cleared = false;
             status = "could not create the neutral motion vectors";
             return false;
         }
@@ -4302,6 +4331,10 @@ bool Session::Impl::neutral_motion(VkCommandBuffer cmd, uint32_t w, uint32_t h, 
         ai.allocationSize = req.size; ai.memoryTypeIndex = type;
         if (type == mem.memoryTypeCount || vkAllocateMemory(handles.device, &ai, nullptr, &neutral_mv_memory) != VK_SUCCESS ||
             vkBindImageMemory(handles.device, neutral_mv, neutral_mv_memory, 0) != VK_SUCCESS) {
+            if (neutral_mv) vkDestroyImage(handles.device, neutral_mv, nullptr);
+            if (neutral_mv_memory) vkFreeMemory(handles.device, neutral_mv_memory, nullptr);
+            neutral_mv = VK_NULL_HANDLE; neutral_mv_memory = VK_NULL_HANDLE;
+            neutral_w = neutral_h = 0; neutral_cleared = false;
             status = "could not back the neutral motion vectors";
             return false;
         }
@@ -6827,14 +6860,19 @@ bool Session::Impl::qp_vk_slot() {
 
 bool Session::Impl::qp_d3d12_slot(ID3D12Device* device) {
     if (!qp_d3d12_parts.empty()) return true;   // (checked at this run's first part)
-    if (qp_d3d12_device && qp_d3d12_device != device) qp_release();   // (another device: its objects go)
+    if (qp_d3d12_device && qp_d3d12_device != device) {
+        qp_release();   // (another device: its objects go)
+        if (qp_d3d12_device && qp_d3d12_device != device) return false;
+    }
     if (!qp_d3d12_fence) {
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&qp_d3d12_fence)))) { qp_d3d12_fence = nullptr; return false; }
         qp_d3d12_device = device;
         qp_d3d12_value = 0;
         std::fill(std::begin(qp_d3d12_done), std::end(qp_d3d12_done), 0);
     }
-    if (qp_d3d12_fence->GetCompletedValue() >= qp_d3d12_done[qp_slot]) return true;
+    const UINT64 completed = qp_d3d12_fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return false;
+    if (completed >= qp_d3d12_done[qp_slot]) return true;
     if (!qp_event) qp_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!qp_event || FAILED(qp_d3d12_fence->SetEventOnCompletion(qp_d3d12_done[qp_slot], qp_event))) return false;
     return WaitForSingleObject(qp_event, 2000) == WAIT_OBJECT_0;
@@ -6853,9 +6891,11 @@ void Session::Impl::qp_release() {
         }
     }
     if (qp_d3d12_fence) {
-        bool idle = true;
-        for (uint64_t v : qp_d3d12_done) idle = idle && qp_d3d12_fence->GetCompletedValue() >= v;
-        if (!idle && (qp_event || (qp_event = CreateEventW(nullptr, FALSE, FALSE, nullptr))) &&
+        const UINT64 completed = qp_d3d12_fence->GetCompletedValue();
+        bool idle = completed != UINT64_MAX;
+        if (idle)
+            for (uint64_t v : qp_d3d12_done) idle = idle && completed >= v;
+        if (!idle && completed != UINT64_MAX && (qp_event || (qp_event = CreateEventW(nullptr, FALSE, FALSE, nullptr))) &&
             SUCCEEDED(qp_d3d12_fence->SetEventOnCompletion(qp_d3d12_value, qp_event)))
             idle = WaitForSingleObject(qp_event, 2000) == WAIT_OBJECT_0;
         if (idle) {

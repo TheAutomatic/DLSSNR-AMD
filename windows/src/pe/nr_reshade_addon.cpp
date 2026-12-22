@@ -1177,6 +1177,7 @@ struct CapList {
     int8_t dynamic_depth = -2, dynamic_blend = -2;
     bool outside_pass = true;
     uint8_t last = 0;                           // its last write on a back buffer
+    std::mutex m;                               // guards recs (lock order: cap.m -> CapList::m)
     std::vector<CapRec> recs;                   // its writes on back buffers, in order
     void reset_bindings() {
         back = 0; dsv = false; depth = blend = raster = 0; vp = {}; scissor = {}; in_pass = false; dynamic_depth = dynamic_blend = -2; outside_pass = true;
@@ -1184,6 +1185,7 @@ struct CapList {
     void reset() {
         reset_bindings();
         last = 0;
+        std::lock_guard<std::mutex> g(m);
         recs.clear();
     }
 };
@@ -1281,16 +1283,20 @@ void cap_write(command_list* cl, CapList& s, uint64_t b, uint8_t kind, resource_
         const uint64_t h = cap.hudless.load(std::memory_order_acquire);
         if (here && h && !s.in_pass && cap.copies.fetch_add(1, std::memory_order_relaxed) < nr::hudcap::kMaxCopies) {
             hudfix_copy(cl, resource{b}, state, resource{h}, resource_usage::unordered_access);
+            std::lock_guard<std::mutex> g(s.m);
             s.recs.push_back({kCopy, b, h});
         }
     }
     if (cap_vulkan() && s.in_pass && kind == kOverlay && s.last == kScene)
         cap.inpass_overlay.store(true, std::memory_order_relaxed);
-    if (s.recs.size() >= nr::hudcap::kMaxRecs) {   // never read (no feed): kept short, the frame not trusted
-        s.recs.clear();
-        s.recs.push_back({kLost, b});
+    {
+        std::lock_guard<std::mutex> g(s.m);
+        if (s.recs.size() >= nr::hudcap::kMaxRecs) {   // never read (no feed): kept short, the frame not trusted
+            s.recs.clear();
+            s.recs.push_back({kLost, b});
+        }
+        s.recs.push_back({kind, b});
     }
-    s.recs.push_back({kind, b});
     s.last = kind;
 }
 
@@ -1336,10 +1342,14 @@ bool on_cap_begin_pass(command_list* cl, uint32_t count, const render_pass_rende
             if (h && (desc.usage & resource_usage::copy_source)!=resource_usage::undefined &&
                 cap.copies.fetch_add(1,std::memory_order_relaxed)<nr::hudcap::kMaxCopies) {
                 hudfix_copy(cl,r,resource_usage::render_target,resource{h},resource_usage::unordered_access);
+                std::lock_guard<std::mutex> g(s->m);
                 s->recs.push_back({kCopy,r.handle,h});
             }
         }
-        if (cap_vulkan() && flags != render_pass_flags::none) s->recs.push_back({nr::hudcap::kUnknown,r.handle});
+        if (cap_vulkan() && flags != render_pass_flags::none) {
+            std::lock_guard<std::mutex> g(s->m);
+            s->recs.push_back({nr::hudcap::kUnknown,r.handle});
+        }
         if (rts[i].load_op == render_pass_load_op::clear || (cap_vulkan() && rts[i].load_op == render_pass_load_op::discard)) cap_write(cl, *s, r.handle, kScene, resource_usage::render_target);
         break;
     }
@@ -1455,10 +1465,12 @@ bool on_cap_update(device* d, const subresource_data&, resource dest, uint32_t, 
 }
 void on_cap_execute(command_queue*, command_list* cl) {
     if (!cl) return;
+    if (!cap.armed.load(std::memory_order_relaxed)) return;
     if (!cap_explicit()) return;
     CapList* s = cap_list(cl);
     std::lock_guard<std::mutex> g(cap.m);
     // its records stay until the list is reset: executed again, its copies run again
+    std::lock_guard<std::mutex> sg(s->m);
     if (cap.frame.size() < 16384) cap.frame.insert(cap.frame.end(), s->recs.begin(), s->recs.end());
 }
 void on_cap_execute_secondary(command_list*, command_list* secondary) {
@@ -1466,6 +1478,7 @@ void on_cap_execute_secondary(command_list*, command_list* secondary) {
     if (!cap.armed.load(std::memory_order_relaxed)) return;
     // a bundle's (D3D12) or deferred context's (D3D10/11) writes are not followed: they make the frame not trusted
     CapList* s = cap_list(secondary);
+    std::lock_guard<std::mutex> sg(s->m);
     if (!s->recs.empty()) cap.foreign.store(true, std::memory_order_relaxed);
 }
 // D3D12's Reset: the list starts again. D3D10/11 (ClearState): its bindings only, the frame's writes stay.
@@ -1544,6 +1557,7 @@ CapVerdict cap_verdict(uint64_t colour, std::string& why) {
         if (cap_explicit()) recs.swap(cap.frame);
         else if (command_list* imm = cap.immediate.load()) {
             CapList& s = cap.lists[imm];
+            std::lock_guard<std::mutex> sg(s.m);
             recs.swap(s.recs);
             s.last = 0;
         }
@@ -1820,9 +1834,9 @@ bool vk_session_device(device* dev) {
 }
 
 // After the layers: their answer (the back buffer) composed over the kept frame and put back.
-void hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p_now) {
+bool hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p_now) {
     HudFixState& H = hudfix;
-    if (!H.back.handle || !session) return;
+    if (!H.back.handle || !session) return false;
     // frame reuse showed the frame `lag` Presents back: composed with that frame's pair (its own HUD, its own HUD-less copy)
     HudPlan p = p_now;
     struct RingSwap {
@@ -1833,12 +1847,12 @@ void hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p
         const uint32_t sl = uint32_t(shown % 4);
         if (H.ring_frame[sl] != shown || !H.ring_back[sl].handle) {
             hudfix_now("nothing this frame: the frame frame reuse shows was not kept");
-            return;
+            return false;
         }
-        if (!H.ring_captured[sl]) return;   // (that frame ran with the HUD it was drawn with: its picture has it)
+        if (!H.ring_captured[sl]) return false;   // (that frame ran with the HUD it was drawn with: its picture has it)
         std::swap(H.back, H.ring_back[sl]); std::swap(H.hudless, H.ring_hudless[sl]); swap.slot = int(sl);
         p.captured = true;
-    } else if (!p_now.run) return;   // (a picture on time: nothing of this Present's to compose)
+    } else if (!p_now.run) return false;   // (a picture on time: nothing of this Present's to compose)
     const resource_usage rt = resource_usage::render_target, ua = resource_usage::unordered_access;
     hudfix_copy(cl, colour, rt, H.out, ua);
     bool recorded = false;
@@ -1893,10 +1907,11 @@ void hudfix_end(device* dev, command_list* cl, resource colour, const HudPlan& p
         // game drew it goes back (its HUD with it), without NR this frame
         if (p.captured) hudfix_copy(cl, H.back, ua, colour, rt);
         hudfix_now(std::string("nothing this frame: its composition could not be recorded") + (H.said.empty() ? "" : " (" + H.said + ")"));
-        return;
+        return true;
     }
     hudfix_copy(cl, H.out, ua, colour, rt);
     H.said.clear();
+    return true;
 }
 
 // One recording of our own passes as raw Vulkan through the session, on images made through ReShade (kept
@@ -2730,14 +2745,36 @@ void vulkan_selftest(VkDevice rs_device) {
         if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { type = i; break; }
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = req.size; ai.memoryTypeIndex = type;
     if (type == mem.memoryTypeCount || vkAllocateMemory(h.device, &ai, nullptr, &memory) != VK_SUCCESS ||
-        vkBindImageMemory(h.device, image, memory, 0) != VK_SUCCESS) { log("[nr] selftest: FAILED - memory"); return; }
+        vkBindImageMemory(h.device, image, memory, 0) != VK_SUCCESS) {
+        if (memory) vkFreeMemory(h.device, memory, nullptr);
+        vkDestroyImage(h.device, image, nullptr);
+        log("[nr] selftest: FAILED - memory");
+        return;
+    }
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.queueFamilyIndex = family;
     pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    VkCommandPool pool{}; vkCreateCommandPool(h.device, &pi, nullptr, &pool);
+    VkCommandPool pool{};
+    if (vkCreateCommandPool(h.device, &pi, nullptr, &pool) != VK_SUCCESS) {
+        vkDestroyImage(h.device, image, nullptr); vkFreeMemory(h.device, memory, nullptr);
+        log("[nr] selftest: FAILED - command pool");
+        return;
+    }
     VkCommandBufferAllocateInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; bi.commandPool = pool;
     bi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; bi.commandBufferCount = 1;
-    VkCommandBuffer cmd{}; vkAllocateCommandBuffers(h.device, &bi, &cmd);
-    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; VkFence fence{}; vkCreateFence(h.device, &fi, nullptr, &fence);
+    VkCommandBuffer cmd{};
+    if (vkAllocateCommandBuffers(h.device, &bi, &cmd) != VK_SUCCESS) {
+        vkDestroyCommandPool(h.device, pool, nullptr);
+        vkDestroyImage(h.device, image, nullptr); vkFreeMemory(h.device, memory, nullptr);
+        log("[nr] selftest: FAILED - command buffer");
+        return;
+    }
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; VkFence fence{};
+    if (vkCreateFence(h.device, &fi, nullptr, &fence) != VK_SUCCESS) {
+        vkDestroyCommandPool(h.device, pool, nullptr);
+        vkDestroyImage(h.device, image, nullptr); vkFreeMemory(h.device, memory, nullptr);
+        log("[nr] selftest: FAILED - fence");
+        return;
+    }
     nr::Controls controls = config.controls; controls.enabled = true;
     // Frame 1 starts the background build; keep submitting until it is ready.
     VkImage out = VK_NULL_HANDLE;
@@ -3863,7 +3900,7 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
         resource colour, back;
         bool active;
         ~HudRestore() {
-            if (active) hudfix_copy(cl, back, resource_usage::unordered_access, colour, resource_usage::render_target);
+            if (active && back.handle) hudfix_copy(cl, back, resource_usage::unordered_access, colour, resource_usage::render_target);
         }
     } hud_restore{cl, colour, hudfix.back, hud_on && hud_plan.captured};
     const resource live_depth = depth, live_motion = motion_image;
@@ -3932,8 +3969,9 @@ void feed(effect_runtime* rt, command_list* cl, resource_view rtv) {
                          run_one, around, run_pq);
     }
     // (a late picture: composed with its own frame's pair, whether this Present captured or not)
-    if (hud_on || (hudfix.ring_dev && frame_tag_shown() != frame_tag_now())) hudfix_end(dev, cl, colour, hud_plan);
-    hud_restore.active = false;
+    if (hud_on || (hudfix.ring_dev && frame_tag_shown() != frame_tag_now())) {
+        if (hudfix_end(dev, cl, colour, hud_plan)) hud_restore.active = false;
+    }
     if (late_shot && ran && !shot_chain) {   // the input of the picture shown (none kept: the request waits for a frame that has it)
         const resource before = tool_input(tool_shot, pair.output);
         if (before.handle && tool_shot.scratch.handle) {
@@ -4840,7 +4878,7 @@ void forget(device* dev, bool destroy) {
     for (auto it = vk_free.begin(); it != vk_free.end();)
         if (it->first == vd) { vk_dropped.push_back(*it); it = vk_free.erase(it); } else ++it;
     for (auto it = vk_dropped.begin(); it != vk_dropped.end();)
-        if (it->first == vd) { if (destroy) vkDestroyFence(it->first, it->second, nullptr); it = vk_dropped.erase(it); } else ++it;
+        if (it->first == vd && destroy) { vkDestroyFence(it->first, it->second, nullptr); it = vk_dropped.erase(it); } else ++it;
     vk_drop = VK_NULL_HANDLE;
 }
 // the game's frame latency object (nr_frame_latency.hpp) at the main swap chain's finish_present: DXGI swap chains
@@ -5066,6 +5104,7 @@ std::atomic<bool> any{false};
 std::unordered_map<VkSwapchainKHR, VkResult> results;
 std::map<std::pair<VkSwapchainKHR, uint32_t>, VkSemaphore> sems;
 std::vector<std::pair<VkDevice, VkFence>> fences;
+std::vector<std::pair<VkDevice, VkFence>> lost_fences;
 std::map<VkDevice, int> covered;
 struct Retired { VkDevice device; VkSemaphore sem; double at; };
 std::vector<Retired> retired;   // semaphores of a destroyed swap chain: destroyed 2 s later (under m)
@@ -5076,7 +5115,7 @@ void note(const char* why) {
     ++unpaced[why];
 }
 void drain(VkSwapchainKHR sc, std::unique_lock<std::mutex>& g) {
-    cv.wait(g, [&] {
+    cv.wait_for(g, std::chrono::seconds(3), [&] {
         if (working) return false;
         for (const auto& j : jobs) if (!sc || j->sc == sc) return false;
         return true;
@@ -5234,7 +5273,7 @@ bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkRe
     });
     std::unique_lock<std::mutex> g(m);
     if (stop.load() || !worker_h || !watcher_h) { if (!stop.load()) note("its threads could not be made"); return false; }
-    const VkSwapchainKHR sc = p->swapchainCount == 1 ? p->pSwapchains[0] : VK_NULL_HANDLE;
+    const VkSwapchainKHR sc = (p->swapchainCount == 1 && p->pSwapchains) ? p->pSwapchains[0] : VK_NULL_HANDLE;
     const auto named = [&](VkSwapchainKHR x) {
         if (p->pSwapchains) for (uint32_t i = 0; i < p->swapchainCount; ++i) if (p->pSwapchains[i] == x) return true;
         return false;
@@ -5274,10 +5313,10 @@ bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkRe
             if (x->swapchainCount == 1 && x->pPresentIds) { j.has_id2 = true; j.id2 = x->pPresentIds[0]; }
         } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
             const auto* x = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(b);
-            if (x->swapchainCount == 1) { j.has_fi = true; j.fi = x->pFences[0]; }
+            if (x->swapchainCount == 1 && x->pFences) { j.has_fi = true; j.fi = x->pFences[0]; }
         } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
             const auto* x = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(b);
-            if (x->swapchainCount == 1) { j.has_mode = true; j.mode = x->pPresentModes[0]; }
+            if (x->swapchainCount == 1 && x->pPresentModes) { j.has_mode = true; j.mode = x->pPresentModes[0]; }
         } else {
             static std::set<int> said;
             if (said.insert(int(b->sType)).second) log("[nr] Even frame pacing (ReShade route): a present names structure %d: not taken", int(b->sType));
@@ -5296,9 +5335,18 @@ bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkRe
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkCreateFence(device, &fi, nullptr, &j.fence) != VK_SUCCESS) return straight("no fence");
     } else if (vkResetFences(device, 1, &j.fence) != VK_SUCCESS) { fences.push_back({device, j.fence}); return straight("a fence could not be reset"); }
-    std::vector<VkPipelineStageFlags> stages(p->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkPipelineStageFlags stack_stages[8];
+    std::vector<VkPipelineStageFlags> heap_stages;
+    VkPipelineStageFlags* stages = stack_stages;
+    if (p->waitSemaphoreCount > 8) {
+        heap_stages.assign(p->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        stages = heap_stages.data();
+    } else {
+        for (uint32_t i = 0; i < p->waitSemaphoreCount; ++i)
+            stack_stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.waitSemaphoreCount = p->waitSemaphoreCount; si.pWaitSemaphores = p->pWaitSemaphores; si.pWaitDstStageMask = stages.data();
+    si.waitSemaphoreCount = p->waitSemaphoreCount; si.pWaitSemaphores = p->pWaitSemaphores; si.pWaitDstStageMask = stages;
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &j.wait;
     VkResult sr;
     { QueueHold hq(q); sr = (real_submit[0] ? real_submit[0] : vkQueueSubmit)(q, 1, &si, j.fence); }
@@ -5397,6 +5445,8 @@ void forget_device(VkDevice device) {
     cv.wait_for(g, std::chrono::seconds(6), [&] { for (const auto& w : watch) if (w->device == device) return false; return true; });
     for (auto it = fences.begin(); it != fences.end();)
         if (it->first == device) { vkDestroyFence(device, it->second, nullptr); it = fences.erase(it); } else ++it;
+    for (auto it = lost_fences.begin(); it != lost_fences.end();)
+        if (it->first == device) { vkDestroyFence(device, it->second, nullptr); it = lost_fences.erase(it); } else ++it;
     for (auto it = retired.begin(); it != retired.end();)
         if (it->device == device) { vkDestroySemaphore(device, it->sem, nullptr); it = retired.erase(it); } else ++it;
     covered.erase(device);
@@ -5571,6 +5621,7 @@ void worker() {
             std::lock_guard<std::mutex> g(m);
             if (r != VK_SUCCESS) results[j.sc] = r;
             if (!j.lost) fences.push_back({j.device, j.fence});
+            else if (j.fence) lost_fences.push_back({j.device, j.fence});
             working = 0;
             any = !jobs.empty();
             if (shown - window_from >= 10000.0) un.swap(unpaced);
@@ -5623,6 +5674,8 @@ void shutdown() {
     std::lock_guard<std::mutex> g(m);
     for (const auto& [d, f] : fences) vkDestroyFence(d, f, nullptr);
     fences.clear();
+    for (const auto& [d, f] : lost_fences) vkDestroyFence(d, f, nullptr);
+    lost_fences.clear();
     const double now = now_ms();
     for (auto it = retired.begin(); it != retired.end();)
         if (now - it->at > 2000.0) { vkDestroySemaphore(it->device, it->sem, nullptr); it = retired.erase(it); } else ++it;
@@ -5872,16 +5925,12 @@ void on_render_technique(effect_runtime* rt, effect_technique t, command_list* c
             char fx[256] = {};
             size_t n = sizeof fx;
             rt->get_technique_effect_name(t, fx, &n);
-            std::string f = fx;
-            for (char& c : f) c = char(std::tolower(static_cast<unsigned char>(c)));
             static const char* const providers[] = {"vort_motion", "lumenite_kernel", "lumenite_quantmotion", "martysmods_launchpad",
                                                     "quint_motionvectors", "dh_uber_motion", "reshademotionestimation",
                                                     "dlss5_"};
             bool provider = false;
             for (const char* pv : providers) {
-                std::string q = pv;
-                for (char& c : q) c = char(std::tolower(static_cast<unsigned char>(c)));
-                provider |= f.rfind(q, 0) == 0;
+                if (_strnicmp(fx, pv, std::strlen(pv)) == 0) { provider = true; break; }
             }
             if (!provider) cap.earlier_effect = fx;
         }

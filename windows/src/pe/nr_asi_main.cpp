@@ -1416,15 +1416,24 @@ void late_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
     struct Dev { ID3D12Device* d; ~Dev() { d->Release(); } } hold{device};
     if (g_late.device != device) {   // the queue's device: our list, allocators and fence on it
+        if (g_late.nr) { nr::dlssnr::release_d3d12(g_late.nr); g_late.nr = nullptr; }
         if (g_late.list) { g_late.list->Release(); g_late.list = nullptr; }
         for (auto*& a : g_late.allocators) if (a) { a->Release(); a = nullptr; }
         if (g_late.fence) { g_late.fence->Release(); g_late.fence = nullptr; }
+        g_late.device = nullptr;
         for (auto*& a : g_late.allocators)
-            if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return;
+            if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) {
+                for (auto*& x : g_late.allocators) if (x) { x->Release(); x = nullptr; }
+                return;
+            }
         if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_late.allocators[0], nullptr,
                                              IID_PPV_ARGS(&g_late.list))) ||
-            FAILED(g_late.list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_late.fence))))
+            FAILED(g_late.list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_late.fence)))) {
+            if (g_late.list) { g_late.list->Release(); g_late.list = nullptr; }
+            for (auto*& a : g_late.allocators) if (a) { a->Release(); a = nullptr; }
+            if (g_late.fence) { g_late.fence->Release(); g_late.fence = nullptr; }
             return;
+        }
         if (!g_late.event) g_late.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         g_late.device = device;
         g_late.fence_value = 0;
@@ -1447,9 +1456,11 @@ void late_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
     }
     const uint32_t slot = g_late.slot;
     if (g_late.fence->GetCompletedValue() < g_late.done_at[slot]) {
-        ResetEvent(g_late.event);
-        if (SUCCEEDED(g_late.fence->SetEventOnCompletion(g_late.done_at[slot], g_late.event)))
-            WaitForSingleObject(g_late.event, 5000);
+        if (g_late.event) {
+            ResetEvent(g_late.event);
+            if (SUCCEEDED(g_late.fence->SetEventOnCompletion(g_late.done_at[slot], g_late.event)))
+                WaitForSingleObject(g_late.event, 5000);
+        }
         if (g_late.fence->GetCompletedValue() < g_late.done_at[slot]) return;   // its slot still on the GPU
     }
     if (FAILED(g_late.allocators[slot]->Reset()) || FAILED(g_late.list->Reset(g_late.allocators[slot], nullptr))) return;
@@ -2102,13 +2113,20 @@ bool ensure_ring(ID3D12Device* device) {
     for (auto& v : g_present.hud_rb_image) v = 0;
     g_present.clear_hud_inputs();
     g_present.device = nullptr;
+    const auto fail = [&] {
+        if (g_present.list) { g_present.list->Release(); g_present.list = nullptr; }
+        for (auto*& a : g_present.allocators) if (a) { a->Release(); a = nullptr; }
+        if (g_present.fence) { g_present.fence->Release(); g_present.fence = nullptr; }
+        g_present.device = nullptr;
+        return false;
+    };
     for (auto*& a : g_present.allocators)
-        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return false;
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return fail();
     if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_present.allocators[0], nullptr,
                                          IID_PPV_ARGS(&g_present.list))) ||
         FAILED(g_present.list->Close()) ||
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_present.fence))))
-        return false;
+        return fail();
     if (!g_present.event) g_present.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_present.piece_fence))))
         g_present.piece_fence = nullptr;
@@ -2498,6 +2516,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         if (g_present.slot_wait_off) return;
         // the event may still hold an older wait's signal (one that timed out and completed later): the fence's own
         // value, read after the wake, is what says the slot is free
+        if (!g_present.event) return;
         ResetEvent(g_present.event);
         if (FAILED(g_present.fence->SetEventOnCompletion(g_present.slot_value[slot], g_present.event))) return;
         ID3D12Fence* const fence_was = g_present.fence;
@@ -3258,6 +3277,8 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     if (pfence) pfence->AddRef();   // (kept while g_lock is open: the parts may take until the frame's deadline)
     HANDLE const pevent = g_present.piece_event;
     uint64_t pval = g_present.piece_value;
+    ID3D12Fence* const lfence = g_present.fence;
+    if (lfence) lfence->AddRef();
     guard.unlock();   // our own ExecuteCommandLists comes through on_execute
     for (const QueueWait& w : guide_waits) {
         queue->Wait(w.fence, w.value);
@@ -3280,19 +3301,22 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     }
     if (pfence) pfence->Release();
     shot.submitted = true;
-    const HRESULT signalled = queue->Signal(g_present.fence, value);
+    const HRESULT signalled = lfence ? queue->Signal(lfence, value) : E_POINTER;
     std::lock_guard<std::mutex> relock(g_lock);
     static bool said_signal = false;
     if (FAILED(signalled) && !said_signal) {   // (a lost device): the slot waits time out, and Presents stop waiting
         said_signal = true;
         log("[nr] Present layers: the queue's Signal failed (0x%08lX)", (unsigned long)signalled);
     }
-    g_present.slot_value[slot] = value;
-    if (pval > g_present.piece_value) g_present.piece_value = pval;
-    if (SUCCEEDED(signalled)) {   // F5's pair, once our list is done
-        const uint8_t hdr = w2_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? 1 : w2_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 2 : 0;
-        shot.deliver(g_present.fence, value, hdr, runs.size());
+    if (lfence && g_present.fence == lfence) {
+        g_present.slot_value[slot] = value;
+        if (SUCCEEDED(signalled)) {   // F5's pair, once our list is done
+            const uint8_t hdr = w2_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? 1 : w2_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 2 : 0;
+            shot.deliver(lfence, value, hdr, runs.size());
+        }
     }
+    if (lfence) lfence->Release();
+    if (pval > g_present.piece_value) g_present.piece_value = pval;
 }
 
 // NR_DEBUG_PRESENT_PROBE=<n> ([Debug] in dlssnr-amd.ini; diagnosis only): for the first n Presents a probe at each
@@ -3319,6 +3343,10 @@ void probe_present(ID3D12CommandQueue* queue, ID3D12Resource* res, D3D12_RESOURC
             FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&allocator))) ||
             FAILED(device->CreateCommandList(0, qd.Type, allocator, nullptr, IID_PPV_ARGS(&list))) ||
             FAILED(list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+            if (fence) { fence->Release(); fence = nullptr; }
+            if (list) { list->Release(); list = nullptr; }
+            if (allocator) { allocator->Release(); allocator = nullptr; }
+            if (device) { device->Release(); device = nullptr; }
             log("[nr] debug present probe: no command list of its own on queue type %d", int(qd.Type));
             return;
         }
@@ -3437,8 +3465,13 @@ void debug_present_dump(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) ||
             FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
             FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list))) ||
-            FAILED(list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+            FAILED(list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+            if (fence) { fence->Release(); fence = nullptr; }
+            if (list) { list->Release(); list = nullptr; }
+            if (allocator) { allocator->Release(); allocator = nullptr; }
+            if (device) { device->Release(); device = nullptr; }
             return;
+        }
         nr::u8::make_dir(folder.c_str(), nullptr);
     }
     IDXGISwapChain3* sc3 = nullptr;
@@ -4523,7 +4556,7 @@ void game_signal(IDXGISwapChain* sc) {   // (after the game's original Present; 
         } else { q = it->second; if (q) q->AddRef(); }
     }
     if (d3d11) { game_signal11(sc); return; }
-    if (!q && FAILED(sc->GetDevice(IID_PPV_ARGS(&q)))) return;   // (a D3D12 swap chain's device: its queue)
+    if (!q && !(q = swapchain_get_device_checked<ID3D12CommandQueue>(sc))) return;   // (a D3D12 swap chain's device: its queue)
     start_fence_thread();   // (one thread for every game fence: D3D12 and D3D11 alike)
     ID3D12Device* d = nullptr;
     if (FAILED(q->GetDevice(IID_PPV_ARGS(&d)))) { q->Release(); return; }
@@ -5923,8 +5956,15 @@ ID3D12Resource* prepare(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* p, 
     // Combo selects its FFX or DLSS Enabler provider anew on each
     // MultiFrameIndex. Both receive this evaluate's parameter block.
     // DlssgHanded suppresses a second delay in nested provider calls.
+    static uint64_t seen_mod_changes = ~0ull;
+    static bool has_enabler_headless = false;
+    const uint64_t mod_changes = g_module_changes.load(std::memory_order_acquire);
+    if (mod_changes != seen_mod_changes) {
+        seen_mod_changes = mod_changes;
+        has_enabler_headless = GetModuleHandleW(L"dlss-enabler-headless.dll") != nullptr;
+    }
     if (get_uint(p,"DLSSG.MultiFrameCount",1u)<=1 && !hc::dlssg_delay_here() &&
-        !GetModuleHandleW(L"dlss-enabler-headless.dll")) return skip();
+        !has_enabler_headless) return skip();
     const uint32_t lag = hc::fg_lag();
     bool as_res[kR] = {};
     ID3D12Resource* game[kR] = {};
@@ -8133,6 +8173,7 @@ void vk_route_teardown(VkDevice device) {
         nr::dlssnr::vk_device_destroyed();
         g_route_device.store(VK_NULL_HANDLE);
         g_route_queue.store(VK_NULL_HANDLE);
+        g_route_family.store(~0u);
         g_vk = VkRoute{};
         return;
     }
@@ -8157,6 +8198,7 @@ void vk_route_teardown(VkDevice device) {
     nr::dlssnr::vk_device_destroyed();
     g_route_device.store(VK_NULL_HANDLE);
     g_route_queue.store(VK_NULL_HANDLE);
+    g_route_family.store(~0u);
     g_vk = VkRoute{};   // a later Vulkan evaluate may start the route on the game's next device
 }
 
@@ -9647,10 +9689,10 @@ bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkRe
             if (x->swapchainCount == 1 && x->pPresentIds) { j.has_id2 = true; j.id2 = x->pPresentIds[0]; }
         } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
             const auto* x = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(b);
-            if (x->swapchainCount == 1) { j.has_fi = true; j.fi = x->pFences[0]; }
+            if (x->swapchainCount == 1 && x->pFences) { j.has_fi = true; j.fi = x->pFences[0]; }
         } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
             const auto* x = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(b);
-            if (x->swapchainCount == 1) { j.has_mode = true; j.mode = x->pPresentModes[0]; }
+            if (x->swapchainCount == 1 && x->pPresentModes) { j.has_mode = true; j.mode = x->pPresentModes[0]; }
         } else {
             static std::set<int> said;
             if (said.insert(int(b->sType)).second) log("[nr] Anti-Latency / even frame pacing: a present names structure %d: not taken", int(b->sType));
@@ -9960,24 +10002,26 @@ void worker() {
                                            float(st_lat / double(st_n)), pacing ? 1u : 0u, float(st_hold), float(st_holdx), j.gk);
             st_lat = st_hold = st_holdx = 0.0; st_n = 0; status_from = shown;
         }
-        if (shown - window_from >= 10000.0 && !iv.empty()) {
-            std::vector<double> a = iv;
-            std::sort(a.begin(), a.end());
-            const auto pct = [&](double q) { return a[std::min(a.size() - 1, size_t(q * double(a.size())))]; };
-            double mi = 0.0; for (double v : a) mi += v; mi /= double(a.size());
-            double hm = 0.0, hx = 0.0, lm = 0.0, lx = 0.0;
-            for (double v : held) { hm += v; hx = std::max(hx, v); }
-            for (double v : lat) { lm += v; lx = std::max(lx, v); }
-            hm /= double(held.size()); lm /= double(lat.size());
-            std::string u;
-            for (const auto& [k, v] : un) { char one[120]; std::snprintf(one, sizeof one, "%s%s %llu", u.empty() ? "" : ", ", k.c_str(), (unsigned long long)v); u += one; }
-            if (trace) std::fflush(trace);
-            log("[nr] Anti-Latency %s, even frame pacing %s (10 s): %zu presents, %.1f /s, %u a game frame; apart p1 %.2f / p50 %.2f / "
-                "p99 %.2f / max %.2f ms; held after the GPU mean %.2f / max %.2f ms; start -> screen mean %.2f / max %.2f ms; "
-                "period %.2f ms; stalls %llu, held over one frame %llu%s%s", limit_on() ? "on" : "off", pacing ? "on" : "off",
-                held.size(), 1000.0 / mi, j.gk, a.front(), pct(0.5), pct(0.99), a.back(), hm, hx, lm, lx, Teff,
-                (unsigned long long)stalls, (unsigned long long)capped, u.empty() ? "" : "; not taken: ", u.c_str());
-            stalls = capped = 0;
+        if (shown - window_from >= 10000.0) {
+            if (!iv.empty()) {
+                std::vector<double> a = iv;
+                std::sort(a.begin(), a.end());
+                const auto pct = [&](double q) { return a[std::min(a.size() - 1, size_t(q * double(a.size())))]; };
+                double mi = 0.0; for (double v : a) mi += v; mi /= double(a.size());
+                double hm = 0.0, hx = 0.0, lm = 0.0, lx = 0.0;
+                for (double v : held) { hm += v; hx = std::max(hx, v); }
+                for (double v : lat) { lm += v; lx = std::max(lx, v); }
+                hm /= double(held.size()); lm /= double(lat.size());
+                std::string u;
+                for (const auto& [k, v] : un) { char one[120]; std::snprintf(one, sizeof one, "%s%s %llu", u.empty() ? "" : ", ", k.c_str(), (unsigned long long)v); u += one; }
+                if (trace) std::fflush(trace);
+                log("[nr] Anti-Latency %s, even frame pacing %s (10 s): %zu presents, %.1f /s, %u a game frame; apart p1 %.2f / p50 %.2f / "
+                    "p99 %.2f / max %.2f ms; held after the GPU mean %.2f / max %.2f ms; start -> screen mean %.2f / max %.2f ms; "
+                    "period %.2f ms; stalls %llu, held over one frame %llu%s%s", limit_on() ? "on" : "off", pacing ? "on" : "off",
+                    held.size(), 1000.0 / mi, j.gk, a.front(), pct(0.5), pct(0.99), a.back(), hm, hx, lm, lx, Teff,
+                    (unsigned long long)stalls, (unsigned long long)capped, u.empty() ? "" : "; not taken: ", u.c_str());
+                stalls = capped = 0;
+            }
             iv.clear(); held.clear(); lat.clear();
             window_from = shown;
         }
@@ -10540,7 +10584,7 @@ struct VkDump {
     bool wanted() { return !folder.empty() && seen++ >= from && written < 60; }
     bool ensure(VkDevice d, VkDeviceSize bytes) {
         if (buffer && size >= bytes) return true;
-        if (buffer) { vkUnmapMemory(d, memory); vkDestroyBuffer(d, buffer, nullptr); vkFreeMemory(d, memory, nullptr); buffer = VK_NULL_HANDLE; }
+        if (buffer) { vkUnmapMemory(d, memory); vkDestroyBuffer(d, buffer, nullptr); vkFreeMemory(d, memory, nullptr); buffer = VK_NULL_HANDLE; memory = VK_NULL_HANDLE; mapped = nullptr; size = 0; }
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = bytes; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (vkCreateBuffer(d, &bi, nullptr, &buffer) != VK_SUCCESS) { buffer = VK_NULL_HANDLE; return false; }
@@ -10554,6 +10598,9 @@ struct VkDump {
         ai.allocationSize = req.size; ai.memoryTypeIndex = type;
         if (type == ~0u || vkAllocateMemory(d, &ai, nullptr, &memory) != VK_SUCCESS || vkBindBufferMemory(d, buffer, memory, 0) != VK_SUCCESS ||
             vkMapMemory(d, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+            if (memory) { vkFreeMemory(d, memory, nullptr); memory = VK_NULL_HANDLE; }
+            mapped = nullptr;
+            size = 0;
             vkDestroyBuffer(d, buffer, nullptr); buffer = VK_NULL_HANDLE;
             return false;
         }
@@ -10878,7 +10925,10 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     si.pWaitDstStageMask = stages.data();
     si.commandBufferCount = 1; si.pCommandBuffers = &first;
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &done;
+    const uint64_t prev_ticket = R.ticket[s];
     R.ticket[s] = ++R.submits;   // under g_lock (a failed submit re-makes the fence signalled: then done at once)
+    R.slot = (s + 1) % VkPresentRing::kSlots;
+    const VkCommandPool bridge_pool = bridge ? bridge->pool : VK_NULL_HANDLE;
     guard.unlock();   // our submit takes the queue's lock (hk_queue_submit), as the game's do
     VkResult r = VK_SUCCESS;
     bool work_submitted = false, released = false;
@@ -10941,6 +10991,7 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
             if (test_fault("present_fence") || vkCreateFence(R.device, &fi, nullptr, &R.fence[s]) != VK_SUCCESS)
                 R.fence[s] = VK_NULL_HANDLE;
+            R.ticket[s] = prev_ticket;
             unsubmitted();
         }
         static bool said = false;
@@ -10948,12 +10999,17 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
             if (!said) { said = true; log("[nr] Present layers (Vulkan): our submit returned %d; that present goes on without the layers", int(r)); }
             return nullptr;
         }
+        const auto bridge_it = bridge ? present_bridges.find({queue, s}) : present_bridges.end();
+        PresentBridge* const bridge_now = (bridge_it != present_bridges.end() && bridge_it->second.pool == bridge_pool)
+                                              ? &bridge_it->second
+                                              : nullptr;
         if (copy_bridge) {   // the swap-chain image itself untouched (its copy is NR's): presented once the bridge's
                              // last submitted step is done
             if (!said) { said = true; log("[nr] Present layers (Vulkan): our submit returned %d; that present goes on without the layers", int(r)); }
+            if (!bridge_now) return nullptr;
             t_info = *info;
             t_info.waitSemaphoreCount = 1;
-            t_done = work_submitted ? bridge->from_nr : bridge->to_nr;
+            t_done = work_submitted ? bridge_now->from_nr : bridge_now->to_nr;
             t_info.pWaitSemaphores = &t_done;
             return &t_info;
         }
@@ -10962,16 +11018,14 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
         // queues drained above) is made anew.
         if (!said) { said = true; log("[nr] Present layers (Vulkan): our submit returned %d; reported to the caller", int(r)); }
         t_present_failure = r;
-        for (auto i = present_bridges.begin(); i != present_bridges.end(); ++i)
-            if (&i->second == bridge) {
-                PresentBridge& b = i->second;
-                vkDestroyFence(b.device, b.fence, nullptr);
-                vkDestroySemaphore(b.device, b.to_nr, nullptr);
-                vkDestroySemaphore(b.device, b.from_nr, nullptr);
-                vkDestroyCommandPool(b.device, b.pool, nullptr);
-                present_bridges.erase(i);
-                break;
-            }
+        if (bridge_now) {
+            PresentBridge& b = *bridge_now;
+            vkDestroyFence(b.device, b.fence, nullptr);
+            vkDestroySemaphore(b.device, b.to_nr, nullptr);
+            vkDestroySemaphore(b.device, b.from_nr, nullptr);
+            vkDestroyCommandPool(b.device, b.pool, nullptr);
+            present_bridges.erase(bridge_it);
+        }
         return nullptr;
     }
     if (dump && vkWaitForFences(R.device, 1, &R.fence[s], VK_TRUE, 5000000000ull) == VK_SUCCESS) {
@@ -10986,7 +11040,6 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
             w, h, int(rec.format));
         ++g_vk_dump.written;
     }
-    R.slot = (s + 1) % VkPresentRing::kSlots;
     t_info = *info;
     t_info.waitSemaphoreCount = 1;
     t_done = done;
@@ -11397,7 +11450,8 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_evaluate(VkCommandBuffer cmd, const NVSDK_NG
                       after.empty() && !plan.present_takes);
         vk_barrier(cmd, t.copy.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         t.copy.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        void* copy = &t.copy.ngx;
+        NVSDK_NGX_Resource_VK local_copy = t.copy.ngx;
+        void* copy = &local_copy;
         guard.unlock();
         p->Set(f.color_key, copy);
         const bool moved = rx || ry;
@@ -11652,10 +11706,6 @@ bool d11_route_ready(ID3D11Device* device) {
     g_route_queue.store(g_d11.queue);
     g_route_family.store(g_d11.family);
     g_route_device.store(hd.device);
-    // the builds' uploads under DXVK's own submission-queue lock, as the ReShade route's D3D11 path takes it (DXVK's
-    // submissions: its lock, then the per-queue one inside our detour of vkQueueSubmit - the same order)
-    if (rc == int(NVSDK_NGX_Result_Success))
-        nr::dlssnr::vk_queue_lock([interop] { interop->LockSubmissionQueue(); }, [interop] { interop->ReleaseSubmissionQueue(); });
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = g_d11.family;
@@ -11678,6 +11728,9 @@ bool d11_route_ready(ID3D11Device* device) {
         interop->Release();
         return false;
     }
+    // the builds' uploads under DXVK's own submission-queue lock, as the ReShade route's D3D11 path takes it (DXVK's
+    // submissions: its lock, then the per-queue one inside our detour of vkQueueSubmit - the same order)
+    nr::dlssnr::vk_queue_lock([interop] { interop->LockSubmissionQueue(); }, [interop] { interop->ReleaseSubmissionQueue(); });
     device->AddRef();
     g_d11.device = device;
     g_d11.interop = interop;
@@ -12006,7 +12059,7 @@ bool d11_route_release(const char* why) {
     if (g_vk_is_dxvk) {
         g_vk = VkRoute{};
         g_vk_is_dxvk = false;
-        g_route_device.store(VK_NULL_HANDLE); g_route_queue.store(VK_NULL_HANDLE);
+        g_route_device.store(VK_NULL_HANDLE); g_route_queue.store(VK_NULL_HANDLE); g_route_family.store(~0u);
     }
     log("[nr] D3D11 route: %s", why);
     return true;
@@ -12405,6 +12458,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
                                                   "the upscaler skip such frames, the layers after it run"); }
                 }
             }
+            if (!own && mine) mine->AddRef();
             guard.unlock();
             if (!own) {
                 if (colour.as_resource) p->Set(f.color_key, static_cast<ID3D11Resource*>(mine));
@@ -12415,6 +12469,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
             r = real_d11_evaluate(ctx, h, p, callback);
             if (colour.as_resource) p->Set(f.color_key, colour.res); else p->Set(f.color_key, static_cast<void*>(colour.res));
             if (moved) { p->Set("DLSS.Input.Color.Subrect.Base.X", f.color_x); p->Set("DLSS.Input.Color.Subrect.Base.Y", f.color_y); }
+            if (!own && mine) mine->Release();
         } else {
             skip_before_layers(plan.before, nr_on,
                                copy_fits

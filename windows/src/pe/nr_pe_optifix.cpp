@@ -274,6 +274,7 @@ int finished_picture_084(const Module& m) {
     std::memcpy(jump + 6, &to, 8);
     jump[14] = jump[15] = 0x90;
     if (!write_code(patch, jump, sizeof(jump))) {
+        VirtualFree(code, 0, MEM_RELEASE);
         log("[nr] OptiScaler fix (finished picture): VirtualProtect failed (%lu)", GetLastError());
         return 1;
     }
@@ -375,6 +376,7 @@ int finished_picture_0891(const Module& m) {
     std::memcpy(jump + 6, &to, 8);
     std::memset(jump + 14, 0x90, kCopied - 14);
     if (!write_code(patch, jump, sizeof(jump))) {
+        VirtualFree(code, 0, MEM_RELEASE);
         log("[nr] OptiScaler fix (finished picture): VirtualProtect failed (%lu)", GetLastError());
         return 1;
     }
@@ -485,7 +487,12 @@ void fix_window_sized_swapchain(const Module& m) {
     DWORD old = 0;
     VirtualProtect(code, sizeof(stub), PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), code, sizeof(stub));
-    if (!write_code(site + kJbHeight + 2, &r_height, 4) || !write_code(site + kJbWidth + 2, &r_width, 4)) {
+    if (!write_code(site + kJbHeight + 2, &r_height, 4)) {
+        VirtualFree(code, 0, MEM_RELEASE);
+        log("[nr] OptiScaler fix (window-sized swapchain): VirtualProtect failed (%lu)", GetLastError());
+        return;
+    }
+    if (!write_code(site + kJbWidth + 2, &r_width, 4)) {
         log("[nr] OptiScaler fix (window-sized swapchain): VirtualProtect failed (%lu)", GetLastError());
         return;
     }
@@ -613,6 +620,7 @@ void fix_autoexposure_hdr(const Module& m) {
     uint8_t jump[9] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};
     std::memcpy(jump + 1, &to_stub, 4);
     if (!write_code(at, jump, kLen)) {
+        VirtualFree(code, 0, MEM_RELEASE);
         log("[nr] OptiScaler fix (AutoExposure HDR): VirtualProtect failed (%lu)", GetLastError());
         return;
     }
@@ -698,6 +706,10 @@ bool ensure_marks(ID3D12GraphicsCommandList* cmd) {
     if (dev == device) return marks != nullptr;
     // A new device: nothing recorded for the old one can be tracked any more.
     live.clear();
+    for (Held& h : held) delete h.handle;
+    held.clear();
+    serial = 0;
+    next_slot = 0;
     if (marks) { marks->Release(); marks = nullptr; written = nullptr; }
     device = dev;
     D3D12_HEAP_PROPERTIES heap{};
@@ -909,6 +921,7 @@ void fix_float_formats(const Module& m) {
     uint8_t jump[kLen] = {0xE9, 0, 0, 0, 0};
     std::memcpy(jump + 1, &to_stub, 4);
     if (!write_code(at, jump, sizeof(jump))) {
+        VirtualFree(code, 0, MEM_RELEASE);
         log("[nr] OptiScaler fix (float formats): VirtualProtect failed (%lu)", GetLastError());
         return;
     }
@@ -1002,8 +1015,12 @@ void fix_feature_resize(const Module& m) {
     uint8_t jump[11] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
     std::memcpy(jump + 1, &to_stub, 4);
     static const uint8_t nops[] = {0x90, 0x90}, jmp[] = {0xEB};
-    if (!write_code(at, jump, sizeof(jump)) || !write_code(hit + width_at, nops, sizeof(nops)) ||
-        !write_code(hit + width_at + 6, jmp, sizeof(jmp))) {
+    if (!write_code(at, jump, sizeof(jump))) {
+        VirtualFree(code, 0, MEM_RELEASE);
+        log("[nr] OptiScaler fix (size change): VirtualProtect failed (%lu)", GetLastError());
+        return;
+    }
+    if (!write_code(hit + width_at, nops, sizeof(nops)) || !write_code(hit + width_at + 6, jmp, sizeof(jmp))) {
         log("[nr] OptiScaler fix (size change): VirtualProtect failed (%lu)", GetLastError());
         return;
     }
@@ -1121,6 +1138,7 @@ public:
         return on;
     }
     void begin(void* cmd, void* queue) {
+        std::lock_guard<std::mutex> guard(mutex_);
         list_ = static_cast<ID3D12GraphicsCommandList*>(cmd);
         if (!list_ || !ready(queue)) { list_ = nullptr; return; }
         const uint32_t s = slot_ % kRing;
@@ -1128,6 +1146,7 @@ public:
         list_->EndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, 2 * s);
     }
     void end() {
+        std::lock_guard<std::mutex> guard(mutex_);
         if (!list_) return;
         const uint32_t s = slot_ % kRing;
         list_->EndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, 2 * s + 1);
@@ -1183,6 +1202,7 @@ private:
             count_ = 0;
         }
     }
+    std::mutex mutex_;
     ID3D12GraphicsCommandList* list_ = nullptr;
     ID3D12QueryHeap* heap_ = nullptr;
     ID3D12Resource* readback_ = nullptr;

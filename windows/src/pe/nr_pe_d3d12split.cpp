@@ -582,7 +582,10 @@ ULONG STDMETHODCALLTYPE hk_Release(List* self) {
         if (!g_booked.load(std::memory_order_acquire)) return left;
         std::lock_guard<std::recursive_mutex> guard(g_mutex);
         auto it = g_recordings.find(reinterpret_cast<ID3D12CommandList*>(self));
-        if (it != g_recordings.end() && it->second) it->second->seal();
+        if (it != g_recordings.end()) {
+            if (it->second) it->second->seal();
+            g_recordings.erase(it);
+        }
     }
     return left;
 }
@@ -994,8 +997,8 @@ void apply(const ListState& s, List* c) {
         reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, FLOAT, FLOAT)>(fn(kOMSetDepthBounds))(
             c, s.depth_bounds[0], s.depth_bounds[1]);
     if (s.samples_set && slots > kSetSamplePositions) {
-        auto samples = s.samples;
-        reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, UINT, UINT, D3D12_SAMPLE_POSITION*)>(fn(kSetSamplePositions))(
+        const auto& samples = s.samples;
+        reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, UINT, UINT, const D3D12_SAMPLE_POSITION*)>(fn(kSetSamplePositions))(
             c, s.sample_count, s.sample_pixels, samples.empty() ? nullptr : samples.data());
     }
     if (s.view_instance_set && slots > kSetViewInstanceMask)
@@ -1088,12 +1091,11 @@ void stamp_bookings_locked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
         }
         ID3D12Fence* fence = f->fence;
         fence->AddRef();
+        std::shared_ptr<ID3D12Fence> holder(fence, [](ID3D12Fence* p) { if (p) p->Release(); });
         const uint64_t value = f->value;
-        it->second->submitted([fence, value] {
-            const uint64_t v = fence->GetCompletedValue();
-            const bool done = v != UINT64_MAX && v >= value;
-            if (done) fence->Release();   // the wait owns one reference while it is pending
-            return done;
+        it->second->submitted([holder, value] {
+            const uint64_t v = holder->GetCompletedValue();
+            return v == UINT64_MAX || v >= value;
         });
     }
 }
@@ -1171,6 +1173,8 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
     if (const auto begin_fn = g_split_begin.load(std::memory_order_acquire)) begin_fn();
     std::vector<ID3D12CommandList*> batch;
     std::vector<Cont*> ran;
+    batch.reserve(n + segments);
+    ran.reserve(segments > work.size() ? segments : work.size());
     size_t next = 0;
     for (UINT i = 0; i < n; ++i) {
         batch.push_back(lists[i]);
@@ -1208,12 +1212,11 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
             }
             ID3D12Fence* fence = f->fence;
             fence->AddRef();
+            std::shared_ptr<ID3D12Fence> holder(fence, [](ID3D12Fence* p) { if (p) p->Release(); });
             const uint64_t value = f->value;
-            it->second->submitted([fence, value] {
-                const uint64_t v = fence->GetCompletedValue();
-                const bool done = v != UINT64_MAX && v >= value;
-                if (done) fence->Release();
-                return done;
+            it->second->submitted([holder, value] {
+                const uint64_t v = holder->GetCompletedValue();
+                return v == UINT64_MAX || v >= value;
             });
         }
     }
@@ -1381,7 +1384,7 @@ bool patch_list_class(List* list, std::string* why) {
     VirtualProtect(stubs, kStubSize * kMaxSlots, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), stubs, kStubSize * kMaxSlots);
     // Published before the vtable points at anything that looks it up.
-    if (!register_vtable(vt, cls)) { *why = "too many command list vtables"; return false; }
+    if (!register_vtable(vt, cls)) { VirtualFree(stubs, 0, MEM_RELEASE); delete cls; *why = "too many command list vtables"; return false; }
     g_classes[n] = cls;
     g_class_count.store(n + 1, std::memory_order_release);
     if (!hook_vtable(vt, cls, why)) return false;
@@ -1427,12 +1430,13 @@ bool patch_device_class(ID3D12Device* device, std::string* why) {
     const int n = g_device_count.load();
     for (int i = 0; i < n; ++i) if (g_device_classes[i].vtable == vt) return true;
     if (n >= 8) { *why = "too many device classes"; return false; }
-    g_device_classes[n] = {vt, vt[kDeviceCreateCommandList]};
-    g_device_count.store(n + 1, std::memory_order_release);
+    void* orig = vt[kDeviceCreateCommandList];
     if (!write_vtable(vt, kDeviceCreateCommandList, reinterpret_cast<void*>(&hk_CreateCommandList))) {
         *why = "the device vtable could not be written";
         return false;
     }
+    g_device_classes[n] = {vt, orig};
+    g_device_count.store(n + 1, std::memory_order_release);
     log("[nr] bridge: device class %p hooked (command lists made from now on are followed from the start)",
         static_cast<void*>(vt));
     return true;
@@ -1453,11 +1457,14 @@ bool patch_queue_classes(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, std
     bool ok = true;
     if (!known && n >= 8) { ok = false; *why = "too many command queue classes"; }
     else if (!known) {
-        g_queue_classes[n] = {vt, vt[kQueueExecute]};
-        g_queue_count.store(n + 1, std::memory_order_release);
+        void* orig = vt[kQueueExecute];
         ok = write_vtable(vt, kQueueExecute, reinterpret_cast<void*>(&hk_Execute));
         if (!ok) *why = "the command queue vtable could not be written";
-        else log("[nr] bridge: command queue class %p hooked", static_cast<void*>(vt));
+        else {
+            g_queue_classes[n] = {vt, orig};
+            g_queue_count.store(n + 1, std::memory_order_release);
+            log("[nr] bridge: command queue class %p hooked", static_cast<void*>(vt));
+        }
     }
     q->Release();
     return ok;

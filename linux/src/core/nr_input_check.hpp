@@ -175,7 +175,7 @@ struct Plane {
     }
 };
 
-inline double percentile(std::vector<float> s, double q) {
+inline double percentile(std::vector<float>& s, double q) {
     if (s.empty()) return NAN;
     const size_t k = std::min(s.size() - 1, size_t(q * double(s.size() - 1) + 0.5));
     std::nth_element(s.begin(), s.begin() + long(k), s.end());

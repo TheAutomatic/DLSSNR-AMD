@@ -51,8 +51,8 @@ struct Adapter {
 };
 std::mutex g_device_mutex;
 std::vector<Adapter> g_adapters;
-uint64_t g_submits{};
-uint64_t g_begins{};
+std::atomic<uint64_t> g_submits{0};
+std::atomic<uint64_t> g_begins{0};
 // A recorded job older than this many recordings is not run: the runtime recycles its per-recording
 // views and descriptor sets after 66 recordings and a released feature's history after 64.
 constexpr uint64_t kStaleAfter = 48;
@@ -848,7 +848,15 @@ bool Device::submit_keyed(Job* job, uint64_t generation, const std::vector<const
     {
         std::lock_guard<std::mutex> guard(jobs_mutex_);
         if (r != VK_SUCCESS) {
-            drop_locked(job, calls);
+            if (abandoned) {
+                if (job->dropped) calls.push_back(std::move(job->dropped));
+                job->dropped = nullptr;
+                job->owner = nullptr;
+                job->state = Job::Submitted;
+                job->submitted = ++g_submits;
+            } else {
+                drop_locked(job, calls);
+            }
             static bool said = false;
             if (!said) { said = true; log("[nr] bridge: keyed-mutex vkQueueSubmit failed (%d)", int(r)); }
             if (r == VK_ERROR_DEVICE_LOST && !lost_) { lost_ = true; log("[nr] bridge: our Vulkan device was lost"); }
@@ -1165,13 +1173,14 @@ bool Device::submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wa
     {
         std::lock_guard<std::mutex> guard(jobs_mutex_);
         if (!job || job->gen != generation || job->state != Job::Ready) return false;
-        if (lost_ || g_begins - job->serial > kStaleAfter) {
+        const uint64_t begins = g_begins.load(std::memory_order_relaxed);
+        if (lost_ || begins - job->serial > kStaleAfter) {
             // Recorded too long ago: what the runtime recorded it against may have been recycled since.
             static bool said = false;
             if (!lost_ && !said) {
                 said = true;
                 log("[nr] bridge: a frame recorded %llu recordings ago was not run (its command list ran late)",
-                    static_cast<unsigned long long>(g_begins - job->serial));
+                    static_cast<unsigned long long>(begins - job->serial));
             }
             drop_locked(job, calls);
         } else {
@@ -1211,7 +1220,15 @@ bool Device::submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wa
     {
         std::lock_guard<std::mutex> guard(jobs_mutex_);
         if (r != VK_SUCCESS) {
-            drop_locked(job, calls);
+            if (abandoned) {
+                if (job->dropped) calls.push_back(std::move(job->dropped));
+                job->dropped = nullptr;
+                job->owner = nullptr;
+                job->state = Job::Submitted;
+                job->submitted = ++g_submits;
+            } else {
+                drop_locked(job, calls);
+            }
             static bool said = false;
             if (!said) { said = true; log("[nr] bridge: vkQueueSubmit failed (%d)", int(r)); }
             if (r == VK_ERROR_DEVICE_LOST && !lost_) { lost_ = true; log("[nr] bridge: our Vulkan device was lost"); }
@@ -1238,7 +1255,7 @@ VkResult Device::submit_parts_locked(Job* job, const VkSubmitInfo& last, bool* a
         VkSubmitInfo si = end ? last : VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1; si.pCommandBuffers = &job->more[i];
         r = VK_ERROR_UNKNOWN;
-        for (int attempt = 0; attempt < 2 && r != VK_SUCCESS; ++attempt)
+        for (int attempt = 0; attempt < 2 && r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST; ++attempt)
             r = test_fault("present_part") ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                                            : vkQueueSubmit(queue_, 1, &si, end ? job->fence : VK_NULL_HANDLE);
     }
@@ -1379,7 +1396,7 @@ bool Device::hand_over_passed(uint64_t mark) {
 }
 
 bool Device::run_between(ID3D12CommandQueue* queue, Job* job, uint64_t generation) {
-    std::lock_guard<std::mutex> guard(sync_mutex_);
+    std::unique_lock<std::mutex> guard(sync_mutex_);
     if (!hand_over_queue_) bind_hand_over_locked(queue);
     if (queue != hand_over_queue_) {
         // Frames moved to another queue (PBZ: a Present layer first, on the swap chain's queue, then a layer at the
@@ -1392,6 +1409,7 @@ bool Device::run_between(ID3D12CommandQueue* queue, Job* job, uint64_t generatio
         if (moving_count_ < kMoveAfter) {
             static bool said = false;
             if (!said) { said = true; log("[nr] bridge: a frame on a second D3D12 queue passes through (one queue carries the network)"); }
+            guard.unlock();
             discard(job, generation);
             return false;
         }
@@ -1401,13 +1419,14 @@ bool Device::run_between(ID3D12CommandQueue* queue, Job* job, uint64_t generatio
         moving_count_ = 0;
     }
     Timeline* t = timeline_d3d12(queue);
-    if (!t) { discard(job, generation); return false; }
+    if (!t) { guard.unlock(); discard(job, generation); return false; }
     auto* fence = static_cast<ID3D12Fence*>(t->fence);
     const uint64_t ready = t->value + 1, done = t->value + 2;
     HRESULT hr = queue->Signal(fence, ready);
     if (FAILED(hr)) {
         log("[nr] bridge: the D3D12 queue refused a signal (0x%08lX)", (unsigned long)hr);
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) lost("the game's D3D12 device was removed");
+        guard.unlock();
         discard(job, generation);
         return false;
     }
@@ -1416,7 +1435,10 @@ bool Device::run_between(ID3D12CommandQueue* queue, Job* job, uint64_t generatio
     if (tr) log("[nr] trace b%d: hand-over on queue %p: signal %llu given, the network's submission next", tr,
                 static_cast<void*>(queue), static_cast<unsigned long long>(ready));
     if (!buried_.empty()) sweep_buried_locked();
-    const bool ok = submit(job, generation, t->semaphore, ready, t->semaphore, done);
+    const VkSemaphore sem = t->semaphore;
+    guard.unlock();
+    const bool ok = submit(job, generation, sem, ready, sem, done);
+    guard.lock();
     if (tr) log("[nr] trace b%d: the network %s; the queue's wait for %llu next", tr, ok ? "submitted" : "NOT submitted",
                 static_cast<unsigned long long>(done));
     if (!ok) {
@@ -1438,23 +1460,25 @@ bool Device::run_between(ID3D12CommandQueue* queue, Job* job, uint64_t generatio
 }
 
 bool Device::run_between(ID3D11DeviceContext* context, Job* job, uint64_t generation) {
-    std::lock_guard<std::mutex> guard(sync_mutex_);
+    std::unique_lock<std::mutex> guard(sync_mutex_);
     ID3D11DeviceContext4* c4 = nullptr;
-    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&c4))) || !c4) { discard(job, generation); return false; }
+    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&c4))) || !c4) { guard.unlock(); discard(job, generation); return false; }
     if (!hand_over_queue_) bind_hand_over_locked(context);
     if (context != hand_over_queue_) {
         c4->Release();
+        guard.unlock();
         discard(job, generation);
         return false;
     }
     Timeline* t = timeline_d3d11(context);
-    if (!t) { c4->Release(); discard(job, generation); return false; }
+    if (!t) { c4->Release(); guard.unlock(); discard(job, generation); return false; }
     auto* fence = static_cast<ID3D11Fence*>(t->fence);
     const uint64_t ready = t->value + 1, done = t->value + 2;
     HRESULT hr = c4->Signal(fence, ready);
     if (FAILED(hr)) {
         log("[nr] bridge: the D3D11 context refused a signal (0x%08lX)", (unsigned long)hr);
         c4->Release();
+        guard.unlock();
         discard(job, generation);
         return false;
     }
@@ -1462,7 +1486,10 @@ bool Device::run_between(ID3D11DeviceContext* context, Job* job, uint64_t genera
     // The signal has to reach the GPU queue before our queue can see it; D3D11 would otherwise hold it
     // in its batch until the next flush, with our queue waiting on it.
     c4->Flush();
-    const bool ok = submit(job, generation, t->semaphore, ready, t->semaphore, done);
+    const VkSemaphore sem = t->semaphore;
+    guard.unlock();
+    const bool ok = submit(job, generation, sem, ready, sem, done);
+    guard.lock();
     if (!ok && FAILED(hr = c4->Signal(fence, done))) {
         log("[nr] bridge: the D3D11 context refused a signal (0x%08lX)", (unsigned long)hr);
         c4->Release();
