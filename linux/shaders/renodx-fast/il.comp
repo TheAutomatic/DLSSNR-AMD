@@ -66,6 +66,11 @@ layout(set = 0, binding = 30, r32f) uniform image2D DepthCur;
 layout(set = 0, binding = 31) uniform texture2D DepthPrev;
 // last frame's vectors at this size, in pixels (il_mv.comp's ring; flags & 8388608, NR_IL_VPREV)
 layout(set = 0, binding = 36) uniform texture2D MvPrev;
+// anti-ghosting helpers (il_ag.comp, flags & 4096 / 8192): forward depth splat, half-res outline context, JFill confidence
+layout(set = 0, binding = 32) uniform utexture2D Splat;
+layout(set = 0, binding = 33) uniform texture2D CtxNow;
+layout(set = 0, binding = 34) uniform texture2D CtxPrev;
+layout(set = 0, binding = 35) uniform texture2D JConf;
 // the depth pyramid (il_pp.comp, flags & 67108864, research NR_IL_DFILL): levels 1..6, mean nearness x weight, mean weight
 layout(set = 0, binding = 37) uniform texture2D DP1;
 layout(set = 0, binding = 38) uniform texture2D DP2;
@@ -103,6 +108,15 @@ float near_at(uvec2 mt) {   // the game's nearness at motion texel mt (its place
     const float d = texelFetch(DepthIn, ivec2(t), 0).r;
     return (pc.flags & 1024u) != 0u ? d : 1.0 - d;
 }
+ivec2 dcur_px(vec2 p, ivec2 ds) {
+    return clamp(ivec2(p * vec2(ds) / vec2(pc.size)), ivec2(0), ds - 1);
+}
+ivec2 dcur_grid() { return (pc.flags & 32768u) != 0u ? ivec2(pc.size) : imageSize(DepthCur); }
+ivec2 dprev_grid() { return (pc.flags & 32768u) != 0u ? ivec2(pc.size) : textureSize(DepthPrev, 0); }
+layout(set = 0, binding = 48) uniform texture2D ProxyIn;
+vec4 load_proxy(ivec2 c) {
+    return (pc.flags & 134217728u) != 0u ? texelFetch(ProxyIn, c, 0) : imageLoad(Proxy, c);
+}
 vec4 src(uint i, ivec2 c) {
     switch (i) {
         case 0u: return texelFetch(S0, c, 0); case 1u: return texelFetch(S1, c, 0);
@@ -111,19 +125,30 @@ vec4 src(uint i, ivec2 c) {
         case 6u: return texelFetch(S6, c, 0); default: return texelFetch(S7, c, 0);
     }
 }
-vec3 bil(uint i, vec2 p) {   // bilinear at p (texel centres at +0.5), edges clamped
-    const vec2 f = p - 0.5, b0 = floor(f), w = f - b0;
-    const ivec2 i0 = ivec2(b0), hi = ivec2(pc.size) - 1;
-    const vec3 a = src(i, clamp(i0, ivec2(0), hi)).rgb, b = src(i, clamp(i0 + ivec2(1, 0), ivec2(0), hi)).rgb;
-    const vec3 c = src(i, clamp(i0 + ivec2(0, 1), ivec2(0), hi)).rgb, d = src(i, clamp(i0 + ivec2(1, 1), ivec2(0), hi)).rgb;
-    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
-}
-vec3 prevb(vec2 p) {   // last frame's Base, bilinear at p, edges clamped
-    const vec2 f = p - 0.5, b0 = floor(f), w = f - b0;
-    const ivec2 i0 = ivec2(b0), hi = ivec2(pc.size) - 1;
-    const vec3 a = texelFetch(BasePrev, clamp(i0, ivec2(0), hi), 0).rgb, b = texelFetch(BasePrev, clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0).rgb;
-    const vec3 c = texelFetch(BasePrev, clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0).rgb, d = texelFetch(BasePrev, clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0).rgb;
-    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+vec3 bil_pre(uint i, const int cx[4], const int cy[4], const float wx[4], const float wy[4], vec2 t, bool exact0, bool exact1, bool catmull) {
+    if (exact0) return src(i, ivec2(cx[1], cy[1])).rgb;
+    if (exact1) return src(i, ivec2(cx[2], cy[2])).rgb;
+    if (!catmull) {
+        const vec3 a = src(i, ivec2(cx[1], cy[1])).rgb, b = src(i, ivec2(cx[2], cy[1])).rgb;
+        const vec3 c = src(i, ivec2(cx[1], cy[2])).rgb, d = src(i, ivec2(cx[2], cy[2])).rgb;
+        return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+    }
+    vec3 res = vec3(0.0);
+    vec3 lo = vec3(1e9), hi_v = vec3(-1e9);
+    for (int dy = -1; dy <= 2; ++dy) {
+        vec3 row = vec3(0.0);
+        const int y = cy[dy + 1];
+        for (int dx = -1; dx <= 2; ++dx) {
+            const vec3 v = src(i, ivec2(cx[dx + 1], y)).rgb;
+            if ((dx == 0 || dx == 1) && (dy == 0 || dy == 1)) {
+                lo = min(lo, v);
+                hi_v = max(hi_v, v);
+            }
+            row += wx[dx + 1] * v;
+        }
+        res += wy[dy + 1] * row;
+    }
+    return clamp(res, lo, hi_v);
 }
 vec3 ld(uint i, ivec2 p) {
     switch (i) {
@@ -141,6 +166,11 @@ void st(uint i, ivec2 p, vec3 v) {
         case 4u: imageStore(D4, p, o); break; case 5u: imageStore(D5, p, o); break;
         case 6u: imageStore(D6, p, o); break; default: imageStore(D7, p, o); break;
     }
+}
+vec3 to_ycocg(vec3 c) {
+    return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+                0.5 * (c.r - c.b),
+                -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
 }
 vec4 lv(uint l, ivec2 c) {
     switch (l) {
@@ -232,7 +262,7 @@ vec4 lvq(uint l, uint i, vec2 p, float near, int s, bool depthw) {
 // is fully confident, the plain mean (any depth) at stride 4 - so a wide hole is never left at 0 (the dark blotches).
 // Evaluated narrowest first: a stride at full confidence hides everything under it. Then levels 5 .. 1 over it (wl[l - 1]:
 // level l's bilateral weights).
-vec3 pull(uint i, vec2 p, bool bil, float near, const vec4 wl[6]) {
+vec3 pull(uint i, vec2 p, bool bil, float near, const vec4 wl[5]) {
     vec4 t[3]; float c[3]; int k = 0;
     for (int s = 1; s <= 4; s *= 2, ++k) {
         t[k] = lvq(6u, i, p, near, s, bil);
@@ -261,8 +291,9 @@ vec2 grad_v(ivec2 c, vec2 d) {
     return mx * d.x + my * d.y;
 }
 vec2 mvprev(vec2 p) {   // last frame's vector, bilinear at p, edges clamped
-    const vec2 f = p - 0.5, b0 = floor(f), w = f - b0;
-    const ivec2 i0 = ivec2(b0), hi = ivec2(pc.size) - 1;
+    const ivec2 ms = (pc.flags & 32768u) != 0u ? ivec2(pc.size) : textureSize(MvPrev, 0);
+    const vec2 f = p * (vec2(ms) / vec2(pc.size)) - 0.5, b0 = floor(f), w = f - b0;
+    const ivec2 i0 = ivec2(b0), hi = ms - 1;
     const vec2 a = texelFetch(MvPrev, clamp(i0, ivec2(0), hi), 0).xy, b = texelFetch(MvPrev, clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0).xy;
     const vec2 c = texelFetch(MvPrev, clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0).xy, d = texelFetch(MvPrev, clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0).xy;
     return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
@@ -348,7 +379,7 @@ void stable_reduce(uvec2 px,bool live) {
     vec4 j=vec4(0);vec2 st=vec2(0);
     if(live && (loc.y&3u)==0u) {
         ivec2 ip=ivec2(px);vec4 old=ld4(pc.slot,ip);
-        vec3 input_rgb=(pc.flags&268435456u)!=0u?imageLoad(Base,ip).rgb:imageLoad(Proxy,ip).rgb;
+        vec3 input_rgb=(pc.flags&268435456u)!=0u?imageLoad(Base,ip).rgb:load_proxy(ip).rgb;
         vec3 fresh=imageLoad(Answer,ip).rgb-input_rgb;
         float weight=1;
 #if !FILLED_CONFIDENCE
@@ -426,14 +457,19 @@ void stable_reduce(uvec2 px,bool live) {
                 // Both depth maps are initialized. Without a game guide they
                 // contain equal constant nearness, so no uncover is detected.
                 if (true) {
+                    const ivec2 ds = dcur_grid();
+                    const ivec2 dps = dprev_grid();
+                    const vec2 dscale = vec2(ds) / vec2(pc.size);
+                    const vec2 dpscale = vec2(dps) / vec2(pc.size);
                     const ivec2 h2 = ivec2(pc.size) - 1;
                     const vec2 mvs = texelFetch(Motion, ivec2(mt), 0).xy * pc.mscale;
                     for (int k = 0; k < 16; ++k) {
                         const ivec2 pk = min(ivec2(bo) + ivec2(1 + 2 * (k & 3), 1 + 2 * (k >> 2)), h2);
                         const vec2 qk = vec2(pk) + 0.5 + mvs;
                         if (any(lessThan(qk, vec2(0.0))) || any(greaterThanEqual(qk, vec2(pc.size)))) continue;
-                        const float nk = imageLoad(DepthCur, pk).r;
-                        unc += 0.0625 * smoothstep(0.05, 0.2, (texelFetch(DepthPrev, ivec2(qk), 0).r - nk) / max(nk, 1e-7));
+                        const float nk = imageLoad(DepthCur, clamp(ivec2((vec2(pk) + 0.5) * dscale), ivec2(0), ds - 1)).r;
+                        const ivec2 dqk = clamp(ivec2(qk * dpscale), ivec2(0), dps - 1);
+                        unc += 0.0625 * smoothstep(0.05, 0.2, (texelFetch(DepthPrev, dqk, 0).r - nk) / max(nk, 1e-7));
                     }
                     unc = smoothstep(kYoungU0, kYoungU1, unc);
                 }
@@ -478,19 +514,31 @@ void pyr1(uvec2 px, bool live) {
     const bool depth = (pc.flags & 1073741824u) != 0u;
     const uint dw = (pc.size.x + 1u) / 2u;
     const float w = live ? imageLoad(Trust, ip).r : 0.0;
+    const ivec2 ds_pyr = depth ? dcur_grid() : ivec2(1);
     for (uint i = 0u; i < pc.n; ++i) {
         s_pp[li] = live ? vec4(ld(i, ip) * w, w) : vec4(0.0);
-        if (i == 0u && depth) s_dp[li] = live ? vec2(imageLoad(DepthCur, ip).r * w, w) : vec2(0.0);
+        if (i == 0u && depth) s_dp[li] = live ? vec2(imageLoad(DepthCur, dcur_px(vec2(px) + 0.5, ds_pyr)).r * w, w) : vec2(0.0);
         barrier();
         if (lead) {
             vec4 s = vec4(0.0);
             vec2 dn = vec2(0.0);
-            for (uint y = 0u; y < 2u; ++y)
-                for (uint x = 0u; x < 2u; ++x) {
-                    if (any(greaterThanEqual(px + uvec2(x, y), pc.size))) continue;
-                    s += s_pp[li + y * 16u + x];
-                    if (i == 0u && depth) dn += s_dp[li + y * 16u + x];
+            // Keep the same 2x2 addition order and edge mask without nested loops/continue.
+            // After SPIRV-Cross, FXC treats that varying loop exit as making the outer
+            // slot loop divergent and rejects its group barriers (X3663).
+            s += s_pp[li];
+            if (i == 0u && depth) dn += s_dp[li];
+            if (px.x + 1u < pc.size.x) {
+                s += s_pp[li + 1u];
+                if (i == 0u && depth) dn += s_dp[li + 1u];
+            }
+            if (px.y + 1u < pc.size.y) {
+                s += s_pp[li + 16u];
+                if (i == 0u && depth) dn += s_dp[li + 16u];
+                if (px.x + 1u < pc.size.x) {
+                    s += s_pp[li + 17u];
+                    if (i == 0u && depth) dn += s_dp[li + 17u];
                 }
+            }
             const ivec2 d = ip / 2;
             imageStore(L1Out, ivec2(uint(d.x) + i * dw, d.y), s * 0.25);
             if (i == 0u && depth) imageStore(DP1Out, d, vec4(dn * 0.25, 0.0, 0.0));
@@ -512,9 +560,11 @@ void main() {
 }
 void body(uvec2 px) {
     const ivec2 ip = ivec2(px);
-    if (STEP == 3u) { imageStore(Base, ip, imageLoad(Proxy, ip)); return; }   // this frame's Base, before mode 0 reads it around
+    if (STEP == 3u) { imageStore(Base, ip, load_proxy(ip)); return; }   // this frame's Base, before mode 0 reads it around
     if (STEP == 5u) {   // this frame's nearness at this size
-        const uvec2 mt = pc.mbase + min(uvec2((vec2(px) + 0.5) * vec2(pc.mgrid) / vec2(pc.size)), pc.mgrid - 1u);
+        const ivec2 ds = dcur_grid();
+        if (any(greaterThanEqual(ip, ds))) return;
+        const uvec2 mt = pc.mbase + min(uvec2((vec2(px) + 0.5) * vec2(pc.mgrid) / vec2(ds)), pc.mgrid - 1u);
         imageStore(DepthCur, ip, vec4((pc.flags & 131072u) != 0u ? near_at(mt) : 1.0));
         return;
     }
@@ -523,27 +573,32 @@ void body(uvec2 px) {
         // neighbours' (the room around a hole, not what was in front of it); then the slot's input as in mode 0
         const float trust = imageLoad(Trust, ip).r;
         if (trust >= 1.0) return;   // (all used: mode 0's input and increments stand)
+        const bool jfill = (pc.flags & 8192u) != 0u;
+        const float jconf = jfill ? texelFetch(JConf, ip, 0).r : 0.0;
+        const bool need_pyr = !(jfill && jconf >= 0.99);
         const bool bil = (pc.flags & 67108864u) != 0u;
-        vec4 wl[6];
-        if (bil) {
-            const float near = imageLoad(DepthCur, ip).r;
-            for (uint l = 1u; l <= 6u; ++l) wl[l - 1u] = lvw(l, vec2(px) + 0.5, near);
+        vec4 wl[5];
+        const float near_fill = (bil && need_pyr) ? imageLoad(DepthCur, dcur_px(vec2(px) + 0.5, dcur_grid())).r : 0.0;
+        if (bil && need_pyr) {
+            for (uint l = 1u; l <= 5u; ++l) wl[l - 1u] = lvw(l, vec2(px) + 0.5, near_fill);
         }
         const bool keep = (pc.flags & 268435456u) != 0u;
-        vec3 z = keep ? imageLoad(Proxy, ip).rgb : imageLoad(Base, ip).rgb;
+        vec3 z = keep ? load_proxy(ip).rgb : imageLoad(Base, ip).rgb;
         for (uint i = 0u; i < pc.n; ++i) {
             const vec4 old=ld4(i,ip);
-            const vec3 v=mix(pull(i,vec2(px)+0.5,bil,bil ? imageLoad(DepthCur, ip).r : 0.0,wl),old.rgb,trust);
+            const vec3 v_pyr=need_pyr ? pull(i,vec2(px)+0.5,bil,near_fill,wl) : vec3(0.0);
+            const vec3 v_fill=jfill ? mix(v_pyr, src(i, ip).rgb, jconf) : v_pyr;
+            const vec3 v=mix(v_fill,old.rgb,trust);
             st_meta(i,ip,v,old.a);
             if (i < pc.slot) z = post(i, z, z + v);
         }
-        if (keep) imageStore(Base, ip, vec4(clamp(z, 0.0, 1.0), imageLoad(Proxy, ip).a));
+        if (keep) imageStore(Base, ip, vec4(clamp(z, 0.0, 1.0), load_proxy(ip).a));
         else imageStore(Proxy, ip, vec4(clamp(z, 0.0, 1.0), imageLoad(Base, ip).a));
         return;
     }
     if (STEP == 0u) {
         const bool keep = (pc.flags & 268435456u) != 0u;
-        const vec4 b = keep ? imageLoad(Proxy, ip) : imageLoad(Base, ip);
+        const vec4 b = keep ? load_proxy(ip) : imageLoad(Base, ip);
         if ((pc.flags & 2u) != 0u) {
             vec3 h = texelFetch(BasePrev, ip, 0).rgb;
             // (flags & 2048: the slot's network's own output - its input as the passes before made it, plus its increment)
@@ -559,19 +614,24 @@ void body(uvec2 px) {
         }
         vec2 q = vec2(px) + 0.5;
         bool inside = true;
+        float nc_cur = -1.0;
         if ((pc.flags & 1u) != 0u) {
             uvec2 t = pc.mbase + min(uvec2((vec2(px) + 0.5) * vec2(pc.mgrid) / vec2(pc.size)), pc.mgrid - 1u);
             // vector dilation (flags & 256, FSR2/3): the vector of the nearest of the 3 x 3 motion texels, so an object's
             // edge moves with the object, not with what is behind it
             if ((pc.flags & 256u) != 0u) {
-                uvec2 best = t; float bn = near_at(t);
+                const ivec2 ds = dcur_grid();
+                nc_cur = imageLoad(DepthCur, dcur_px(vec2(px) + 0.5, ds)).r;
+                const ivec2 hi_d = ds - 1;
+                uvec2 best = t; float bn = -1.0;
                 for (int y = -1; y <= 1; ++y)
                     for (int x = -1; x <= 1; ++x) {
                         const uvec2 c = uvec2(clamp(ivec2(t) + ivec2(x, y), ivec2(pc.mbase), ivec2(pc.mbase + pc.mgrid) - 1));
-                        const float nn = near_at(c);
+                        const ivec2 cp = clamp(ivec2((vec2(c - pc.mbase) + 0.5) * vec2(ds) / vec2(pc.mgrid)), ivec2(0), hi_d);
+                        const float nn = imageLoad(DepthCur, cp).r;
                         if (nn > bn) { bn = nn; best = c; }
                     }
-                t = best;
+                if ((bn - nc_cur) / max(nc_cur, 1e-7) <= 0.05) t = best;
             }
             q += texelFetch(Motion, ivec2(t), 0).xy * pc.mscale;
             inside = all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(pc.size)));
@@ -583,22 +643,46 @@ void body(uvec2 px) {
         float stay = 0.0, trust = 1.0;
         float t_v = 1.0, t_b = 1.0, t_d = 1.0;   // (each test's own answer, kept in TrustDbg for NR_IL_DEBUG=2)
         vec3 lo = vec3(1e9), hi = vec3(-1e9), pq = vec3(0.0);
+        vec3 ycc_sum = vec3(0.0), ycc_sum2 = vec3(0.0);
         if ((pc.flags & 1u) != 0u) {
             // 3 x 3 means of luma (film grain does not trip it): this frame's, last frame's moved, last frame's in place
             const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
-            float l = 0.0, em = 0.0, es = 0.0;
+            const ivec2 hi_p = ivec2(pc.size) - 1;
+            const vec2 fq = q - 0.5, b0q = floor(fq), wq = fq - b0q;
+            const ivec2 i0q = ivec2(b0q);
+            vec3 p00 = vec3(0.0), p10 = vec3(0.0), p01 = vec3(0.0), p11 = vec3(0.0);
+            float row_l[4];
+            for (int dy = -1; dy <= 2; ++dy) {
+                const int cy = clamp(i0q.y + dy, 0, hi_p.y);
+                float lx_v[4];
+                for (int dx = -1; dx <= 2; ++dx) {
+                    const vec3 rgb = texelFetch(BasePrev, ivec2(clamp(i0q.x + dx, 0, hi_p.x), cy), 0).rgb;
+                    lx_v[dx + 1] = dot(rgb, lw);
+                    if (dy == 0 && dx == 0) p00 = rgb;
+                    else if (dy == 0 && dx == 1) p10 = rgb;
+                    else if (dy == 1 && dx == 0) p01 = rgb;
+                    else if (dy == 1 && dx == 1) p11 = rgb;
+                }
+                row_l[dy + 1] = (1.0 - wq.x) * lx_v[0] + lx_v[1] + lx_v[2] + wq.x * lx_v[3];
+            }
+            const float em_sum = (1.0 - wq.y) * row_l[0] + row_l[1] + row_l[2] + wq.y * row_l[3];
+            pq = mix(mix(p00, p10, wq.x), mix(p01, p11, wq.x), wq.y);
+            float l = 0.0, es = 0.0;
             for (int y = -1; y <= 1; ++y)
                 for (int x = -1; x <= 1; ++x) {
-                    const ivec2 c = clamp(ip + ivec2(x, y), ivec2(0), ivec2(pc.size) - 1);
-                    const vec3 cb = keep ? imageLoad(Proxy, c).rgb : imageLoad(Base, c).rgb, pm = prevb(q + vec2(x, y));
+                    const ivec2 c = clamp(ip + ivec2(x, y), ivec2(0), hi_p);
+                    const vec3 cb = keep ? load_proxy(c).rgb : imageLoad(Base, c).rgb;
                     l += dot(cb, lw);
-                    em += dot(pm, lw);
                     es += dot(texelFetch(BasePrev, c, 0).rgb, lw);
                     lo = min(lo, cb); hi = max(hi, cb);   // (the box test's range)
-                    if (x == 0 && y == 0) pq = pm;
+                    const vec3 ycc = to_ycocg(cb);
+                    ycc_sum += ycc;
+                    ycc_sum2 += ycc * ycc;
                 }
-            em = abs(l - em) / 9.0; es = abs(l - es) / 9.0;
-            stay = smoothstep(0.0, 0.03, em - es);
+            const float em = abs(l - em_sum) / 9.0;
+            es = abs(l - es) / 9.0;
+            const float lgrad = max(hi.r - lo.r, max(hi.g - lo.g, hi.b - lo.b));
+            stay = smoothstep(0.01, 0.04, em - es) * smoothstep(0.04, 0.10, lgrad) * (1.0 - smoothstep(0.008, 0.022, es));
             if (stay > 0.0) inside = true;
             // Neither fits (the vectors are wrong here: object edges, hair, disocclusion): the moved increments belong
             // to what was here, not to this - not used (flags & 4); after the network this slot's own takes their place.
@@ -648,26 +732,73 @@ void body(uvec2 px) {
         if ((pc.flags & 129u) == 129u) {
             // (where they stay in place - a HUD - last frame's picture in place is where they come from)
             const vec3 pv = mix(pq, texelFetch(BasePrev, ip, 0).rgb, stay), o = max(pv - hi, lo - pv);
-            t_b = 1.0 - smoothstep(pc.k0, pc.k1, max(o.r, max(o.g, o.b)));
+            const float lspan = max(hi.r - lo.r, max(hi.g - lo.g, hi.b - lo.b));
+            const float k_adapt = 0.035 * smoothstep(0.06, 0.30, lspan);
+            t_b = 1.0 - smoothstep(pc.k0 + k_adapt, pc.k1 + k_adapt * 1.5, max(o.r, max(o.g, o.b)));
+            const vec3 mu = ycc_sum * (1.0 / 9.0);
+            const vec3 var = max(ycc_sum2 * (1.0 / 9.0) - mu * mu, vec3(0.0));
+            const vec3 sd = sqrt(var);
+            const vec3 pv_ycc = to_ycocg(pv);
+            const vec3 dev = abs(pv_ycc - mu);
+            const float ey = max(dev.x - 1.50 * sd.x, 0.0);
+            const float ec = max(max(dev.y - 1.40 * sd.y, dev.z - 1.40 * sd.z), 0.0);
+            const float t_ycc_y = 1.0 - smoothstep(pc.k0 + 0.025 + k_adapt, pc.k1 + 0.05 + k_adapt * 1.5, ey);
+            const float t_ycc_c = 1.0 - smoothstep(pc.k0 * 0.70 + 0.008, pc.k1 * 0.70 + 0.024, ec);
+            t_b = min(t_b, min(t_ycc_y, t_ycc_c));
             trust = min(trust, t_b);
         }
         // Disocclusion by depth (flags & 512, FSR2/3): last frame, where this pixel's content comes from, something nearer
         // stood (the nearest of the 2 x 2 there) - what comes out from behind it now; the increments there were its.
         if ((pc.flags & 512u) != 0u && (pc.flags & 1u) != 0u && inside) {
-            const ivec2 b0 = ivec2(floor(q - 0.5)), hi = ivec2(pc.size) - 1;
+            const ivec2 dps = dprev_grid();
+            const vec2 qd = q * (vec2(dps) / vec2(pc.size));
+            const ivec2 b0 = ivec2(floor(qd - 0.5)), hi = dps - 1;
             float np = 0.0;
             for (int y = 0; y <= 1; ++y)
                 for (int x = 0; x <= 1; ++x) np = max(np, texelFetch(DepthPrev, clamp(b0 + ivec2(x, y), ivec2(0), hi), 0).r);
-            const float nc = imageLoad(DepthCur, ip).r, r = (np - nc) / max(nc, 1e-7);
+            if (nc_cur < 0.0) nc_cur = imageLoad(DepthCur, dcur_px(vec2(px) + 0.5, dcur_grid())).r;
+            const float r = (np - nc_cur) / max(nc_cur, 1e-7);
             raw_depth=1.0-smoothstep(0.05,0.2,r);
             t_d = mix(1.0 - smoothstep(0.05, 0.2, r), 1.0, stay);
+            trust = min(trust, t_d);
+        }
+        if ((pc.flags & 4096u) != 0u && (pc.flags & 1u) != 0u && inside) {
+            const ivec2 ds = dcur_grid();
+            if (nc_cur < 0.0) nc_cur = imageLoad(DepthCur, dcur_px(vec2(px) + 0.5, ds)).r;
+            const float nc = nc_cur;
+            const ivec2 hi_s = ivec2(pc.size) - 1;
+            const ivec2 d_ip = dcur_px(vec2(px) + 0.5, ds);
+            const ivec2 d_hi = ds - 1;
+            float clo = 1e30, chi = -1e30;
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x) {
+                    const float dn = imageLoad(DepthCur, clamp(d_ip + ivec2(x, y), ivec2(0), d_hi)).r;
+                    clo = min(clo, dn); chi = max(chi, dn);
+                }
+            const ivec2 iq = clamp(ivec2(floor(q)), ivec2(0), hi_s);
+            const ivec2 b0_s = ivec2(floor(q - 0.5));
+            float win = 0.0;
+            for (int sy = 0; sy <= 1; ++sy)
+                for (int sx = 0; sx <= 1; ++sx)
+                    win = max(win, uintBitsToFloat(texelFetch(Splat, clamp(b0_s + ivec2(sx, sy), ivec2(0), hi_s), 0).r));
+            const float tol = 0.01 * nc + 0.15 * (chi - clo);
+            const float t_splat = 1.0 - clamp((win - nc - tol) / max(tol, 1e-9), 0.0, 1.0);
+            float wc = 1.0;
+            if ((pc.flags & 16384u) != 0u) {
+                const ivec2 hhi = (ivec2(pc.size) + 1) / 2 - 1;
+                const float ctx_now = floor(texelFetch(CtxNow, clamp(ip / 2, ivec2(0), hhi), 0).r * 255.0 + 0.5);
+                const float ctx_prev = floor(texelFetch(CtxPrev, clamp(iq / 2, ivec2(0), hhi), 0).r * 255.0 + 0.5);
+                const float dcl = ctx_now - ctx_prev;
+                wc = dcl <= 1.0 ? 1.0 : dcl <= 2.0 ? (t_splat > 0.95 && t_b > 0.9 ? 0.45 : 0.15) : 0.05;
+            }
+            t_d = min(t_d, mix(min(t_splat, wc), 1.0, stay));
             trust = min(trust, t_d);
         }
         // Content coming in from outside the picture (flags & 33554432, research NR_IL_EDGE): nothing was moved here (the
         // increments are 0) - marked not used, so the fill continues the neighbours' into the strip instead of leaving
         // it with this frame's slot alone (a bright band along the edge the camera turns or shakes towards)
         if ((pc.flags & 33554433u) == 33554433u && !inside) trust = 0.0;
-        if ((pc.flags & 652u) != 0u) imageStore(Trust, ip, vec4(trust));
+        if ((pc.flags & (652u | 4096u)) != 0u) imageStore(Trust, ip, vec4(trust));
         if ((pc.flags & 2097152u) != 0u) imageStore(TrustDbg, ip, vec4(trust, t_v, t_b, t_d));
         vec3 z = b.rgb;
         vec3 cached=!inside?vec3(0):(pc.flags&1u)!=0u?bil_meta(pc.slot,q):src(pc.slot,ip).rgb;
@@ -679,9 +810,37 @@ void body(uvec2 px) {
             if((pc.flags&512u)!=0u && raw_depth<.5)age=0;
         }
         if((pc.flags&2u)!=0u && !raw_inside)age=0;
+        const bool do_bil = inside && (pc.flags & 1u) != 0u;
+        vec2 b_t = vec2(0.0);
+        bool b_exact0 = false, b_exact1 = false;
+        int b_cx[4], b_cy[4];
+        float b_wx[4], b_wy[4];
+        const bool b_catmull = (pc.flags & 8192u) != 0u;
+        if (do_bil) {
+            const vec2 bf = q - 0.5, bb0 = floor(bf);
+            b_t = bf - bb0;
+            const ivec2 b_i0 = ivec2(bb0), bhi = ivec2(pc.size) - 1;
+            b_exact0 = all(lessThan(abs(b_t), vec2(1e-3)));
+            b_exact1 = all(greaterThan(b_t, vec2(1.0 - 1e-3)));
+            b_cx[0] = clamp(b_i0.x - 1, 0, bhi.x); b_cx[1] = clamp(b_i0.x, 0, bhi.x);
+            b_cx[2] = clamp(b_i0.x + 1, 0, bhi.x); b_cx[3] = clamp(b_i0.x + 2, 0, bhi.x);
+            b_cy[0] = clamp(b_i0.y - 1, 0, bhi.y); b_cy[1] = clamp(b_i0.y, 0, bhi.y);
+            b_cy[2] = clamp(b_i0.y + 1, 0, bhi.y); b_cy[3] = clamp(b_i0.y + 2, 0, bhi.y);
+            if (b_catmull && !b_exact0 && !b_exact1) {
+                const vec2 t2 = b_t * b_t, t3 = t2 * b_t;
+                b_wx[0] = -0.5 * b_t.x + t2.x - 0.5 * t3.x;
+                b_wx[1] = 1.0 - 2.5 * t2.x + 1.5 * t3.x;
+                b_wx[2] = 0.5 * b_t.x + 2.0 * t2.x - 1.5 * t3.x;
+                b_wx[3] = -0.5 * t2.x + 0.5 * t3.x;
+                b_wy[0] = -0.5 * b_t.y + t2.y - 0.5 * t3.y;
+                b_wy[1] = 1.0 - 2.5 * t2.y + 1.5 * t3.y;
+                b_wy[2] = 0.5 * b_t.y + 2.0 * t2.y - 1.5 * t3.y;
+                b_wy[3] = -0.5 * t2.y + 0.5 * t3.y;
+            }
+        }
         for (uint i = 0u; i < pc.n; ++i) {
             // moved: bilinear at the previous position; off the picture: no increment (the pass starts over there)
-            vec3 v=i==pc.slot?cached:!inside?vec3(0):(pc.flags&1u)!=0u?bil(i,q):src(i,ip).rgb;
+            vec3 v=i==pc.slot?cached:!inside?vec3(0):(pc.flags&1u)!=0u?bil_pre(i,b_cx,b_cy,b_wx,b_wy,b_t,b_exact0,b_exact1,b_catmull):src(i,ip).rgb;
             if(stay>0 && i!=pc.slot)v=mix(v,src(i,ip).rgb,stay);
             st_meta(i,ip,v,i==pc.slot?stay:i==(pc.slot+1u)%pc.n?-(age+1):0);
             if (i < pc.slot) z = post(i, z, z + trust * v);
@@ -690,27 +849,54 @@ void body(uvec2 px) {
         else imageStore(Proxy, ip, vec4(clamp(z, 0.0, 1.0), b.a));
     } else {
         const bool keep = (pc.flags & 268435456u) != 0u;
-        const vec4 a = imageLoad(Answer, ip), zin = keep ? imageLoad(Base, ip) : imageLoad(Proxy, ip),
-                   b = keep ? imageLoad(Proxy, ip) : imageLoad(Base, ip);
+        const vec4 a = imageLoad(Answer, ip), zin = keep ? imageLoad(Base, ip) : load_proxy(ip),
+                   b = keep ? load_proxy(ip) : imageLoad(Base, ip);
         const vec3 fresh = a.rgb - zin.rgb;
         // (flags & 65536: mode 0 wrote Trust this frame - mode 1 runs without the move flags; filled: used as they are)
         float trust = (pc.flags & 65536u) != 0u && (pc.flags & 64u) == 0u ? imageLoad(Trust, ip).r : 1.0;
         // The network as the judge (flags & 32): this slot's own increment, moved here like the others, against what the
         // network makes of this pixel now. Where they disagree, what was moved here no longer belongs here - the network
         // (which sees this frame and its history) has said so - and the other slots' moved increments are not used.
+        float judge_trust = 1.0;
         if ((pc.flags & 32u) != 0u) {
             const vec3 old = ld(pc.slot, ip);
-            const float dl = length(fresh - old), r = dl / (max(length(fresh), length(old)) + 0.004);
-            trust = min(trust, 1.0 - smoothstep(pc.k0, pc.k1, r) * smoothstep(0.006, 0.02, dl));
+            const uvec2 mt = pc.mbase + min(uvec2((vec2(px) + 0.5) * vec2(pc.mgrid) / vec2(pc.size)), pc.mgrid - 1u);
+            const float mv_len = length(texelFetch(Motion, ivec2(mt), 0).xy * pc.mscale);
+            const float mv_gate = smoothstep(0.25, 2.0, mv_len);
+            const float luma = dot(b.rgb, vec3(0.2126, 0.7152, 0.0722));
+            const float luma_gate = smoothstep(0.04, 0.16, luma);
+            const vec3 df = to_ycocg(fresh - old);
+            const float dl = length(vec3(df.x * 0.85, df.y * 1.45, df.z * 1.45));
+            const float r = dl / (max(length(fresh), length(old)) + 0.004);
+            const float j0 = pc.k0 > 0.2 ? pc.k0 : 0.6, j1 = pc.k0 > 0.2 ? pc.k1 : 1.2;
+            const float eff_gate = mv_gate * luma_gate;
+            const float dl_lo = mix(0.030, 0.012, eff_gate);
+            const float dl_hi = mix(0.090, 0.040, eff_gate);
+            const float j_raw = 1.0 - smoothstep(j0, j1, r) * smoothstep(dl_lo, dl_hi, dl);
+            const float j_floor = mix(0.55, 0.15, eff_gate);
+            judge_trust = mix(j_floor, 1.0, j_raw);
+            trust = min(trust, judge_trust);
         }
         float history_lead=0; // fresh store deferred; same RGB, lead metadata only
         vec3 o = b.rgb;float display_age=kMature1;
+        const bool jfill = (pc.flags & 8192u) != 0u && (pc.flags & 64u) != 0u;
+        const float trust0 = jfill ? imageLoad(Trust, ip).r : 1.0;
         for (uint i = 0u; i < pc.n; ++i) {
             const vec4 value=i==pc.slot?vec4(fresh,0):ld4(i,ip);
             vec3 v=value.rgb;
             if(i==(pc.slot+1u)%pc.n)display_age=value.a<-.5?clamp(-value.a-1,0,kMature1):kMature1;
-            // kept: the next frames start clean
-            if (i != pc.slot && trust < 1.0) { v = mix(fresh, v, trust); st(i, ip, v); }
+            if (i != pc.slot) {
+                if (jfill && trust0 < 1.0) {
+                    // Keep STEP 4's joint bilateral + pyramid filled value directly (avoid fresh_fb halo),
+                    // unless NRILJudge explicitly flags a mismatch with this frame's fresh answer.
+                    if (judge_trust < 1.0) {
+                        v = mix(fresh, v, judge_trust);
+                        st_meta(i, ip, v, value.a);
+                    }
+                } else if (trust < 1.0) {
+                    v = mix(fresh, v, trust); st(i, ip, v);
+                }
+            }
             o = post(i, o, o + v);
         }
 #if STABLE_APPLY
@@ -720,7 +906,7 @@ void body(uvec2 px) {
         // (with flags & 2097152, NR_IL_DEBUG=2: each test in its colour - vectors red, box green, depth blue; flags & 4194304,
         // NR_IL_DEBUG=3: the game's nearness as IL reads it, log scale, and last frame's at the moved place in red)
         if ((pc.flags & 4194304u) != 0u) {
-            const float n = imageLoad(DepthCur, ip).r;
+            const float n = imageLoad(DepthCur, dcur_px(vec2(px) + 0.5, dcur_grid())).r;
             o = vec3(clamp(1.0 + log2(max(n, 1e-6)) / 12.0, 0.0, 1.0));
         } else if ((pc.flags & 2097152u) != 0u) {
             const vec4 t = imageLoad(TrustDbg, ip);

@@ -281,6 +281,8 @@ VkFormat vk_of(w2::Fmt f, VkFormat frame) {
         case w2::Fmt::kF32: return VK_FORMAT_R32G32B32A32_SFLOAT;
         case w2::Fmt::kRG16F: return VK_FORMAT_R16G16_SFLOAT;
         case w2::Fmt::kR16F: return VK_FORMAT_R16_SFLOAT;
+        case w2::Fmt::kR32U: return VK_FORMAT_R32_UINT;
+        case w2::Fmt::kR8: return VK_FORMAT_R8_UNORM;
     }
     return frame;
 }

@@ -1,0 +1,209 @@
+#version 460
+// Passes (fast) Interleaved, anti-ghosting helpers (mode 0..3):
+//   mode 0: clear Splat
+//   mode 1: forward depth splat (this frame's nearness along guarded MV into previous frame's grid)
+//   mode 2: half-res outline context (8-dir depth rings 2..64 px at 720p, class 0..6)
+//   mode 3: joint color + depth + distance fill (JFill) from trusted neighbors into il_inc[o] + JConf
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(constant_id = 0) const uint kMode = 0xFFFFu;
+#define MODE (kMode != 0xFFFFu ? kMode : pc.mode)
+
+layout(set = 0, binding = 0, r32ui) uniform uimage2D Splat;
+layout(set = 0, binding = 1) uniform texture2D Motion;
+layout(set = 0, binding = 2) uniform texture2D DepthCur;
+layout(set = 0, binding = 3, r8) uniform writeonly image2D CtxOut;
+layout(set = 0, binding = 4) uniform texture2D Proxy;
+layout(set = 0, binding = 5) uniform texture2D Trust;
+layout(set = 0, binding = 6) uniform texture2D S0;
+layout(set = 0, binding = 7) uniform texture2D S1;
+layout(set = 0, binding = 8) uniform texture2D S2;
+layout(set = 0, binding = 9) uniform texture2D S3;
+layout(set = 0, binding = 10) uniform texture2D S4;
+layout(set = 0, binding = 11) uniform texture2D S5;
+layout(set = 0, binding = 12) uniform texture2D S6;
+layout(set = 0, binding = 13) uniform texture2D S7;
+layout(set = 0, binding = 14, rgba16f) uniform writeonly image2D D0;
+layout(set = 0, binding = 15, rgba16f) uniform writeonly image2D D1;
+layout(set = 0, binding = 16, rgba16f) uniform writeonly image2D D2;
+layout(set = 0, binding = 17, rgba16f) uniform writeonly image2D D3;
+layout(set = 0, binding = 18, rgba16f) uniform writeonly image2D D4;
+layout(set = 0, binding = 19, rgba16f) uniform writeonly image2D D5;
+layout(set = 0, binding = 20, rgba16f) uniform writeonly image2D D6;
+layout(set = 0, binding = 21, rgba16f) uniform writeonly image2D D7;
+layout(set = 0, binding = 22, r16f) uniform writeonly image2D JConf;
+
+layout(push_constant) uniform Push {
+    uvec2 size, mbase, mgrid;
+    vec2 mscale;
+    uint mode, n, flags, pad0;
+} pc;
+
+shared uint s_any_low;
+
+vec3 src(uint i, ivec2 c) {
+    switch (i) {
+        case 0u: return texelFetch(S0, c, 0).rgb; case 1u: return texelFetch(S1, c, 0).rgb;
+        case 2u: return texelFetch(S2, c, 0).rgb; case 3u: return texelFetch(S3, c, 0).rgb;
+        case 4u: return texelFetch(S4, c, 0).rgb; case 5u: return texelFetch(S5, c, 0).rgb;
+        case 6u: return texelFetch(S6, c, 0).rgb; default: return texelFetch(S7, c, 0).rgb;
+    }
+}
+
+void st(uint i, ivec2 p, vec3 v) {
+    const vec4 o = vec4(v, 0.0);
+    switch (i) {
+        case 0u: imageStore(D0, p, o); break; case 1u: imageStore(D1, p, o); break;
+        case 2u: imageStore(D2, p, o); break; case 3u: imageStore(D3, p, o); break;
+        case 4u: imageStore(D4, p, o); break; case 5u: imageStore(D5, p, o); break;
+        case 6u: imageStore(D6, p, o); break; default: imageStore(D7, p, o); break;
+    }
+}
+
+ivec2 dcur_px(vec2 p, ivec2 ds) {
+    return clamp(ivec2(p * vec2(ds) / vec2(pc.size)), ivec2(0), ds - 1);
+}
+ivec2 dcur_grid() { return (pc.flags & 32768u) != 0u ? ivec2(pc.size) : textureSize(DepthCur, 0); }
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (MODE == 0u) {
+        if (any(greaterThanEqual(px, pc.size))) return;
+        imageStore(Splat, ivec2(px), uvec4(0u));
+        return;
+    }
+    if (MODE == 1u) {
+        if (any(greaterThanEqual(px, pc.size))) return;
+        const ivec2 ds = dcur_grid();
+        const float nc = texelFetch(DepthCur, dcur_px(vec2(px) + 0.5, ds), 0).r;
+        uvec2 t = pc.mbase + min(uvec2((vec2(px) + 0.5) * vec2(pc.mgrid) / vec2(pc.size)), pc.mgrid - 1u);
+        if ((pc.flags & 256u) != 0u) {
+            const ivec2 hi_d = ds - 1;
+            uvec2 best = t; float bn = -1.0;
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x) {
+                    const uvec2 c = uvec2(clamp(ivec2(t) + ivec2(x, y), ivec2(pc.mbase), ivec2(pc.mbase + pc.mgrid) - 1));
+                    const ivec2 cp = clamp(ivec2((vec2(c - pc.mbase) + 0.5) * vec2(ds) / vec2(pc.mgrid)), ivec2(0), hi_d);
+                    const float nn = texelFetch(DepthCur, cp, 0).r;
+                    if (nn > bn) { bn = nn; best = c; }
+                }
+            // Foreground depth dilation: always take the nearest texel's MV so moving silhouettes
+            // project foreground depth into the disoccluded background region.
+            t = best;
+        }
+        const vec2 v = texelFetch(Motion, ivec2(t), 0).xy * pc.mscale;
+        const vec2 q = vec2(px) + 0.5 + v;
+        if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(pc.size)))) {
+            const uint zb = floatBitsToUint(max(nc, 0.0));
+            if (dot(v, v) > 1.0) {
+                const ivec2 hi_s = ivec2(pc.size) - 1;
+                const ivec2 b0 = ivec2(floor(q - 0.5));
+                for (int sy = 0; sy <= 1; ++sy)
+                    for (int sx = 0; sx <= 1; ++sx)
+                        imageAtomicMax(Splat, clamp(b0 + ivec2(sx, sy), ivec2(0), hi_s), zb);
+            } else {
+                imageAtomicMax(Splat, ivec2(floor(q)), zb);
+            }
+        }
+        return;
+    }
+    if (MODE == 2u) {
+        const uvec2 hsize = (pc.size + 1u) / 2u;
+        if (any(greaterThanEqual(px, hsize))) return;
+        const ivec2 base_p = ivec2(px * 2u);
+        const ivec2 ds = dcur_grid();
+        const ivec2 hi_d = ds - 1;
+        for (int dy = 0; dy < 2; ++dy)
+            for (int dx = 0; dx < 2; ++dx) {
+                const ivec2 sp = base_p + ivec2(dx, dy);
+                if (sp.x < int(pc.size.x) && sp.y < int(pc.size.y))
+                    imageStore(Splat, sp, uvec4(0u));
+            }
+        const ivec2 p = dcur_px(vec2(base_p) + 0.5, ds);
+        const float n = texelFetch(DepthCur, p, 0).r;
+        const float inv_n_thr = 0.05;
+        const float u = float(ds.y) / 720.0;
+        float cls = 6.0;
+        for (int k = 0; k <= 5; ++k) {
+            const float r = float(2 << k) * u;
+            const vec2 rd = vec2(r, r * 0.70710678);
+            bool hit = false;
+            const int ir = int(roundEven(rd.x));
+            const int id = int(roundEven(rd.y));
+            const ivec2 offs[8] = ivec2[8](
+                ivec2(ir, 0), ivec2(id, id), ivec2(0, ir), ivec2(-id, id),
+                ivec2(-ir, 0), ivec2(-id, -id), ivec2(0, -ir), ivec2(id, -id)
+            );
+            for (int o = 0; o < 8; ++o) {
+                const float nn = texelFetch(DepthCur, clamp(p + offs[o], ivec2(0), hi_d), 0).r;
+                if ((nn - n) > inv_n_thr * max(max(abs(nn), abs(n)), 1e-7)) { hit = true; break; }
+            }
+            if (hit) { cls = float(k); break; }
+        }
+        imageStore(CtxOut, ivec2(px), vec4(cls / 255.0));
+        return;
+    }
+    if (MODE == 3u) {
+        if (gl_LocalInvocationIndex == 0u) s_any_low = 0u;
+        barrier();
+        const bool live = all(lessThan(px, pc.size));
+        const ivec2 ip = ivec2(px);
+        const float trust = live ? texelFetch(Trust, ip, 0).r : 1.0;
+        const bool need = live && trust < 1.0;
+        if (need) atomicOr(s_any_low, 1u);
+        barrier();
+        if (s_any_low == 0u) {
+            if (live) imageStore(JConf, ip, vec4(0.0));
+            return;
+        }
+        if (!need) {
+            if (live) imageStore(JConf, ip, vec4(0.0));
+            return;
+        }
+        const vec3 I = texelFetch(Proxy, ip, 0).rgb;
+        const ivec2 ds = dcur_grid();
+        const float ln = log(max(texelFetch(DepthCur, dcur_px(vec2(ip) + 0.5, ds), 0).r, 1e-7));
+        const uvec2 mt_c = pc.mbase + min(uvec2((vec2(ip) + 0.5) * vec2(pc.mgrid) / vec2(pc.size)), pc.mgrid - 1u);
+        const vec2 mv_c = texelFetch(Motion, ivec2(mt_c), 0).xy * pc.mscale;
+        const vec2 P = vec2(ip) + 0.5;
+        const float sc = float(pc.size.x) / 1920.0;
+        const ivec2 hi = ivec2(pc.size) - 1;
+        vec3 num[8];
+        for (uint i = 0u; i < pc.n; ++i) num[i] = vec3(0.0);
+        float den = 0.0;
+        for (int ri = 0; ri < 5; ++ri) {
+            const float r = ri == 0 ? 2.0 : ri == 1 ? 5.0 : ri == 2 ? 11.0 : ri == 3 ? 22.0 : 44.0;
+            const float wr = ri == 0 ? 0.93941306 : ri == 1 ? 0.85534533 : ri == 2 ? 0.70910715 : ri == 3 ? 0.50283158 : 0.25283960;
+            const float a0 = 0.39 * float(ri);
+            vec2 d = r * vec2(cos(a0), sin(a0));
+            for (int k = 0; k < 8; ++k) {
+                const vec2 q = P + d * sc;
+                d = vec2(d.x - d.y, d.x + d.y) * 0.70710678;
+                if (any(lessThan(q, vec2(0.0))) || any(greaterThanEqual(q, vec2(pc.size)))) continue;
+                const ivec2 t = clamp(ivec2(floor(q)), ivec2(0), hi);
+                const float wt_t = texelFetch(Trust, t, 0).r;
+                if (wt_t < 0.5) continue;
+                const vec3 C = texelFetch(Proxy, t, 0).rgb;
+                const float dc = max(abs(C.r - I.r), max(abs(C.g - I.g), abs(C.b - I.b))) * 25.5;
+                if (dc >= 3.7) continue;   // exp(-3.7^2) < 1.2e-6
+                const float L = log(max(texelFetch(DepthCur, dcur_px(vec2(t) + 0.5, ds), 0).r, 1e-7));
+                const float dz = (L - ln) / 0.07;
+                const float e2 = dc * dc + dz * dz;
+                if (e2 >= 13.8) continue;  // exp(-13.8) < 1.0e-6
+                const uvec2 mt_t = pc.mbase + min(uvec2((vec2(t) + 0.5) * vec2(pc.mgrid) / vec2(pc.size)), pc.mgrid - 1u);
+                const vec2 mv_t = texelFetch(Motion, ivec2(mt_t), 0).xy * pc.mscale;
+                const float dmv = length(mv_t - mv_c);
+                const float w_mv = 1.0 - smoothstep(1.5, 5.0, dmv);
+                const float wt = wt_t * wr * exp(-e2) * w_mv;
+                if (wt <= 1e-6) continue;
+                for (uint i = 0u; i < pc.n; ++i) num[i] += wt * src(i, t);
+                den += wt;
+            }
+            if (den >= 2.0) break;  // JConf >= 0.99
+        }
+        const float inv_den = 1.0 / max(den, 1e-6);
+        for (uint i = 0u; i < pc.n; ++i) st(i, ip, num[i] * inv_den);
+        imageStore(JConf, ip, vec4(den / (den + 0.02)));
+    }
+}

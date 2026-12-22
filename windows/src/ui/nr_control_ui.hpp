@@ -424,6 +424,8 @@ bool draw_renodx(A& a, Route route, bool running, const std::function<void()>& s
                     changed |= draw_key(a, key_index("NRFastInterleavedPreset"));
                     changed |= draw_key(a, key_index("NRFastInterleavedPasses"));
                     changed |= draw_key(a, key_index("NRFastInterleavedDepthDisocclusion"));
+                    changed |= draw_key(a, key_index("NRILAntiGhost"));
+                    changed |= draw_key(a, key_index("NRILDebug"));
                     ImGui::TextDisabled("%s", tr("If a grid of light squares appears (with strong upscaling, e.g. Ray Reconstruction), turn Depth disocclusion check off."));
                 }
                 else {

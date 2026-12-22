@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The D3D12 passthrough's outer compute kernels (134: the backend's, RenoDX's, Interleaved's, wilsjo2's, HUD FIX's,
+"""The D3D12 passthrough's outer compute kernels (149: the backend's, RenoDX's, Interleaved's, wilsjo2's, HUD FIX's,
 frame reuse's) as RADV's ACO machine code, packed into windows/data/aco/rdna4/d3d12_outer.nra (RDNA4, gfx1201) and
 windows/data/aco/rdna3/d3d12_outer.nra (RDNA3, captured as Phoenix, gfx1103), then the manifest check_outer_aco.py
 verifies the package build against (windows/build/outer_aco/d3d12_outer.manifest.json).
@@ -31,7 +31,7 @@ GLSLANG = ROOT / 'toolchain' / 'glslang' / 'bin' / 'glslang'
 MESA = Path(os.environ.get('NR_ACO_MESA', '/opt/mesa26.2.7'))
 
 ARCHIVE_MAGIC = b'NRD12OUT'
-KERNELS = 146   # 83 + the 14 closed-form grade twins of Interleaved (il_ga_0..6, il0_ga_0..6) + 16 of frame reuse + 2 history resize (Resize History)
+KERNELS = 151   # 83 + the 14 closed-form grade twins of Interleaved (il_ga_0..6, il0_ga_0..6) + il_mv + il_ag + il_ag_1..3 + 16 of frame reuse + 2 history resize (Resize History)
                 # + 13 of NRSpatialCompression (10 RenoDX codec / look _fov builds, prep_encode / debug _fov, fov_guides)
                 # + 10 of unidirectional frame reuse (uni.comp's groups: uni_field .. uni_shown, uni_shown16u, uni_quant,
                 # uni_screen, uni_join) + 2 of unsplit's display (uni_display, uni_display16u)
@@ -371,7 +371,9 @@ def build_renodx_hlsl(tmp: Path, align: int) -> list[tuple[str, Path, bool]]:
     out = []
     for kname, src_stem, macro in specs:
         text = (rdir / f'{src_stem}.cs_5_1.hlsl').read_text()
-        if macro == 'NR_LIN_IO':
+        if macro == 'NR_LIN_IO' and src_stem == 'v6_encode':
+            if 'Output[pixel] = float4(SrgbEncode(proxy), 1.0);' not in text:
+                raise RuntimeError(f'{src_stem}: NR_LIN_IO patch anchor not found')
             text = text.replace('Output[pixel] = float4(SrgbEncode(proxy), 1.0);', lin_store)
         wrapper = sdir / f'{kname.split("/")[1]}.comp.slang'
         prefix = ''.join(f'#define {m} 1\n' for m in macro.split()) if macro else ''
@@ -553,20 +555,27 @@ def build_glsl_sets(tmp: Path) -> tuple[list[tuple[str, Path, bool]], list[tuple
     il_spv = gdir / 'il.spv'
     il0_spv = gdir / 'il0.spv'
     ilpp_spv = gdir / 'il_pp.spv'
+    ilmv_spv = gdir / 'il_mv.spv'
+    ilag_spv = gdir / 'il_ag.spv'
     # (+ the Style grade in closed form, [Network] Style Grade Acceleration: il_ga / il0_ga, the Vulkan routes' *_ga)
     il_ga_spv = gdir / 'il_ga.spv'
     il0_ga_spv = gdir / 'il0_ga.spv'
     for src, dst, defs in (('il.comp', il_spv, []), ('il0.comp', il0_spv, []), ('il_pp.comp', ilpp_spv, []),
+                           ('il_mv.comp', ilmv_spv, []), ('il_ag.comp', ilag_spv, []),
                            ('il.comp', il_ga_spv, ['-DNR_STYLE_GRADE_CLOSED']),
                            ('il0.comp', il0_ga_spv, ['-DNR_STYLE_GRADE_CLOSED'])):
         run_checked([str(GLSLANG), '-V', '--target-env', 'vulkan1.3', *defs,
                      f'-I{ROOT}/windows/shaders/renodx-fast',
-                     str(ROOT / 'windows' / 'shaders' / 'renodx-fast' / src),
+                     str(ROOT / 'windows/shaders/renodx-fast' / src),
                      '-o', str(dst)])
     for s in range(7):
         il_list.append((f'il/il_{s}', il_spv, s))
         il_list.append((f'il/il0_{s}', il0_spv, s))
     il_list.append(('il/il_pp', ilpp_spv, None))
+    il_list.append(('il/il_mv', ilmv_spv, None))
+    il_list.append(('il/il_ag', ilag_spv, None))
+    for m in (1, 2, 3):
+        il_list.append((f'il/il_ag_{m}', ilag_spv, m))
     for s in range(7):
         il_list.append((f'il/il_ga_{s}', il_ga_spv, s))
         il_list.append((f'il/il0_ga_{s}', il0_ga_spv, s))
