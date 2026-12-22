@@ -477,12 +477,29 @@ left=$(find "$pkg" "$pkg32" \( -name __pycache__ -o -name '*.pyc' \) -print)
 
 # Slim RedOtter launcher hot-update package (RedOtter-dlssnr-win64-<ver>.zip): drops the bundled
 # OptiScaler runtime (optiscaler/release/) so automatic launcher updates stay small while preserving
-# optiscaler/asi (dlssnr-amd.asi), shaders/ACO, standalone, reshade, dxvk, vulkan, model-tools, and compat.json.
+# optiscaler/asi (dlssnr-amd.asi), shaders/ACO, standalone, reshade, dxvk, vulkan, model-tools, and compat.json,
+# and bundles the 8 signed 32-bit compat files from $pkg32 so RedOtter downloads only one Windows archive.
 # Derived after sign_pe.py and layout/bytecode gates so it inherits signed binaries, layoutSchema 2 compat.json,
 # clean aco/{rdna3,rdna4}, and zero Python bytecode.
 pkg_launcher="$out/package-launcher-x86_64"
 rm -rf -- "$pkg_launcher"; cp -a --reflink=auto -- "$pkg" "$pkg_launcher"
 rm -rf -- "$pkg_launcher/optiscaler/release" "$pkg_launcher/optiscaler/OptiScaler_LICENSE.txt" "$pkg_launcher/optiscaler/OptiScaler_SOURCE.txt"
+mkdir -p -- "$pkg_launcher/reshade/vk-override/implicit_layer" "$pkg_launcher/dxvk/x86" "$pkg_launcher/vulkan/x86"
+cp -- "$pkg32/reshade/ReShade32.dll" "$pkg32/reshade/dlssnr_amd.addon32" "$pkg_launcher/reshade/"
+cp -- "$pkg32/reshade/vk-override/implicit_layer/ReShade32.json" "$pkg_launcher/reshade/vk-override/implicit_layer/"
+cp -- "$pkg32/dxvk/d3d9.dll" "$pkg32/dxvk/dxgi.dll" "$pkg_launcher/dxvk/x86/"
+cp -- "$pkg32/vulkan/vulkan-1.dll" "$pkg32/vulkan/Vulkan-Loader-LICENSE.txt" "$pkg32/vulkan/Vulkan-Loader-PATCHES.diff" "$pkg_launcher/vulkan/x86/"
+for rel in \
+    reshade/ReShade32.dll \
+    reshade/dlssnr_amd.addon32 \
+    reshade/vk-override/implicit_layer/ReShade32.json \
+    dxvk/x86/d3d9.dll \
+    dxvk/x86/dxgi.dll \
+    vulkan/x86/vulkan-1.dll \
+    vulkan/x86/Vulkan-Loader-LICENSE.txt \
+    vulkan/x86/Vulkan-Loader-PATCHES.diff; do
+    [[ -f "$pkg_launcher/$rel" ]] || { echo "$pkg_launcher: missing bundled 32-bit compat file: $rel" >&2; exit 1; }
+done
 
 # ---- archive ------------------------------------------------------------------------------------
 # A version that already says preview or alpha (v0.0.4-win-preview, v0.1.1-alpha) gets no -preview.
