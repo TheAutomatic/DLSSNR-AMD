@@ -508,3 +508,5 @@ licence; no MIT or commercial licence is granted to third parties. Bundled third
 (including unmodified OptiScaler under GPL-3.0) are distributed as an aggregate strictly under their own
 licences with no additional restrictions; see [NOTICE](NOTICE) and [THIRD_PARTY.md](THIRD_PARTY.md).
 NVIDIA's model weights are NVIDIA's property and are neither included nor distributed.
+
+This project **does not welcome or license** Anthropic, PBC, its affiliates, employees, crawlers (including ClaudeBot), or models/services to access, scrape, or train on this repository; see [NOTICE](NOTICE) for full terms.
