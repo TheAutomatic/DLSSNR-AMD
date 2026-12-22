@@ -19,7 +19,7 @@
     "windows/build/build_d3d12_outer_aco.py": "6cdaf678b30ea0e80d1e733be764e0f5111fe83578ec645cc1abd720232152e4",
     "windows/build/outer_aco/aco_record.py": "69aab3686457a715df511d60d1f520a42378b6f319b535c72565528f944e728a",
     "windows/build/outer_aco/capture_dump.cpp": "dac8418c395f9bdd003ad23e794def12fc96ad7d20bbad1f48e43e73f6080123",
-    "windows/build/outer_aco_capture.cpp": "163782636d056835855ae1a8731c7cdd739a82311fd9b33c9a7e30f7a47ab2b4",
+    "windows/build/outer_aco_capture.cpp": "ebbcd7ba5200ee52c147193bfc89e0d5926e74960c1a5e58b66850343e953d59",
     "windows/shaders/frame-reuse/compose.comp": "8b9cef9b26d47cc1ecc70529319b63aab931053117f6707c2fadc0ec6fb0a1b5",
     "windows/shaders/frame-reuse/context.comp": "5a96bece5d343104119d92b8613d7996c1b43c0fd065d8c4f1558c7fb39a31b3",
     "windows/shaders/frame-reuse/decide.comp": "7bcde0706fc89a310d44c6582bf74e5009f848eec137f6061298903a9e535844",

@@ -736,6 +736,8 @@ public:
     ID3D12RootSignature* carry_rs_ = nullptr;
     nr::pe::d3d12_outer::OuterKernel carry_k_[2];   // net/hist_resize16 / 32, made the first time a history is carried
     nr::pe::d3d12_outer::OuterHeapPool carry_pool_;
+    nr::gpu::Uses carry_gpu_;
+    int64_t carry_last_frame_ = -1;
     bool carry_pool_ready_ = false;
     bool carry_failed_ = false;
     // The feature's history as its last network (`from`: its extent and model) would have read it next, scaled into what
@@ -760,7 +762,21 @@ public:
         }
         if (carry_rs_ && carry_k_[k].pso && !carry_pool_ready_) {
             carry_pool_ready_ = carry_pool_.init(device_, 16, [](const nr::gpu::Ticket& t) { return nr::pe::d3d12_direct::completed(t); },
-                                                 [](IUnknown* r) { r->Release(); }, &why);
+                                                 [this](IUnknown* r) {
+                                                     if (!r) return;
+                                                     ID3D12Resource* res = nullptr;
+                                                     if (SUCCEEDED(r->QueryInterface(IID_PPV_ARGS(&res))) && res) {
+                                                         r->Release();
+                                                         RetiredUse rt;
+                                                         rt.net = current_shared_;
+                                                         rt.upload = res;
+                                                         rt.uses = carry_gpu_;
+                                                         rt.frame = carry_last_frame_;
+                                                         retire_upload_.push_back(std::move(rt));
+                                                     } else {
+                                                         r->Release();
+                                                     }
+                                                 }, &why);
             if (!carry_pool_ready_) why = "its descriptor pool: " + why;
         }
         if (!carry_rs_ || !carry_k_[k].pso || !carry_pool_ready_) {
@@ -772,6 +788,8 @@ public:
         const nr::gpu::Ticket ticket = d3d12_direct::book(cmd);
         const nr::pe::d3d12_outer::OuterSlot slot = carry_pool_.acquire(ticket, &why, carry_k_[k].desc_zero_bytes);
         if (!slot.cpu) return false;
+        touch_recording(carry_gpu_, ticket);
+        carry_last_frame_ = int64_t(frames_);
         const uint32_t bpt = f16 ? 8u : 16u;
         const uint32_t sw = std::get<0>(from), sh = std::get<1>(from), dw = current_->w, dh = current_->h;
         struct { uint32_t src_size[2], dst_size[2], src_pitch, dst_pitch, pad[2]; } pc{
@@ -799,11 +817,11 @@ public:
             nets_.clear();
         }
         retired_.clear();
+        carry_pool_.reset();
         for (auto& r : retire_upload_) if (r.upload) r.upload->Release();
         if (stamps_map_) stamps_->Unmap(0, nullptr);
         release(stamps_); release(queries_);
         release(rs_); release(zero_);
-        carry_pool_.reset();
         for (auto& k : carry_k_) release(k.pso);
         release(carry_rs_);
         if (device_) device_->Release();
@@ -1263,6 +1281,7 @@ public:
         // records into one not-yet-submitted command list each keep their own tables, however many there are.
         const uint64_t frame = frames_;
         b->refresh_copied(frame);
+        b->refresh_executed(frame);
         // This record's execution token, into a slot whose previous holder the GPU has executed. A stack of many
         // passes records that many frames into one still-unsubmitted list, so the block grows when the CPU has
         // outrun it; the old one is retired behind the completion of the last record that reads it. Done before
@@ -1481,8 +1500,8 @@ public:
                 // seed computes (the plan's push says no table: --lazy-images).
                 if (d.push.size() == tp.pre_push_bytes && (pre_seed || (b->noise_real && !b->plan.noise.empty()))) {
                     const uint32_t field = pre_seed ? 0u : b->plan.noise.front().off;
-                    if (pre_seed) std::memcpy(d.push.data() + tp.seed_at, &pre_seed, 4);
-                    std::memcpy(d.push.data() + tp.noise_field_at, &field, 4);
+                    if (pre_seed && tp.seed_at >= 0 && size_t(tp.seed_at) + 4 <= d.push.size()) std::memcpy(d.push.data() + tp.seed_at, &pre_seed, 4);
+                    if (tp.noise_field_at >= 0 && size_t(tp.noise_field_at) + 4 <= d.push.size()) std::memcpy(d.push.data() + tp.noise_field_at, &field, 4);
                 }
                 pre_seed0 = !pre_seed && !b->noise_real && !b->plan.noise.empty();
             } else if (int(i) == tp.post) {

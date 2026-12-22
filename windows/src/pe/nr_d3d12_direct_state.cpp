@@ -375,7 +375,11 @@ void stamp_bookings_locked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
         const uint64_t value = f->value;
         it->second->submitted([fence, value] {
             const uint64_t v = fence->GetCompletedValue();
-            const bool done = v != UINT64_MAX && v >= value;
+            if (v == UINT64_MAX) {
+                fence->Release();
+                return true;
+            }
+            const bool done = v >= value;
             if (done) fence->Release();
             return done;
         });

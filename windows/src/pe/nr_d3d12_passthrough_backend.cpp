@@ -545,6 +545,46 @@ bool build(ID3D12Device* device, std::string* why) {
 void release_generation(Backend& b);
 void release_renodx_feature_internal(uint64_t feature, bool clear_latch);
 
+void release_backend(Backend& b) {
+    b.discarding = true;   // the destructors below release their own surfaces here, not into the next generation
+    for (auto* l : b.pending_tails) l->Release();   // (never submitted: nothing of this device runs any more)
+    b.pending_tails.clear();
+    b.renodx.clear();
+    b.renodx_retired.clear();
+    if (b.outer_rs) { b.outer_rs->Release(); b.outer_rs = nullptr; }
+    for (auto* k : {&b.k_to_linear, &b.k_to_linear32, &b.k_from_linear, &b.k_to_motion, &b.k_to_depth, &b.k_copy_depth_r32}) {
+        if (k->pso) k->pso->Release();
+        *k = {};
+    }
+    if (b.outer_pool) { b.outer_pool->reset(); b.outer_pool.reset(); }
+    for (auto& ls : b.linear_sets) { release(ls.in); release(ls.out); release(ls.mv); release(ls.depth); release(ls.hist); }
+    b.linear_sets.clear();
+    release(b.neutral_mv);
+    if (b.token_map) b.token->Unmap(0, nullptr);
+    if (b.done_map) b.done->Unmap(0, nullptr);
+    release(b.token); release(b.done);
+    if (b.stamps_map) b.stamps->Unmap(0, nullptr);
+    release(b.stamps); release(b.queries); b.stamps_map = nullptr; b.hz = 0.0;
+    for (auto& u : b.stamp_uses) u.reset();
+    for (auto& r : b.token_retired) r.p->Release();
+    // The lists belong to this device: nothing of it is in flight once drop_device is called (the same reason the
+    // resources above are released here), and a later device must not inherit watermarks from this one.
+    for (auto& r : b.retired) r.p->Release();
+    b.retired.clear();
+    b.token_retired.clear();
+    b.token_map = nullptr; b.done_map = nullptr; b.token_slots = 0; b.frames = 0; b.executed = -1;
+    b.outer_rs = nullptr;
+    b.lin_in = b.lin_out = b.lin_mv = b.lin_depth = nullptr;
+    b.neutral_mv = nullptr;
+    b.discarding = false;
+    b.w = b.h = 0;
+    b.split_network.reset(); b.network.reset();
+    b.renodx.clear();   // its stages own nothing of the device's that outlives it
+    if (b.device) b.device->Release();
+    b.device = nullptr;
+    b.broken = false;
+}
+
 void drop_device() {
     std::lock_guard<std::recursive_mutex> owner(g_owner_lock);
     // A device is swapped while a frame of ours may still be queued: the whole generation is handed over and released
@@ -554,53 +594,13 @@ void drop_device() {
         g = Backend{};
         return;
     }
-    g.discarding = true;   // the destructors below release their own surfaces here, not into the next generation
-    for (auto* l : g.pending_tails) l->Release();   // (never submitted: nothing of this device runs any more)
-    g.pending_tails.clear();
-    g.renodx.clear();
-    g.renodx_retired.clear();
-    retire(g.outer_rs);
-    for (auto* k : {&g.k_to_linear, &g.k_to_linear32, &g.k_from_linear, &g.k_to_motion, &g.k_to_depth, &g.k_copy_depth_r32}) {
-        retire(k->pso);
-        *k = {};
-    }
-    if (g.outer_pool) { g.outer_pool->reset(); g.outer_pool.reset(); }
-    for (auto& ls : g.linear_sets) { retire(ls.in); retire(ls.out); retire(ls.mv); retire(ls.depth); retire(ls.hist); }
-    g.linear_sets.clear();
-    retire(g.neutral_mv);
-    if (g.token_map) g.token->Unmap(0, nullptr);
-    if (g.done_map) g.done->Unmap(0, nullptr);
-    release(g.token); release(g.done);
-    if (g.stamps_map) g.stamps->Unmap(0, nullptr);
-    release(g.stamps); release(g.queries); g.stamps_map = nullptr; g.hz = 0.0;
-    for (auto& u : g.stamp_uses) u.reset();
-    for (auto& r : g.token_retired) r.p->Release();
-    // The lists belong to this device: nothing of it is in flight once drop_device is called (the same reason the
-    // resources above are released here), and a later device must not inherit watermarks from this one.
-    for (auto& r : g.retired) r.p->Release();
-    g.retired.clear();
-    g.token_retired.clear();
-    g.token_map = nullptr; g.done_map = nullptr; g.token_slots = 0; g.frames = 0; g.executed = -1;
-    g.outer_rs = nullptr;
-    g.lin_in = g.lin_out = g.lin_mv = g.lin_depth = nullptr;
-    g.neutral_mv = nullptr;
-    g.discarding = false;
-    g.w = g.h = 0;
-    g.split_network.reset(); g.network.reset();
-    g.renodx.clear();   // its stages own nothing of the device's that outlives it
-    if (g.device) g.device->Release();
-    g.device = nullptr;
-    g.broken = false;
+    release_backend(g);
 }
 
 // Releases everything of a generation whose work has finished: the immediate body above, run on that generation.
 void release_generation(Backend& b) {
-    std::lock_guard<std::recursive_mutex> owner(g_owner_lock);   // `g` itself is swapped here
-    Backend keep = std::move(g);
-    g = std::move(b);
-    drop_device();          // the immediate-release body, on this generation
-    g.discarding = false;
-    g = std::move(keep);
+    std::lock_guard<std::recursive_mutex> owner(g_owner_lock);
+    release_backend(b);
 }
 
 ID3D12Resource* linear_buffer(ID3D12Device* device, uint64_t bytes) {
@@ -2095,9 +2095,14 @@ bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& raw_f) {
     const bool split = tail && tail != f.cmd && f.split_cut > 0 && f.split_cut < g.current_network()->steps();
     // ... and its further parts (unidirectional frame reuse): the writeback in the last one
     std::vector<std::pair<ID3D12GraphicsCommandList*, uint32_t>> more_parts;
-    if (split)
+    if (split) {
+        const uint32_t total_steps = g.current_network()->steps();
         for (unsigned k = 0; k < f.split_more_count && k < 7u; ++k)
-            if (f.split_more_tail[k]) more_parts.push_back({static_cast<ID3D12GraphicsCommandList*>(f.split_more_tail[k]), f.split_more_cut[k]});
+            if (f.split_more_tail[k] &&
+                f.split_more_cut[k] > (more_parts.empty() ? f.split_cut : more_parts.back().second) &&
+                f.split_more_cut[k] < total_steps)
+                more_parts.push_back({static_cast<ID3D12GraphicsCommandList*>(f.split_more_tail[k]), f.split_more_cut[k]});
+    }
     ID3D12GraphicsCommandList* const last_part = more_parts.empty() ? tail : more_parts.back().first;
     const nr::gpu::Ticket tail_ticket = split ? nr::pe::d3d12_direct::book(last_part) : nr::gpu::Ticket{};
     if (split && !tail_ticket) return fail_fallback("frame reuse's second part could not be booked");
@@ -2199,7 +2204,10 @@ bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& raw_f) {
         // writeback: lin_out -> output (the input copied straight back when the network recorded nothing)
         n = 0;
         transition(b[n++], g.lin_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if (in_place) transition(b[n++], f.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, output_state);
+        if (in_place) {
+            if (output_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                transition(b[n++], f.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
         else if (color_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
             transition(b[n++], f.color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, color_state);
         if (!net_ok) transition(b[n++], copy_back, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2212,6 +2220,8 @@ bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame& raw_f) {
         b[n++].UAV.pResource = f.output;
         wc->ResourceBarrier(n, b);
         n = 0;
+        if (in_place && output_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            transition(b[n++], f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, output_state);
         transition(b[n++], copy_back, net_ok ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_COMMON);
         transition(b[n++], g.lin_out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);

@@ -51,14 +51,28 @@ struct OuterKernel {
     uint32_t desc_zero_bytes = kOuterPushOff;
     bool needs_slot_push = true;
     bool needs_slot_grid = true;
+    int16_t binding_index[64];
     std::vector<OuterBinding> bindings;
 
+    OuterKernel() {
+        std::fill_n(binding_index, 64, int16_t(-1));
+    }
+
     const OuterBinding* find_binding(uint32_t binding) const {
+        if (binding < 64u) {
+            const int16_t idx = binding_index[binding];
+            return idx >= 0 ? &bindings[size_t(idx)] : nullptr;
+        }
         for (const auto& b : bindings)
             if (b.binding == binding) return &b;
         return nullptr;
     }
     const OuterBinding* find_binding(uint32_t binding, uint8_t kind) const {
+        if (binding < 64u) {
+            const int16_t idx = binding_index[binding];
+            if (idx >= 0 && bindings[size_t(idx)].kind == kind) return &bindings[size_t(idx)];
+            return nullptr;
+        }
         for (const auto& b : bindings)
             if (b.binding == binding && b.kind == kind) return &b;
         return nullptr;
@@ -241,9 +255,14 @@ public:
         }
         if (gfx11 && mach_used) d3d12_passthrough::set_gfx11_mach(mach_used);
         uint32_t desc_end = 0;
-        for (const auto& b : entry.bindings) {
+        std::fill_n(out->binding_index, 64, int16_t(-1));
+        for (size_t i = 0; i < entry.bindings.size(); ++i) {
+            const auto& b = entry.bindings[i];
             const uint32_t sz = b.kind == kBuf ? 16u : 32u;
             desc_end = (std::max)(desc_end, uint32_t(b.offset) + sz);
+            if (b.binding < 64u) {
+                out->binding_index[b.binding] = int16_t(i);
+            }
         }
         out->pso = pso;
         std::memcpy(out->wg, dims, sizeof dims);
@@ -485,13 +504,16 @@ public:
             b.cpu_base = 0;
         }
         blocks_.clear();
-        if (srd_heap_) {
-            if (retire_) retire_(srd_heap_);
-            else srd_heap_->Release();
-            srd_heap_ = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(srd_mutex_);
+            if (srd_heap_) {
+                if (retire_) retire_(srd_heap_);
+                else srd_heap_->Release();
+                srd_heap_ = nullptr;
+            }
+            srd_cpu_ = 0;
+            srd_data_ = 0;
         }
-        srd_cpu_ = 0;
-        srd_data_ = 0;
         device_ = nullptr;
         peak_blocks_ = 0;
     }
