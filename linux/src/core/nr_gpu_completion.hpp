@@ -71,6 +71,10 @@ struct Recording {
         return ever_submitted && !unknown_submit && waits.empty();
     }
     void seal() { std::lock_guard<std::mutex> guard(mutex); sealed = true; }
+    bool was_submitted() {
+        std::lock_guard<std::mutex> guard(mutex);
+        return ever_submitted && !unknown_submit;
+    }
     void submitted(std::function<bool()> wait) {
         std::vector<std::shared_ptr<Recording>> kept;
         {

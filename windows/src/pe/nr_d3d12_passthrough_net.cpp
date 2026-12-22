@@ -29,6 +29,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -164,7 +165,7 @@ bool family_of(std::string k, Family* f) {
     return true;
 }
 
-constexpr uint32_t kTableBytes = 4096, kTablePushOff = 512, kTableGridOff = 640;
+constexpr uint32_t kTableBytes = 1024, kTablePushOff = 512, kTableGridOff = 640;
 constexpr uint32_t kRing = 16;        // upload slots a buffer; more buffers are added while every slot is held
 constexpr uint32_t kDoneSlots = 128;  // frame numbers the GPU lands in the readback buffer, a ring of these
 constexpr uint32_t kParamsBytes = 256;   // the temporal params (12 floats), after the frame's tables
@@ -263,7 +264,7 @@ struct Built {
     // RDNA3: the bindings that read an FP16 twin (e4m3 views: the arena's and the weights' twins) and the alias
     // bindings (kAliasBase + k: raw-word views of buffer k), from the stand-in's interface
     struct Kern { ID3D12PipelineState* pso = nullptr; uint32_t tag = 0; Family fam; std::set<uint32_t> e4m3;
-                  std::vector<uint32_t> aliases; uint32_t declared_end = 0; };
+                  std::vector<uint32_t> aliases; uint32_t declared_end = 0; std::string name; };
     std::map<std::string, Kern> kern;
     Kern t_pre, t_post, t_grade;                  // the temporal pre / post (t_grade.pso null: no Style grade)
     Kern t_post16, t_grade16;                     // the RGBA16F history's post (t_post16.pso null: none)
@@ -333,7 +334,39 @@ struct Built {
     // Further activation arenas (AcoNetwork::arena(k), k >= 1: a layer's own - unidirectional frame reuse split, its network
     // in parts: a stack's pass 1, or its one pass beside another layer on this network), each with its RDNA3 twin, made at its
     // first use (zero: fresh committed resources), and what split_runs_abandoned was when it last ran there
-    struct Arena { ID3D12Resource *act = nullptr, *act_e = nullptr, *table = nullptr; uint64_t abandoned_seen = 0; bool table_uav = false; };
+    // Per-arena static table cache: interior dispatches bind only ACT/WGT (and optional RDNA3 twins), so steady-state
+    // frames only re-upload dynamic dispatches (pre/post/image/params/noise) plus the temporal params block.
+    struct TableCache {
+        bool valid = false;
+        uint64_t act_va = 0, act_e_va = 0;
+        nr::gpu::Ticket upload_ticket;
+        bool needs_full(uint64_t a, uint64_t ae, const nr::gpu::Ticket& cur) {
+            if (!valid || act_va != a || act_e_va != ae) return true;
+            if (upload_ticket) {
+                if (upload_ticket->ran_ready()) {
+                    upload_ticket.reset();
+                    return false;
+                }
+                if (upload_ticket != cur) return true;
+            }
+            return false;
+        }
+        void mark_full(uint64_t a, uint64_t ae, const nr::gpu::Ticket& cur) {
+            const bool same_arena = valid && act_va == a && act_e_va == ae;
+            valid = true;
+            act_va = a;
+            act_e_va = ae;
+            if (!same_arena || !upload_ticket || !upload_ticket->was_submitted())
+                upload_ticket = cur;
+        }
+    };
+    TableCache table_cache;
+    std::vector<const Kern*> cached_kern;
+    std::vector<std::array<uint32_t, 3>> cached_grid;
+    std::vector<uint8_t> push_scratch;
+    std::vector<uint32_t> dyn_disps;
+    bool dyn_disps_built = false;
+    struct Arena { ID3D12Resource *act = nullptr, *act_e = nullptr, *table = nullptr; uint64_t abandoned_seen = 0; bool table_uav = false; TableCache table_cache; };
     std::map<uint32_t, Arena> arenas;
     bool table_uav = false;                       // the table buffer's state: UNORDERED_ACCESS (else COPY_DEST)
     uint64_t used = 0;
@@ -575,6 +608,7 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
         const bool persistent_swin = kern.rfind("fswinp", 0) == 0 && kern.size() > 6 &&
             (std::isdigit(static_cast<unsigned char>(kern[6])) || kern.compare(6, 2, "ds") == 0 || kern.compare(6, 2, "up") == 0);
         k->declared_end = persistent_swin ? c.declared_end : 0;
+        k->name = kern;
         return true;
     };
     for (const auto& [kern, c] : found)
@@ -802,6 +836,8 @@ public:
         for (auto& r : retire_upload_) if (r.upload) r.upload->Release();
         if (stamps_map_) stamps_->Unmap(0, nullptr);
         release(stamps_); release(queries_);
+        if (pd_stamps_map_) pd_stamps_->Unmap(0, nullptr);
+        release(pd_stamps_); release(pd_queries_);
         release(rs_); release(zero_);
         carry_pool_.reset();
         for (auto& k : carry_k_) release(k.pso);
@@ -848,6 +884,24 @@ public:
             if (stamps_ && hz && SUCCEEDED(stamps_->Map(0, nullptr, &m)) && m) { stamps_map_ = static_cast<uint8_t*>(m); hz_ = double(hz); }
         }
         if (!stamps_map_) nr::pe::log("[d3d12] the network's GPU time cannot be measured (no timestamp queries)");
+        if (const char* e = std::getenv("NR_D3D12_PER_DISPATCH")) {
+            const int m = std::atoi(e);
+            if (m == 1 || m == 2) pd_mode_ = m;
+        }
+        if (pd_mode_ && hz_ > 0.0) {
+            D3D12_QUERY_HEAP_DESC pqh{};
+            pqh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            pqh.Count = kPdMaxDispatches * 2;
+            if (SUCCEEDED(device->CreateQueryHeap(&pqh, IID_PPV_ARGS(&pd_queries_)))) {
+                pd_stamps_ = buffer(device, D3D12_HEAP_TYPE_READBACK, kPdMaxDispatches * 16, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                void* pm = nullptr;
+                if (pd_stamps_ && SUCCEEDED(pd_stamps_->Map(0, nullptr, &pm)) && pm) {
+                    pd_stamps_map_ = static_cast<uint64_t*>(pm);
+                    nr::pe::log("[d3d12] per-dispatch profiling armed (NR_D3D12_PER_DISPATCH=%d: %s)",
+                                pd_mode_, pd_mode_ == 2 ? "isolated with barriers" : "overlapped");
+                }
+            }
+        }
         device->AddRef();
         device_ = device;
         name_ = "the ACO network (building)";
@@ -1381,13 +1435,49 @@ public:
         }
         const uint64_t noise_va = b->noise->GetGPUVirtualAddress();
         const uint64_t noise_size = b->noise->GetDesc().Width;
+        if (!b->dyn_disps_built) {
+            b->dyn_disps.clear();
+            for (size_t i = 0; i < b->plan.disp.size(); ++i) {
+                const auto& src = b->plan.disp[i];
+                bool dyn = int(i) == tp.pre || int(i) == tp.post ||
+                           src.kern.rfind("fswinimagepreds32", 0) == 0 ||
+                           src.kern.rfind("imgin", 0) == 0 ||
+                           src.kern.rfind("imgout", 0) == 0 ||
+                           src.kern == "fswinimagepost32";
+                if (!dyn) {
+                    const auto it = b->kern.find(src.kern);
+                    if (it != b->kern.end()) {
+                        const Family& fam = it->second.fam;
+                        if (!fam.images.empty()) dyn = true;
+                        else {
+                            for (Res r : fam.buffers) {
+                                if (r == PARAMS || r == PRE_PARAMS || r == NOISE) { dyn = true; break; }
+                            }
+                        }
+                    } else {
+                        dyn = true;
+                    }
+                }
+                if (dyn) b->dyn_disps.push_back(uint32_t(i));
+            }
+            b->dyn_disps_built = true;
+        }
+        Built::TableCache& arena_cache = extra ? extra->table_cache : b->table_cache;
+        const bool full_upload = first || make_noise || arena_cache.needs_full(act_va, act_e_va, record_ticket);
         const uint64_t slot_off = uint64_t(slot_i) * (b->slot_bytes + 8);
         uint8_t* ring = slot_buf->map + slot_off;
         std::memcpy(ring + b->slot_bytes, &frame, 8);
         const uint64_t token_off = (frame % b->token_slots) * 8;
         b->exec_token_map[token_off / 8] = frame;
-        std::vector<const Built::Kern*> kern(b->tables, nullptr);
+        if (b->cached_kern.size() != b->tables) b->cached_kern.assign(b->tables, nullptr);
+        if (b->cached_grid.size() != b->tables) b->cached_grid.assign(b->tables, {0, 0, 0});
         const uint32_t hist_format = f16 ? kFormatRgba16f : kFormatRgba32f;
+        const uint32_t in_format = in.bytes == uint64_t(lin_pitch(b->w, 8)) * b->h * 8 ? kFormatRgba16f : kFormatRgba32f;
+        const uint32_t out_format = out.bytes == uint64_t(lin_pitch(b->w, 8)) * b->h * 8 ? kFormatRgba16f : kFormatRgba32f;
+        const uint32_t mv_format = temporal_.motion_f16 ? kFormatRgba16f : kFormatRgba32f;
+        const bool use_in_srd = !b->rdna3 && temporal_.in_use_srd;
+        const bool use_out_srd = !b->rdna3 && temporal_.out_use_srd;
+        const bool use_mv_srd = !b->rdna3 && temporal_.motion_use_srd;
         auto table = [&](uint32_t i, const Built::Kern& k, const std::vector<uint8_t>& push, uint32_t gx, uint32_t gy,
                          uint32_t gz) {
             uint8_t* t = ring + uint64_t(i) * kTableBytes;
@@ -1411,25 +1501,22 @@ public:
             }
             for (Img m : k.fam.images) {
                 auto* d = reinterpret_cast<uint32_t*>(t + at);
-                const uint32_t in_format = in.bytes == uint64_t(lin_pitch(b->w, 8)) * b->h * 8 ? kFormatRgba16f : kFormatRgba32f;
-                const uint32_t out_format = out.bytes == uint64_t(lin_pitch(b->w, 8)) * b->h * 8 ? kFormatRgba16f : kFormatRgba32f;
                 const auto put_img = [&](uint32_t* dd, uint64_t va, uint32_t iw, uint32_t ih, uint32_t fmt) {
                     if (b->rdna3) put_image_gfx11(dd, va, iw, ih, fmt);   // (its rows: 256-byte aligned, no pitch word)
                     else put_image(dd, va, iw, ih, fmt, lin_pitch(iw, fmt == kFormatRgba16f ? 8u : 16u));
                 };
-                const uint32_t mv_format = temporal_.motion_f16 ? kFormatRgba16f : kFormatRgba32f;
                 switch (m) {
                 case TEX_IN:
-                    if (!b->rdna3 && temporal_.in_use_srd) std::memcpy(d, temporal_.in_srd, 32u);
+                    if (use_in_srd) std::memcpy(d, temporal_.in_srd, 32u);
                     else put_img(d, in.va, b->w, b->h, in_format);
                     break;
                 case SURF0:
-                    if (!b->rdna3 && temporal_.out_use_srd) std::memcpy(d, temporal_.out_srd, 32u);
+                    if (use_out_srd) std::memcpy(d, temporal_.out_srd, 32u);
                     else put_img(d, out.va, b->w, b->h, out_format);
                     break;
                 case SURF1: put_img(d, stand_va, 1, 1, kFormatRgba32f); break;
                 case FLOW:
-                    if (!b->rdna3 && temporal_.motion_use_srd) std::memcpy(d, temporal_.motion_srd, 32u);
+                    if (use_mv_srd) std::memcpy(d, temporal_.motion_srd, 32u);
                     else if (temporal_.motion_va) put_img(d, temporal_.motion_va, b->w, b->h, mv_format);
                     else put_img(d, stand_va, 1, 1, mv_format);
                     break;
@@ -1462,37 +1549,52 @@ public:
             std::memcpy(t + kTablePushOff, push.data(), std::min<size_t>(push.size(), kTableGridOff - kTablePushOff));
             const uint32_t grid[3] = {gx, gy, gz};
             std::memcpy(t + kTableGridOff, grid, sizeof grid);
-            kern[i] = &k;
+            b->cached_kern[i] = &k;
+            b->cached_grid[i] = {gx, gy, gz};
         };
         for (uint32_t i = 0; i < n_noise; ++i) {
             const auto& j = b->plan.noise[i];
-            std::vector<uint8_t> push(20);
-            std::memcpy(push.data(), &j, 20);
-            table(i, b->kern.at("noisefield"), push, (j.width + 7) / 8, (j.height + 7) / 8, 1);
+            b->push_scratch.resize(20);
+            std::memcpy(b->push_scratch.data(), &j, 20);
+            table(i, b->kern.at("noisefield"), b->push_scratch, (j.width + 7) / 8, (j.height + 7) / 8, 1);
         }
         bool pre_seed0 = false;   // this record's pre block ran seed 0 without the table (the runtime's seed0_run)
-        for (size_t i = 0; i < b->plan.disp.size(); ++i) {
-            nr::D3d12NetPlan::Dispatch d = b->plan.disp[i];
-            if (patch) patch(d, controls_, grade);    // controls -> patch_push
-            if (d.act_at >= 0 && size_t(d.act_at) + 8 <= d.push.size()) std::memcpy(d.push.data() + d.act_at, &act_va, 8);   // put_act_address
+        const auto write_disp = [&](size_t i) {
+            const nr::D3d12NetPlan::Dispatch& src = b->plan.disp[i];
+            b->push_scratch = src.push;
+            if (patch) {
+                nr::D3d12NetPlan::Dispatch tmp;
+                tmp.kern = src.kern;
+                tmp.push.swap(b->push_scratch);
+                patch(tmp, controls_, grade);    // controls -> patch_push
+                b->push_scratch.swap(tmp.push);
+            }
+            if (src.act_at >= 0 && size_t(src.act_at) + 8 <= b->push_scratch.size())
+                std::memcpy(b->push_scratch.data() + src.act_at, &act_va, 8);   // put_act_address
             const Built::Kern* k = nullptr;
             if (int(i) == tp.pre) {
                 k = &b->t_pre;
                 // This frame's noise seed, computed in the shader; seed 0 reads the table when there is one, any other
                 // seed computes (the plan's push says no table: --lazy-images).
-                if (d.push.size() == tp.pre_push_bytes && (pre_seed || (b->noise_real && !b->plan.noise.empty()))) {
+                if (b->push_scratch.size() == tp.pre_push_bytes && (pre_seed || (b->noise_real && !b->plan.noise.empty()))) {
                     const uint32_t field = pre_seed ? 0u : b->plan.noise.front().off;
-                    if (pre_seed) std::memcpy(d.push.data() + tp.seed_at, &pre_seed, 4);
-                    std::memcpy(d.push.data() + tp.noise_field_at, &field, 4);
+                    if (pre_seed) std::memcpy(b->push_scratch.data() + tp.seed_at, &pre_seed, 4);
+                    std::memcpy(b->push_scratch.data() + tp.noise_field_at, &field, 4);
                 }
                 pre_seed0 = !pre_seed && !b->noise_real && !b->plan.noise.empty();
             } else if (int(i) == tp.post) {
                 k = f16 ? (grade_closed ? &b->t_grade16_a : grade ? &b->t_grade16 : &b->t_post16)
                         : (grade_closed ? &b->t_grade_a : grade ? &b->t_grade : &b->t_post);
             } else {
-                k = &b->kern.at(d.kern);
+                k = &b->kern.at(src.kern);
             }
-            table(base + uint32_t(i), *k, d.push, d.gx, d.gy, d.gz);
+            table(base + uint32_t(i), *k, b->push_scratch, src.gx, src.gy, src.gz);
+        };
+        if (full_upload) {
+            for (size_t i = 0; i < b->plan.disp.size(); ++i) write_disp(i);
+            arena_cache.mark_full(act_va, act_e_va, record_ticket);
+        } else {
+            for (uint32_t di : b->dyn_disps) write_disp(di);
         }
         if (!b->noise_real && !b->plan.noise.empty()) {   // Runtime::record_all: two recordings in a row with seed 0
             b->seed0_run = pre_seed0 ? b->seed0_run + 1u : 0u;
@@ -1521,8 +1623,17 @@ public:
         }
         const uint32_t lo = n_noise ? 0 : base;
         if (arena_table_uav) transition(cmd, arena_table, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        cmd->CopyBufferRegion(arena_table, uint64_t(lo) * kTableBytes, slot_buf->buf, slot_off + uint64_t(lo) * kTableBytes,
-                              b->slot_bytes - uint64_t(lo) * kTableBytes);
+        if (full_upload) {
+            cmd->CopyBufferRegion(arena_table, uint64_t(lo) * kTableBytes, slot_buf->buf, slot_off + uint64_t(lo) * kTableBytes,
+                                  b->slot_bytes - uint64_t(lo) * kTableBytes);
+        } else {
+            for (uint32_t di : b->dyn_disps) {
+                const uint64_t off = uint64_t(base + di) * kTableBytes;
+                cmd->CopyBufferRegion(arena_table, off, slot_buf->buf, slot_off + off, kTableBytes);
+            }
+            const uint64_t poff = uint64_t(b->tables) * kTableBytes;
+            cmd->CopyBufferRegion(arena_table, poff, slot_buf->buf, slot_off + poff, kParamsBytes);
+        }
         transition(cmd, arena_table, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         arena_table_uav = true;
         // The slot's frame number back where the CPU can see it: once it lands, this record's copy has run.
@@ -1558,6 +1669,24 @@ public:
             cmd->EndQuery(queries_, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4);
         }
 
+        // Complete a pending per-dispatch profile snapshot before starting another.
+        if (pd_stamps_map_ && pd_ticket_ && pd_ticket_->strict_ready()) {
+            if (pd_ticket_->ran_ready()) dump_pd_profile();
+            pd_ticket_.reset();
+        }
+        static constexpr uint64_t kPdFrames[3] = {60, 360, 960};
+        const uint32_t pd_n = uint32_t(b->tables - lo);
+        const bool pd_now = pd_stamps_map_ && !pd_ticket_ && !tail && more.empty() && pd_snapshots_ < 3 &&
+                            pd_n > 0 && pd_n <= kPdMaxDispatches && frames_ >= kPdFrames[pd_snapshots_];
+        if (pd_now) {
+            pd_count_ = 0;
+            pd_frame_ = frames_ + 1;
+            pd_names_.assign(pd_n, "");
+            pd_grids_.resize(pd_n);
+            pd_nobar_.assign(pd_n, 0);
+            std::memset(pd_stamps_map_, 0, size_t(pd_n) * 16);
+        }
+
         // record: the noise table's jobs (when made now), then every dispatch in plan order, a barrier after each.
         cmd->SetComputeRootSignature(rs_);
         for (uint32_t i = lo; i < b->tables; ++i) {
@@ -1578,17 +1707,33 @@ public:
                 uav_barrier(cmd);
                 cmd->SetComputeRootSignature(rs_);
             }
-            const Built::Kern& k = *kern[i];
-            const uint8_t* t = ring + uint64_t(i) * kTableBytes;
-            uint32_t grid[3];
-            std::memcpy(grid, t + kTableGridOff, sizeof grid);
+            const Built::Kern& k = *b->cached_kern[i];
+            const auto& grid = b->cached_grid[i];
             const uint32_t tag = k.tag + 1;
+            const bool nobar = i >= base && (i - base) < b->plan.disp.size() && b->plan.disp[i - base].no_barrier_after;
+            const uint32_t pd_i = i - lo;
+            if (pd_now) {
+                pd_names_[pd_i] = k.name;
+                pd_grids_[pd_i] = grid;
+                pd_nobar_[pd_i] = nobar ? 1 : 0;
+                cmd->EndQuery(pd_queries_, D3D12_QUERY_TYPE_TIMESTAMP, pd_i * 2);
+            }
             cmd->SetPipelineState(k.pso);
             cmd->SetComputeRoot32BitConstants(0, 1, &tag, 0);
             cmd->SetComputeRootUnorderedAccessView(1, table_va + uint64_t(i) * kTableBytes);
             cmd->Dispatch(grid[0], grid[1], grid[2]);
-            const bool nobar = i >= base && (i - base) < b->plan.disp.size() && b->plan.disp[i - base].no_barrier_after;
-            if (!nobar || i + 1u == b->tables) uav_barrier(cmd);
+            if (pd_now && pd_mode_ == 2) uav_barrier(cmd);
+            if (pd_now) {
+                cmd->EndQuery(pd_queries_, D3D12_QUERY_TYPE_TIMESTAMP, pd_i * 2 + 1);
+                ++pd_count_;
+            }
+            if (!(pd_now && pd_mode_ == 2)) {
+                if (!nobar || i + 1u == b->tables) uav_barrier(cmd);
+            }
+        }
+        if (pd_now && pd_count_ > 0) {
+            cmd->ResolveQueryData(pd_queries_, D3D12_QUERY_TYPE_TIMESTAMP, 0, pd_count_ * 2, pd_stamps_, 0);
+            pd_ticket_ = record_ticket;
         }
         if (first) {
             b->retargeted = true;
@@ -1647,6 +1792,39 @@ public:
     }
 
 private:
+    void dump_pd_profile() {
+        ++pd_snapshots_;
+        std::map<std::string, std::pair<uint32_t, double>> by_kern;
+        double sum_us = 0.0;
+        const double scale = 1e6 / hz_;
+        nr::pe::log("[d3d12-prof] frame %llu (%u dispatches, mode=%d %s):",
+                    (unsigned long long)pd_frame_, pd_count_, pd_mode_,
+                    pd_mode_ == 2 ? "isolated" : "overlapped");
+        for (uint32_t i = 0; i < pd_count_; ++i) {
+            const uint64_t t0 = pd_stamps_map_[i * 2], t1 = pd_stamps_map_[i * 2 + 1];
+            const double us = (t1 > t0) ? double(t1 - t0) * scale : 0.0;
+            sum_us += us;
+            auto& agg = by_kern[pd_names_[i]];
+            agg.first += 1;
+            agg.second += us;
+            nr::pe::log("[d3d12-prof]  #%02u %-22s grid %4ux%3ux%u %-7s %7.1f us",
+                        i, pd_names_[i].c_str(), pd_grids_[i][0], pd_grids_[i][1], pd_grids_[i][2],
+                        pd_nobar_[i] ? "chained" : "barrier", us);
+        }
+        std::vector<std::pair<std::string, std::pair<uint32_t, double>>> sorted(by_kern.begin(), by_kern.end());
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+            return a.second.second > b.second.second;
+        });
+        const uint64_t first_t0 = pd_count_ ? pd_stamps_map_[0] : 0;
+        const uint64_t last_t1 = pd_count_ ? pd_stamps_map_[pd_count_ * 2 - 1] : 0;
+        const double span_us = (last_t1 > first_t0) ? double(last_t1 - first_t0) * scale : 0.0;
+        nr::pe::log("[d3d12-prof] summary: sum=%.1f us (%.3f ms), span=%.1f us (%.3f ms)",
+                    sum_us, sum_us * 1e-3, span_us, span_us * 1e-3);
+        for (const auto& [name, st] : sorted) {
+            nr::pe::log("[d3d12-prof]   %-22s x%-2u %8.1f us (%5.1f%%)",
+                        name.c_str(), st.first, st.second, sum_us > 0.0 ? st.second * 100.0 / sum_us : 0.0);
+        }
+    }
     void note_gpu(double ms) {
         gpu_ring_[gpu_ring_at_ % 32] = float(ms);
         ++gpu_ring_at_;
@@ -1726,6 +1904,17 @@ private:
     NetTemporal temporal_;
     uint32_t plain_seed_ = 0;
     std::map<uint64_t, uint32_t> plain_seeds_;
+    static constexpr uint32_t kPdMaxDispatches = 256;
+    int pd_mode_ = 0;
+    uint32_t pd_count_ = 0, pd_snapshots_ = 0;
+    uint64_t pd_frame_ = 0;
+    std::vector<std::string> pd_names_;
+    std::vector<std::array<uint32_t, 3>> pd_grids_;
+    std::vector<uint8_t> pd_nobar_;
+    ID3D12QueryHeap* pd_queries_ = nullptr;
+    ID3D12Resource* pd_stamps_ = nullptr;
+    uint64_t* pd_stamps_map_ = nullptr;
+    nr::gpu::Ticket pd_ticket_;
     ID3D12QueryHeap* queries_ = nullptr;
     ID3D12Resource* stamps_ = nullptr;
     uint8_t* stamps_map_ = nullptr;

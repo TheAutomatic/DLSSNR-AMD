@@ -79,6 +79,10 @@ struct Recording {
         std::lock_guard<std::mutex> guard(mutex);
         return sealed && !ever_submitted;
     }
+    bool was_submitted() {
+        std::lock_guard<std::mutex> guard(mutex);
+        return ever_submitted && !unknown_submit;
+    }
     bool strict_ready() {
         std::lock_guard<std::mutex> guard(mutex);
         waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
