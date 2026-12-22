@@ -1823,8 +1823,6 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
         f->debug->pending_n = this_evaluate;
     }
 
-    device->Release();
-
     // **Only a real failure is a failure.** A non-empty status used to be enough to answer
     // FAIL_UnableToInitializeFeature, and the status a session sets while it is *building* is not
     // empty -- so the first evaluate after every create returned 0xBAD0000B, OptiScaler latched
@@ -1852,6 +1850,7 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
             (void*)cvk.image, (unsigned)cd.Width, (unsigned)cd.Height, (unsigned)cd.Format, (unsigned)cvk.layout,
             (void*)ovk.image, (unsigned)od.Width, (unsigned)od.Height, (unsigned)od.Format, (unsigned)ovk.layout);
     }
+    device->Release();
     if (!ran && !skipped && !session.status().empty()) {
         g_last_error = session.status();
         static std::string reported;
