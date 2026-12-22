@@ -47,14 +47,22 @@ void main() {
     const float prot = saturate1(cb.ExposureProtection * 0.01);
     const uint src_w = max(cb.ExposureSourceWidth, 1u), src_h = max(cb.ExposureSourceHeight, 1u);
     // Lane i takes tiles i, i + 64, ... (tile column i, rows in order).
+    float log_ls[64];
+    float pixs[64];
     float a = 0.0, b = 0.0, n = 0.0;
-    for (uint index = lane; index < 4096u; index += 64u) {
+    for (uint i = 0u; i < 64u; ++i) {
+        const uint index = lane + i * 64u;
         const uint tx = index % 64u, ty = index / 64u;
         const float pixels = tile_pixels(tx, ty, src_w, src_h);
         const float mean = tile_mean(tx, ty);
         a += mean * pixels;
         n += pixels;
-        if (prot > 0.0) b += clamp(log2(max(mean / pe, 1e-8)), -24.0, 24.0) * pixels;
+        if (prot > 0.0) {
+            const float log_l = clamp(log2(max(mean / pe, 1e-8)), -24.0, 24.0);
+            log_ls[i] = log_l;
+            pixs[i] = pixels;
+            b += log_l * pixels;
+        }
     }
     reduce3(lane, a, b, n);
     const float avg = n > 0.0 ? a / n : 0.0;
@@ -65,13 +73,11 @@ void main() {
         const float knee = lerp1(3.0, 1.0, prot);
         const float slope = lerp1(1.0, 0.35, prot);
         float s = 0.0;
-        for (uint index = lane; index < 4096u; index += 64u) {
-            const uint tx = index % 64u, ty = index / 64u;
-            const float pixels = tile_pixels(tx, ty, src_w, src_h);
-            const float log_l = clamp(log2(max(tile_mean(tx, ty) / pe, 1e-8)), -24.0, 24.0);
+        for (uint i = 0u; i < 64u; ++i) {
+            const float log_l = log_ls[i];
             const float delta = log_l - ref;
             const float comp = delta > knee ? ref + knee + (delta - knee) * slope : log_l;
-            s += exp2(clamp(comp, -24.0, 24.0)) * pixels;
+            s += exp2(clamp(comp, -24.0, 24.0)) * pixs[i];
         }
         const float protected_avg = reduce1(lane, s) / n;
         if (finite1(protected_avg) && protected_avg > 1e-8) metered = protected_avg;

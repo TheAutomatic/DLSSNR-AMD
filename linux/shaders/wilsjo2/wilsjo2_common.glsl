@@ -298,7 +298,8 @@ float white_point() {
                     if (i < n && base > cb.ExposureAnchors[2u * (i - 1u)]) {
                         const float p0 = cb.ExposureAnchors[2u * (i - 1u)], p1 = cb.ExposureAnchors[2u * i];
                         const float r0 = cb.ExposureAnchors[2u * (i - 1u) + 1u], r1 = cb.ExposureAnchors[2u * i + 1u];
-                        const float t = saturate1(log2(max(base, 1e-8) / p0) / log2(p1 / p0));
+                        const float denom = log2(p1 / p0);
+                        const float t = abs(denom) < 1e-6 ? 0.0 : saturate1(log2(max(base, 1e-8) / p0) / denom);
                         trim = exp2(lerp1(log2(r0), log2(r1), t));
                     }
                 }

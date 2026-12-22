@@ -26,6 +26,8 @@
 
 static const float kSpatialSigma = 0.5;  // NR pixels
 static const float kRangeSigma = 0.5;    // stops
+static const float kSpatialK = -1.4426950408889634 / (2.0 * kSpatialSigma * kSpatialSigma);
+static const float kRangeK = -1.4426950408889634 / (2.0 * kRangeSigma * kRangeSigma);
 
 // The group's NR tile (v8.0.2, when Auto made this the default): the edit
 // and the decoded P of every NR pixel its 16x16 output pixels read, each
@@ -89,20 +91,27 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
   const bool bilinear = (Flags & kFlagFovBilinear) != 0u;
   [branch] if (!bilinear)
 #endif
-  for (int dy = -1; dy <= 2; ++dy) {
-    for (int dx = -1; dx <= 2; ++dx) {
-      const int2 tap = base + int2(dx, dy);
-      const float2 distance = float2(tap) - position;
-      const float ws = exp(-dot(distance, distance)
-                           / (2.0 * kSpatialSigma * kSpatialSigma));
-      const float4 edit = tile_edit[TileIndex(tap - origin)];
-      const float difference = guide_full - edit.a;
-      const float wr = exp(-(difference * difference)
-                           / (2.0 * kRangeSigma * kRangeSigma));
-      joint += ws * wr * edit.rgb;
-      joint_weight += ws * wr;
-      spatial += ws * edit.rgb;
-      spatial_weight += ws;
+  {
+    float wx[4], wy[4];
+    [unroll] for (int k = 0; k < 4; ++k) {
+      const float dx = float(base.x + (k - 1)) - position.x;
+      const float dy = float(base.y + (k - 1)) - position.y;
+      wx[k] = exp2(dx * dx * kSpatialK);
+      wy[k] = exp2(dy * dy * kSpatialK);
+    }
+    for (int dy = -1; dy <= 2; ++dy) {
+      const float wys = wy[dy + 1];
+      for (int dx = -1; dx <= 2; ++dx) {
+        const int2 tap = base + int2(dx, dy);
+        const float ws = wys * wx[dx + 1];
+        const float4 edit = tile_edit[TileIndex(tap - origin)];
+        const float difference = guide_full - edit.a;
+        const float wr = exp2(difference * difference * kRangeK);
+        joint += ws * wr * edit.rgb;
+        joint_weight += ws * wr;
+        spatial += ws * edit.rgb;
+        spatial_weight += ws;
+      }
     }
   }
 #ifdef NR_FOVEATE

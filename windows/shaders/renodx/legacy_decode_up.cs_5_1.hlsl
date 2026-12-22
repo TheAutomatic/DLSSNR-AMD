@@ -10,9 +10,10 @@ static const float kRatioFloor = 1.0 / 1024.0;  // look_common.hlsli
 static const float kGuideFloor = 1e-8;          // look_common.hlsli
 static const float kSpatialSigma = 0.5;         // look_upsample
 static const float kRangeSigma = 0.5;
+static const float kSpatialK = -1.4426950408889634 / (2.0 * kSpatialSigma * kSpatialSigma);
+static const float kRangeK = -1.4426950408889634 / (2.0 * kRangeSigma * kRangeSigma);
 static const int kTile = 20;
 groupshared float4 tile_edit[kTile * kTile];
-groupshared float3 tile_proxy[kTile * kTile];
 
 uint TileIndex(int2 local) {
   const int2 at = clamp(local, 0, kTile - 1);
@@ -39,7 +40,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
     const int2 tap = clamp(origin + int2(i % uint(kTile), i / uint(kTile)), 0, last);
     const float4 neural = Neural.Load(int3(tap, 0));
     const float3 proxy = SrgbDecode(Proxy.Load(int3(tap, 0)).rgb);
-    tile_proxy[i] = proxy;
     tile_edit[i] = float4(log2(max(SrgbDecode(neural.rgb), kRatioFloor))
                               - log2(max(proxy, kRatioFloor)),
                           neural.a);
@@ -61,16 +61,21 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
   float joint_weight = 0.0;
   float3 spatial = 0.0;
   float spatial_weight = 0.0;
+  float wx[4], wy[4];
+  [unroll] for (int k = 0; k < 4; ++k) {
+    const float dx = float(base.x + (k - 1)) - position.x;
+    const float dy = float(base.y + (k - 1)) - position.y;
+    wx[k] = exp2(dx * dx * kSpatialK);
+    wy[k] = exp2(dy * dy * kSpatialK);
+  }
   for (int dy = -1; dy <= 2; ++dy) {
+    const float wys = wy[dy + 1];
     for (int dx = -1; dx <= 2; ++dx) {
       const int2 tap = base + int2(dx, dy);
-      const float2 distance = float2(tap) - position;
-      const float ws = exp(-dot(distance, distance)
-                           / (2.0 * kSpatialSigma * kSpatialSigma));
+      const float ws = wys * wx[dx + 1];
       const float4 edit = tile_edit[TileIndex(tap - origin)];
       const float difference = guide_full - edit.a;
-      const float wr = exp(-(difference * difference)
-                           / (2.0 * kRangeSigma * kRangeSigma));
+      const float wr = exp2(difference * difference * kRangeK);
       joint += ws * wr * edit.rgb;
       joint_weight += ws * wr;
       spatial += ws * edit.rgb;

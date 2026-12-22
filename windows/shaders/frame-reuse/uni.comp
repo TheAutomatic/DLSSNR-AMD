@@ -577,7 +577,7 @@ void main() {
         }
         {   // 16 consecutive lanes = 4 x 4 pixels = a texel of the push-pull's level 2, stored from here (per bucket: the
             // pull sums them up to its limit)
-            int blo=subgroupMin(valid?b:99),bhi=subgroupMax(valid?b:-1);
+            int blo=subgroupClusteredMin(valid?b:99,16u),bhi=subgroupClusteredMax(valid?b:-1,16u);
             ivec2 p2=p/4;bool st2=(li&15u)==0u&&all(lessThan(p2,ivec2(s2)));
             for(int k=0;k<kLimits;++k) {
                 if(k<blo||k>bhi){if(st2)imageStore(Lev2,ivec2(p2.x,p2.y+k*int(s2.y)),vec4(0));continue;}
