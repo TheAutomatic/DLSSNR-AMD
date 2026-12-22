@@ -3,6 +3,7 @@
 #include "nr_vram_ledger.hpp"
 #include "nr_test_fault.hpp"
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -548,18 +549,21 @@ bool d3d12_queue_access(ID3D12Device* device, QueueAccess* out, ID3D12CommandQue
     }
     out->queue = vk_queue;
     out->family = family;
-    // The interop device is kept alive by the closures, which the session holds
-    // for as long as it holds the queue; releasing it here would outlive nothing.
-    interop->AddRef();
-    out->lock = [interop, queue] { interop->LockCommandQueue(queue); };
-    out->unlock = [interop, queue] { interop->UnlockCommandQueue(queue); };
+    // The interop device and queue are kept alive by the closures via shared_ptr
+    // for as long as the session holds them; *owned retains the caller's own ref.
+    queue->AddRef();
+    std::shared_ptr<ID3D12DXVKInteropDevice> interop_ref(
+        interop, [](ID3D12DXVKInteropDevice* p) { p->Release(); });
+    std::shared_ptr<ID3D12CommandQueue> queue_ref(
+        queue, [](ID3D12CommandQueue* p) { p->Release(); });
+    out->lock = [interop_ref, queue_ref] { interop_ref->LockCommandQueue(queue_ref.get()); };
+    out->unlock = [interop_ref, queue_ref] { interop_ref->UnlockCommandQueue(queue_ref.get()); };
     // No flush on this path in the first place - vkd3d's lock is the queue's own
     // mutex and nothing here touches an immediate context - so the quiet pair is
     // the same pair.
     out->lock_quiet = out->lock;
     out->unlock_quiet = out->unlock;
-    *owned = queue;   // caller releases; that also releases our AddRef's peer
-    interop->Release();
+    *owned = queue;   // caller releases its own reference independently
     return true;
 }
 
@@ -591,18 +595,21 @@ bool d3d11_queue_access(IDXGIVkInteropDevice* interop, QueueAccess* out) {
     if (!queue) return false;
     out->queue = queue;
     out->family = family;
+    interop->AddRef();
+    std::shared_ptr<IDXGIVkInteropDevice> interop_ref(
+        interop, [](IDXGIVkInteropDevice* p) { p->Release(); });
     // DXVK's documented sequence. The flush is part of the lock rather than a
     // separate step because every caller needs it: it puts everything the game
     // has already recorded in front of whatever we are about to submit.
-    out->lock = [interop] {
-        interop->FlushRenderingCommands();
-        interop->LockSubmissionQueue();
+    out->lock = [interop_ref] {
+        interop_ref->FlushRenderingCommands();
+        interop_ref->LockSubmissionQueue();
     };
-    out->unlock = [interop] { interop->ReleaseSubmissionQueue(); };
+    out->unlock = [interop_ref] { interop_ref->ReleaseSubmissionQueue(); };
     // The queue mutex alone, for a thread that does not own the immediate
     // context; see QueueAccess::lock_quiet for what calling the pair there did.
-    out->lock_quiet = [interop] { interop->LockSubmissionQueue(); };
-    out->unlock_quiet = [interop] { interop->ReleaseSubmissionQueue(); };
+    out->lock_quiet = [interop_ref] { interop_ref->LockSubmissionQueue(); };
+    out->unlock_quiet = [interop_ref] { interop_ref->ReleaseSubmissionQueue(); };
     return true;
 }
 

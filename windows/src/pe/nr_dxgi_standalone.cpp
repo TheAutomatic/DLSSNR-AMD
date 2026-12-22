@@ -111,7 +111,8 @@ void nr_standalone_init() {
             load_system_dxgi();
             if (g_sys) {
                 for (int i = 0; i < kProcCount; ++i)
-                    g_dxgi_procs[i] = reinterpret_cast<void*>(GetProcAddress(g_sys, kProcNames[i]));
+                    __atomic_store_n(&g_dxgi_procs[i], reinterpret_cast<void*>(GetProcAddress(g_sys, kProcNames[i])),
+                                     __ATOMIC_RELEASE);
             }
             g_asi = load_asi_sibling();
             if (g_asi) {
@@ -142,14 +143,16 @@ HRESULT forward_factory(const char* name, int proc_index, Args... args) {
         nr_standalone_init();
         if (!hooked_before && !t_dispatching && g_self) {
             if (auto self_fn = reinterpret_cast<Fn>(GetProcAddress(g_self, name))) {
-                t_dispatching = true;
-                const HRESULT hr = self_fn(args...);
-                t_dispatching = false;
-                return hr;
+                struct DispatchGuard {
+                    bool& flag;
+                    explicit DispatchGuard(bool& f) : flag(f) { flag = true; }
+                    ~DispatchGuard() { flag = false; }
+                } guard(t_dispatching);
+                return self_fn(args...);
             }
         }
     }
-    auto sys_fn = reinterpret_cast<Fn>(g_dxgi_procs[proc_index]);
+    auto sys_fn = reinterpret_cast<Fn>(__atomic_load_n(&g_dxgi_procs[proc_index], __ATOMIC_ACQUIRE));
     return sys_fn ? sys_fn(args...) : E_FAIL;
 }
 
@@ -173,7 +176,8 @@ __attribute__((noinline)) HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID r
 
 __attribute__((noinline)) HRESULT WINAPI DXGIGetDebugInterface1(UINT flags, REFIID riid, void** debug) {
     nr_standalone_init();
-    auto sys_fn = reinterpret_cast<DebugInterface1Fn>(g_dxgi_procs[kDXGIGetDebugInterface1]);
+    auto sys_fn = reinterpret_cast<DebugInterface1Fn>(
+        __atomic_load_n(&g_dxgi_procs[kDXGIGetDebugInterface1], __ATOMIC_ACQUIRE));
     return sys_fn ? sys_fn(flags, riid, debug) : E_NOINTERFACE;
 }
 

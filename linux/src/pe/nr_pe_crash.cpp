@@ -15,7 +15,8 @@
 namespace nr::pe {
 namespace {
 
-PVOID handler = nullptr;
+std::atomic<bool> installed{false};
+std::atomic<PVOID> handler{nullptr};
 HMODULE dbghelp = nullptr;
 std::atomic<int> reports{0};
 std::atomic<bool> dumped{false};
@@ -113,17 +114,18 @@ LONG CALLBACK on_exception(EXCEPTION_POINTERS* ep) {
 }  // namespace
 
 void install_crash_watch() {
-    if (handler) return;
+    bool expected = false;
+    if (!installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
     // Loaded now: nothing may be loaded from inside the handler.
     dbghelp = LoadLibraryW(L"dbghelp.dll");
     // First in line: a game's or another hook's own handler may end the process before a later one is asked (games
     // on Windows ended with nothing logged)
-    handler = AddVectoredExceptionHandler(1, &on_exception);
+    handler.store(AddVectoredExceptionHandler(1, &on_exception), std::memory_order_release);
 }
 
 void remove_crash_watch() {
-    if (handler) RemoveVectoredExceptionHandler(handler);
-    handler = nullptr;
+    if (PVOID h = handler.exchange(nullptr, std::memory_order_acq_rel)) RemoveVectoredExceptionHandler(h);
+    installed.store(false, std::memory_order_release);
 }
 
 }  // namespace nr::pe

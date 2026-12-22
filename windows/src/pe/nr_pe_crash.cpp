@@ -16,7 +16,8 @@
 namespace nr::pe {
 namespace {
 
-PVOID handler = nullptr;
+std::atomic<bool> installed{false};
+std::atomic<PVOID> handler{nullptr};
 LPTOP_LEVEL_EXCEPTION_FILTER prev_uef = nullptr;
 HMODULE dbghelp = nullptr;
 uintptr_t g_self_begin = 0;
@@ -139,17 +140,13 @@ void write_dump(EXCEPTION_POINTERS* ep) {
                                      MiniDumpWithUnloadedModules),
                        &info, nullptr, nullptr);
     CloseHandle(f);
-    if (!ok) {
-        DeleteFileW(path);
-        dump_state.store(0, std::memory_order_release);
-    } else {
-        dump_state.store(2, std::memory_order_release);
-    }
+    if (!ok) DeleteFileW(path);
     // the path in UTF-8 for the log (%ls would go through the C runtime's locale: a CJK user or folder name garbled or
-    // cut); into a buffer of the module's own, not the stack (written once: `dumped` / dump_state)
+    // cut); into a buffer of the module's own, not the stack (still guarded by dump_state == 1)
     static char shown[MAX_PATH * 6];
     if (!WideCharToMultiByte(CP_UTF8, 0, path, -1, shown, int(sizeof shown), nullptr, nullptr)) std::strcpy(shown, "?");
     log("[nr]   minidump %s: %s", shown, ok ? "written" : "FAILED");
+    dump_state.store(ok ? 2 : 0, std::memory_order_release);
 }
 
 void report_exception(const char* label, EXCEPTION_POINTERS* ep, std::atomic<int>& quota) {
@@ -223,7 +220,8 @@ LONG WINAPI on_unhandled_exception(EXCEPTION_POINTERS* ep) {
 std::string where_address(const void* at) { return where(reinterpret_cast<DWORD64>(at)); }
 
 void install_crash_watch(void* host_addr) {
-    if (handler) return;
+    bool expected = false;
+    if (!installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
     HMODULE self_mod = nullptr;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(&install_crash_watch), &self_mod))
@@ -250,18 +248,18 @@ void install_crash_watch(void* host_addr) {
     }
     // First in line: a game's or another hook's own handler may end the process before a later one is asked (PBZ:
     // games ended with nothing logged). Filtered to our own modules and stack so benign host SEH is untouched.
-    handler = AddVectoredExceptionHandler(1, &on_exception);
+    handler.store(AddVectoredExceptionHandler(1, &on_exception), std::memory_order_release);
     prev_uef = SetUnhandledExceptionFilter(&on_unhandled_exception);
 }
 
 void remove_crash_watch() {
-    if (handler) RemoveVectoredExceptionHandler(handler);
-    handler = nullptr;
+    if (PVOID h = handler.exchange(nullptr, std::memory_order_acq_rel)) RemoveVectoredExceptionHandler(h);
     auto cur = SetUnhandledExceptionFilter(prev_uef);
     if (cur != &on_unhandled_exception) SetUnhandledExceptionFilter(cur);
     prev_uef = nullptr;
     g_self_begin = g_self_end = 0;
     g_host_begin = g_host_end = 0;
+    installed.store(false, std::memory_order_release);
 }
 
 }  // namespace nr::pe

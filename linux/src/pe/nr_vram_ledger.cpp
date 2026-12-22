@@ -30,12 +30,14 @@ std::unordered_map<uint64_t, Entry> g_d3d;   // by our own key
 std::unordered_map<uint64_t, Entry> g_ext;   // add_external's, by the caller's key
 uint64_t g_next_key = 1;
 uint32_t g_device_local = ~0u;               // memory types (bits) that are device-local; all until known
-PFN_vkAllocateMemory g_real_allocate = nullptr;
-PFN_vkFreeMemory g_real_free = nullptr;
+std::atomic<PFN_vkAllocateMemory> g_real_allocate{nullptr};
+std::atomic<PFN_vkFreeMemory> g_real_free{nullptr};
 
 VKAPI_ATTR VkResult VKAPI_CALL allocate(VkDevice device, const VkMemoryAllocateInfo* info,
                                         const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
-    const VkResult r = g_real_allocate(device, info, callbacks, memory);
+    const PFN_vkAllocateMemory real = g_real_allocate.load(std::memory_order_acquire);
+    if (!real) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = real(device, info, callbacks, memory);
     if (r == VK_SUCCESS && info && memory && *memory) {
         std::lock_guard<std::mutex> guard(g_lock);
         g_vk[uint64_t(*memory)] = Entry{info->allocationSize, info->memoryTypeIndex, t_tag, uint64_t(uintptr_t(device))};
@@ -48,7 +50,8 @@ VKAPI_ATTR void VKAPI_CALL release(VkDevice device, VkDeviceMemory memory, const
         std::lock_guard<std::mutex> guard(g_lock);
         g_vk.erase(uint64_t(memory));
     }
-    g_real_free(device, memory, callbacks);
+    const PFN_vkFreeMemory real = g_real_free.load(std::memory_order_acquire);
+    if (real) real(device, memory, callbacks);
 }
 
 // IUnknown's id (not from uuid.lib, which not every link of this file takes)
@@ -90,11 +93,13 @@ int owner_index(int owner) { return owner >= 0 && owner < kNetworkChoices ? owne
 void install_vulkan() {
     std::lock_guard<std::mutex> guard(g_lock);
     if (nr_vk_p_vkAllocateMemory != reinterpret_cast<void*>(&allocate)) {
-        g_real_allocate = reinterpret_cast<PFN_vkAllocateMemory>(nr_vk_p_vkAllocateMemory);
+        g_real_allocate.store(reinterpret_cast<PFN_vkAllocateMemory>(nr_vk_p_vkAllocateMemory),
+                              std::memory_order_release);
         nr_vk_p_vkAllocateMemory = reinterpret_cast<void*>(&allocate);
     }
     if (nr_vk_p_vkFreeMemory != reinterpret_cast<void*>(&release)) {
-        g_real_free = reinterpret_cast<PFN_vkFreeMemory>(nr_vk_p_vkFreeMemory);
+        g_real_free.store(reinterpret_cast<PFN_vkFreeMemory>(nr_vk_p_vkFreeMemory),
+                          std::memory_order_release);
         nr_vk_p_vkFreeMemory = reinterpret_cast<void*>(&release);
     }
 }
@@ -134,18 +139,49 @@ namespace {
 // The bytes a texel of a DXGI format holds (0: not known here).
 uint32_t texel_bytes(DXGI_FORMAT f) {
     switch (f) {
-        case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_TYPELESS: return 16;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return 16;
+        case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT:
+        case DXGI_FORMAT_R32G32B32_TYPELESS: return 12;
         case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-        case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_TYPELESS: return 8;
+        case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R16G16B16A16_SNORM:
+        case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+        case DXGI_FORMAT_R32G32_TYPELESS: return 8;
         case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R8G8B8A8_SNORM:
         case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-        case DXGI_FORMAT_R11G11B10_FLOAT: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_TYPELESS:
-        case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_TYPELESS: return 4;
-        case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R8G8_UNORM: return 2;
-        case DXGI_FORMAT_R8_UNORM: return 1;
+        case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM:
+        case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_D24_UNORM_S8_UINT: return 4;
+        case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_SNORM:
+        case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM: case DXGI_FORMAT_R8G8_UINT:
+        case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R8G8_TYPELESS: return 2;
+        case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_R8_UINT:
+        case DXGI_FORMAT_R8_SINT: case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_A8_UNORM: return 1;
         default: return 0;
     }
+}
+uint64_t tex2d_bytes(uint32_t width, uint32_t height, uint32_t array_size, uint32_t mip_levels,
+                     uint32_t sample_count, DXGI_FORMAT format) {
+    const uint32_t bpp = texel_bytes(format);
+    if (!bpp || !width || !height || !array_size) return 0;
+    const uint64_t samples = sample_count ? sample_count : 1u;
+    uint64_t per_slice = 0;
+    uint32_t w = width, h = height;
+    const uint32_t max_mips = mip_levels ? mip_levels : 32u;
+    for (uint32_t m = 0; m < max_mips; ++m) {
+        per_slice += uint64_t(w) * h * bpp;
+        if (w == 1 && h == 1) break;
+        if (w > 1) w >>= 1;
+        if (h > 1) h >>= 1;
+    }
+    return per_slice * array_size * samples;
 }
 // `bytes` under `kind` (the thread's network) while `child` lives (its private data holds the tracker).
 template <class Child> void track_child(Child* child, uint64_t bytes, Kind kind) {
@@ -178,7 +214,7 @@ void track_d3d11(ID3D11Resource* resource, Kind kind) {
             t->GetDesc(&d);
             t->Release();
             if (d.Usage != D3D11_USAGE_DEFAULT) return;
-            bytes = uint64_t(d.Width) * d.Height * d.ArraySize * texel_bytes(d.Format);
+            bytes = tex2d_bytes(d.Width, d.Height, d.ArraySize, d.MipLevels, d.SampleDesc.Count, d.Format);
         }
     } else if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
         ID3D11Buffer* b = nullptr;
@@ -205,7 +241,7 @@ void track_d3d10(ID3D10Resource* resource, Kind kind) {
             t->GetDesc(&d);
             t->Release();
             if (d.Usage != D3D10_USAGE_DEFAULT) return;
-            bytes = uint64_t(d.Width) * d.Height * d.ArraySize * texel_bytes(d.Format);
+            bytes = tex2d_bytes(d.Width, d.Height, d.ArraySize, d.MipLevels, d.SampleDesc.Count, d.Format);
         }
     } else if (dim == D3D10_RESOURCE_DIMENSION_BUFFER) {
         ID3D10Buffer* b = nullptr;
@@ -255,5 +291,6 @@ void build_totals(uint32_t build, uint64_t out[kKinds]) {
     for (const auto& [memory, e] : g_vk)
         if (e.tag.build == build && e.type < 32 && (g_device_local >> e.type) & 1u) out[e.tag.kind] += e.bytes;
     for (const auto& [key, e] : g_d3d) if (e.tag.build == build) out[e.tag.kind] += e.bytes;
+    for (const auto& [key, e] : g_ext) if (e.tag.build == build) out[e.tag.kind] += e.bytes;
 }
 }  // namespace nr::vram

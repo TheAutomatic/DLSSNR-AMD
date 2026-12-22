@@ -350,6 +350,8 @@ struct NgxFeature {
     int preset = 0;
     int ui_correction = 1;
     nr::dlssnr::Controls6 controls;
+    unsigned int in_flight = 0;
+    bool released = false;
 };
 
 std::mutex g_feature_lock;
@@ -359,6 +361,17 @@ std::set<NgxFeature*> g_features;
 NgxFeature* live(const NVSDK_NGX_Handle* handle) {
     auto* f = reinterpret_cast<NgxFeature*>(const_cast<NVSDK_NGX_Handle*>(handle));
     return g_features.count(f) ? f : nullptr;
+}
+
+void destroy_feature(NgxFeature* f) {
+    if (f->api == NgxFeature::Api::Vulkan) {
+        if (f->foreign) forwarder().vk_release(f->foreign);
+        else if (f->model) nr::dlssnr::release_vk(f->model);
+    } else {
+        if (f->foreign) forwarder().release(f->foreign);
+        else if (f->model) nr::dlssnr::release_d3d12(f->model);
+    }
+    delete f;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -706,13 +719,16 @@ NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandLi
 }
 
 NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle* handle) {
-    std::lock_guard<std::mutex> guard(g_feature_lock);
-    NgxFeature* f = live(handle);
-    if (!f) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
-    g_features.erase(f);
-    if (f->foreign) forwarder().release(f->foreign);
-    else if (f->model) nr::dlssnr::release_d3d12(f->model);
-    delete f;
+    NgxFeature* to_destroy = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_feature_lock);
+        NgxFeature* f = live(handle);
+        if (!f) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
+        g_features.erase(f);
+        f->released = true;
+        if (f->in_flight == 0) to_destroy = f;
+    }
+    if (to_destroy) destroy_feature(to_destroy);
     return NVSDK_NGX_Result_Success;
 }
 
@@ -780,6 +796,7 @@ NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommand
 
     nr::dlssnr::Feature* model = f->model;
     void* foreign = f->foreign;
+    ++f->in_flight;
     guard.unlock();   // the model has its own lock, and evaluate records a whole frame under it
 
     const int result =
@@ -795,6 +812,13 @@ NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommand
                                              depth, motion, output, width, height, depth_rect,
                                              motion_rect, static_cast<int>(depth_inverted),
                                              static_cast<int>(reset), controls, mv_x, mv_y);
+
+    NgxFeature* to_destroy = nullptr;
+    {
+        std::lock_guard<std::mutex> done(g_feature_lock);
+        if (--f->in_flight == 0 && f->released) to_destroy = f;
+    }
+    if (to_destroy) destroy_feature(to_destroy);
 
     // The model answers 0 for "bad arguments", which is not an NGX code; everything else already is.
     if (result == 0) return NVSDK_NGX_Result_FAIL_InvalidParameter;
@@ -967,13 +991,16 @@ NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_VULKAN_CreateFeature(NrVkCommandBuffer cmd,
 }
 
 NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle* handle) {
-    std::lock_guard<std::mutex> guard(g_feature_lock);
-    NgxFeature* f = live(handle);
-    if (!f) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
-    g_features.erase(f);
-    if (f->foreign) forwarder().vk_release(f->foreign);
-    else if (f->model) nr::dlssnr::release_vk(f->model);
-    delete f;
+    NgxFeature* to_destroy = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_feature_lock);
+        NgxFeature* f = live(handle);
+        if (!f) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
+        g_features.erase(f);
+        f->released = true;
+        if (f->in_flight == 0) to_destroy = f;
+    }
+    if (to_destroy) destroy_feature(to_destroy);
     return NVSDK_NGX_Result_Success;
 }
 
@@ -1030,6 +1057,7 @@ NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(NrVkCommandBuffer cm
 
     nr::dlssnr::Feature* model = f->model;
     void* foreign = f->foreign;
+    ++f->in_flight;
     guard.unlock();
 
     const int result =
@@ -1045,6 +1073,13 @@ NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(NrVkCommandBuffer cm
                                           depth, motion, output, width, height, depth_rect, motion_rect,
                                           static_cast<int>(depth_inverted), static_cast<int>(reset),
                                           controls, mv_x, mv_y);
+
+    NgxFeature* to_destroy = nullptr;
+    {
+        std::lock_guard<std::mutex> done(g_feature_lock);
+        if (--f->in_flight == 0 && f->released) to_destroy = f;
+    }
+    if (to_destroy) destroy_feature(to_destroy);
 
     // The Vulkan model answers -1 for "bad arguments or not an image view"; everything else is an NGX
     // code already.

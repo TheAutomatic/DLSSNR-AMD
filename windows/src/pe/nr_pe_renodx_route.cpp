@@ -5,6 +5,7 @@
 namespace nr::pe::renodx_route {
 namespace {
 std::atomic<bool> hooked{false};
+std::atomic<uint64_t> encode_seq{0};
 std::atomic<uint64_t> encodes{0};
 std::atomic<bool> encode_hdr{false};
 std::atomic<uint64_t> encode_extent{0};
@@ -67,22 +68,46 @@ CallLayer::~CallLayer() { t_call_layer = previous; }
 int call_layer() { return t_call_layer; }
 
 Encode last_encode() {
-    const uint64_t e = encode_extent.load();
-    return {encodes.load(), encode_hdr.load(), uint32_t(e), uint32_t(e >> 32)};
+    for (;;) {
+        const uint64_t s1 = encode_seq.load(std::memory_order_acquire);
+        if (s1 & 1u) continue;
+        const uint64_t e = encode_extent.load(std::memory_order_relaxed);
+        const uint64_t c = encodes.load(std::memory_order_relaxed);
+        const bool h = encode_hdr.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (encode_seq.load(std::memory_order_relaxed) == s1)
+            return {c, h, uint32_t(e), uint32_t(e >> 32)};
+    }
 }
+std::atomic<uint64_t> seen_seq{0};
 std::atomic<uint64_t> seen_count{0};
 std::atomic<bool> seen_linear{false};
 std::atomic<float> seen_white{0.f};
-EncodeSeen encode_seen() { return {seen_count.load(), seen_linear.load(), seen_white.load()}; }
+EncodeSeen encode_seen() {
+    for (;;) {
+        const uint64_t s1 = seen_seq.load(std::memory_order_acquire);
+        if (s1 & 1u) continue;
+        const uint64_t c = seen_count.load(std::memory_order_relaxed);
+        const bool l = seen_linear.load(std::memory_order_relaxed);
+        const float w = seen_white.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (seen_seq.load(std::memory_order_relaxed) == s1)
+            return {c, l, w};
+    }
+}
 void note_encode_seen(bool linear, float white_point) {
-    seen_linear.store(linear);
-    seen_white.store(white_point);
-    seen_count.fetch_add(1);
+    seen_seq.fetch_add(1, std::memory_order_acq_rel);
+    seen_linear.store(linear, std::memory_order_relaxed);
+    seen_white.store(white_point, std::memory_order_relaxed);
+    seen_count.fetch_add(1, std::memory_order_relaxed);
+    seen_seq.fetch_add(1, std::memory_order_release);
 }
 void note_encode(bool hdr, uint32_t width, uint32_t height) {
-    encode_hdr.store(hdr);
-    encode_extent.store(uint64_t(width) | uint64_t(height) << 32);
-    encodes.fetch_add(1);
+    encode_seq.fetch_add(1, std::memory_order_acq_rel);
+    encode_hdr.store(hdr, std::memory_order_relaxed);
+    encode_extent.store(uint64_t(width) | uint64_t(height) << 32, std::memory_order_relaxed);
+    encodes.fetch_add(1, std::memory_order_relaxed);
+    encode_seq.fetch_add(1, std::memory_order_release);
 }
 
 namespace {
