@@ -1263,6 +1263,7 @@ public:
         // records into one not-yet-submitted command list each keep their own tables, however many there are.
         const uint64_t frame = frames_;
         b->refresh_copied(frame);
+        b->refresh_executed(frame);
         // This record's execution token, into a slot whose previous holder the GPU has executed. A stack of many
         // passes records that many frames into one still-unsubmitted list, so the block grows when the CPU has
         // outrun it; the old one is retired behind the completion of the last record that reads it. Done before

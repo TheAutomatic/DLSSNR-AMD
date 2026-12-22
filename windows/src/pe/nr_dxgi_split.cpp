@@ -39,7 +39,11 @@ using nr::pe::log;
 
 HMODULE self = nullptr;
 HMODULE dxvk = nullptr, system_dxgi = nullptr;
-INIT_ONCE dxvk_once = INIT_ONCE_STATIC_INIT, system_once = INIT_ONCE_STATIC_INIT;
+INIT_ONCE dxvk_once = INIT_ONCE_STATIC_INIT, system_once = INIT_ONCE_STATIC_INIT,
+          attach_log_once = INIT_ONCE_STATIC_INIT;
+bool attach_loaded = false, attach_ok = false;
+DWORD attach_error = 0;
+wchar_t attach_got[MAX_PATH]{};
 std::wstring driver_store;  // lower case, with the trailing backslash
 
 std::wstring lower(std::wstring s) {
@@ -69,15 +73,32 @@ std::wstring system_dir() {
     return std::wstring(dir, n) + L"\\";
 }
 
+void log_system_check(const char* how, bool loaded, bool ok, const wchar_t* got, DWORD error) {
+    const std::string got_u8 = loaded ? nr::u8::narrow(got) : std::string("not loaded");
+    log("[nr] dxgi split: system DXGI %s: %s%s (error %lu)", how, got_u8.c_str(),
+        loaded && !ok ? " - not the system file" : "", error);
+}
+
+BOOL CALLBACK flush_attach_log(PINIT_ONCE, PVOID, PVOID*) {
+    log_system_check("at load", attach_loaded, attach_ok, attach_got, attach_error);
+    return TRUE;
+}
+
 // The module only if it really is System32's dxgi.dll - not OptiScaler answering for the name.
-HMODULE checked_system(HMODULE m, const char* how) {
+HMODULE checked_system(HMODULE m, const char* how, bool defer_log = false) {
     const DWORD error = m ? 0 : GetLastError();
     wchar_t got[MAX_PATH]{};
     const DWORD n = m ? GetModuleFileNameW(m, got, MAX_PATH) : 0;
     const bool ok = m && m != self && lower(std::wstring(got, n)) == lower(system_dir() + L"dxgi.dll");
-    const std::string got_u8 = m ? nr::u8::narrow(got) : std::string("not loaded");
-    log("[nr] dxgi split: system DXGI %s: %s%s (error %lu)", how, got_u8.c_str(),
-        m && !ok ? " - not the system file" : "", error);
+    if (defer_log) {
+        attach_loaded = m != nullptr;
+        attach_ok = ok;
+        attach_error = error;
+        std::wcsncpy(attach_got, got, MAX_PATH - 1);
+        attach_got[MAX_PATH - 1] = L'\0';
+    } else {
+        log_system_check(how, m != nullptr, ok, got, error);
+    }
     return ok ? m : nullptr;
 }
 
@@ -116,6 +137,7 @@ bool from_driver(const char** who) {
 }
 
 FARPROC target(const char* name) {
+    InitOnceExecuteOnce(&attach_log_once, flush_attach_log, nullptr, nullptr);
     const char* who = nullptr;
     if (from_driver(&who)) {
         InitOnceExecuteOnce(&system_once, load_system, nullptr, nullptr);
@@ -173,7 +195,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(instance);
         driver_store = lower(system_dir() + L"DriverStore\\");
         system_dxgi = checked_system(LoadLibraryExW((system_dir() + L"dxgi.dll").c_str(), nullptr, 0),
-                                     "at load");
+                                     "at load", true);
     }
     return TRUE;
 }

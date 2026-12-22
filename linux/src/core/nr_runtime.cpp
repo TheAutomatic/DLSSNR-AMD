@@ -808,6 +808,8 @@ struct Runtime::Impl {
         t.vars.clear();
         for (auto& e : t.extra) { e.sampler = VK_NULL_HANDLE; retiring.emplace_back(e, recordings + kRetireAfter, gpu_uses); }
         t.extra.clear();
+        t.hcur = 0;
+        slot_pairs.clear();
         for (auto& f : features) f.second.slot = -1;
     }
     // Released features, and the recording count at which their images may be

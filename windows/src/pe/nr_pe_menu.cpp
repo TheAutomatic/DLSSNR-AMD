@@ -1714,13 +1714,6 @@ struct D3D12Overlay {
         if (!w || !h) return;
         ImGui::SetCurrentContext(menu_ui.context);
         if (!menu_ui.input(w, h)) { trace("closed"); return; }
-        IDXGISwapChain3* sc3 = nullptr;
-        check(sc->QueryInterface(IID_PPV_ARGS(&sc3)), "IDXGISwapChain3");
-        const UINT index = sc3->GetCurrentBackBufferIndex();
-        sc3->Release();
-        ID3D12Resource* back = nullptr;
-        check(sc->GetBuffer(index, IID_PPV_ARGS(&back)), "GetBuffer");
-        struct Hold { ID3D12Resource*& r; ~Hold() { release(r); } } hold{back};
         if (!ensure_menu(w, h)) { trace("skipped: the menu image"); return; }
         const Encoding enc = encoding_of(sc, desc.BufferDesc.Format);
         ID3D12PipelineState* compose = pipeline(desc.BufferDesc.Format);
@@ -1742,6 +1735,23 @@ struct D3D12Overlay {
         list->SetDescriptorHeaps(1, &srvs);
         ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
         transition(list, menu, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        // Grab the current back buffer only after one-time font/PSO/ImGui uploads finish, so a concurrent
+        // frame-generation Present thread cannot rotate it out from under this command list.
+        IDXGISwapChain3* sc3 = nullptr;
+        ID3D12Resource* back = nullptr;
+        const char* step = "IDXGISwapChain3";
+        HRESULT hr = sc->QueryInterface(IID_PPV_ARGS(&sc3));
+        if (SUCCEEDED(hr) && sc3) {
+            const UINT index = sc3->GetCurrentBackBufferIndex();
+            sc3->Release();
+            step = "GetBuffer";
+            hr = sc->GetBuffer(index, IID_PPV_ARGS(&back));
+        }
+        if (FAILED(hr) || !back) {
+            (void)list->Close();
+            check(FAILED(hr) ? hr : E_FAIL, step);
+        }
+        struct Hold { ID3D12Resource*& r; ~Hold() { release(r); } } hold{back};
         // over the back buffer, which is in PRESENT (COMMON) at a Present
         device->CreateRenderTargetView(back, nullptr, back_rtv);
         transition(list, back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1869,7 +1879,42 @@ template <class T> void let_go_idle(std::map<void*, Kept<T>>& m, std::chrono::st
 // queue. Not let go by time: a swap chain that stops presenting (a minimised game) and presents again from a thread
 // that executed nothing would have no other way to its queue. Let go when a swap chain is made again at the same
 // address, when its queue's device is removed, and the oldest beyond kCreatedKept (a game making chain after chain).
-struct CreatedQueue { IDXGISwapChain* sc; HWND hwnd; ID3D12CommandQueue* queue; };
+// Whether a and b are one COM object (the same IUnknown).
+bool same_com_object(IUnknown* a, IUnknown* b) {
+    if (a == b) return a != nullptr;
+    if (!a || !b) return false;
+    IUnknown* ua = nullptr;
+    IUnknown* ub = nullptr;
+    const bool ok = SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ua))) &&
+                    SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ub))) &&
+                    ua && ua == ub;
+    if (ua) ua->Release();
+    if (ub) ub->Release();
+    return ok;
+}
+// Underlying native D3D12 device behind a proxy/wrapper (ReShade, Streamline): a 1-descriptor heap
+// reports the native device via GetDevice(). Returns an AddRef'd pointer (or `dev` AddRef'd on fallback).
+ID3D12Device* native_device_of(ID3D12Device* dev, bool* unwrapped = nullptr) {
+    if (unwrapped) *unwrapped = false;
+    if (!dev) return nullptr;
+    if (dev->GetDeviceRemovedReason() == S_OK) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = 1;
+        ID3D12DescriptorHeap* heap = nullptr;
+        if (SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
+            ID3D12Device* nat = nullptr;
+            const bool ok = SUCCEEDED(heap->GetDevice(IID_PPV_ARGS(&nat))) && nat;
+            heap->Release();
+            if (ok) { if (unwrapped) *unwrapped = true; return nat; }
+            release(nat);
+        }
+    }
+    dev->AddRef();
+    return dev;
+}
+struct CreatedQueue { IDXGISwapChain* sc; HWND hwnd; ID3D12CommandQueue* queue; ID3D12Device* native_dev; };
+void drop_created(CreatedQueue& e) { release(e.queue); release(e.native_dev); }
 std::mutex g_created_mutex;
 std::vector<CreatedQueue> g_created;   // oldest first
 constexpr size_t kCreatedKept = 8;
@@ -1879,25 +1924,35 @@ bool queue_removed(ID3D12CommandQueue* q) {
     release(d);
     return removed;
 }
-ID3D12CommandQueue* created_queue(IDXGISwapChain* sc) {   // AddRef'd; null: not seen made
+ID3D12CommandQueue* created_queue(IDXGISwapChain* sc, ID3D12Device** native_out = nullptr) {   // AddRef'd; null: not seen made
     std::lock_guard<std::mutex> g(g_created_mutex);
     for (auto it = g_created.begin(); it != g_created.end();) {
-        if (queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); continue; }
-        if (sc && it->sc == sc) { it->queue->AddRef(); return it->queue; }
+        if (queue_removed(it->queue)) { drop_created(*it); it = g_created.erase(it); continue; }
+        if (sc && it->sc == sc) {
+            if (native_out) {
+                *native_out = it->native_dev;
+                if (it->native_dev) it->native_dev->AddRef();
+            }
+            it->queue->AddRef();
+            return it->queue;
+        }
         ++it;
     }
     return nullptr;
 }
-// The queues swap chains for this window were made with (each AddRef'd).
-std::vector<ID3D12CommandQueue*> created_queues_for_window(HWND hwnd) {
-    std::vector<ID3D12CommandQueue*> out;
+// The queues swap chains for this window were made with (each AddRef'd, paired with its cached AddRef'd native device).
+std::vector<std::pair<ID3D12CommandQueue*, ID3D12Device*>> created_queues_for_window(HWND hwnd) {
+    std::vector<std::pair<ID3D12CommandQueue*, ID3D12Device*>> out;
     if (!hwnd) return out;
     std::lock_guard<std::mutex> g(g_created_mutex);
     for (auto it = g_created.begin(); it != g_created.end();) {
-        if (queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); continue; }
-        if (it->hwnd == hwnd && std::find(out.begin(), out.end(), it->queue) == out.end()) {
+        if (queue_removed(it->queue)) { drop_created(*it); it = g_created.erase(it); continue; }
+        if (it->hwnd == hwnd && std::none_of(out.begin(), out.end(), [&](const auto& e) {
+                return same_com_object(e.first, it->queue);
+            })) {
             it->queue->AddRef();
-            out.push_back(it->queue);
+            if (it->native_dev) it->native_dev->AddRef();
+            out.emplace_back(it->queue, it->native_dev);
         }
         ++it;
     }
@@ -1906,21 +1961,22 @@ std::vector<ID3D12CommandQueue*> created_queues_for_window(HWND hwnd) {
 // Whether queue `q` belongs to device `target` - the same object, or (a proxy device, Streamline's) the native device
 // under it: the one this queue's menu overlay heap reports (`lock_held`: g_mutex held, g_d3d12 readable), else a
 // one-descriptor heap made on the queue's device on the same adapter.
-bool queue_on_device(ID3D12CommandQueue* q, ID3D12Device* target, bool lock_held) {
+bool queue_on_device(ID3D12CommandQueue* q, ID3D12Device* target, bool lock_held, ID3D12Device* known_native = nullptr) {
     if (!q || !target) return false;
+    if (known_native && same_com_object(known_native, target)) return true;
     ID3D12Device* owner = nullptr;
     if (FAILED(q->GetDevice(IID_PPV_ARGS(&owner))) || !owner) return false;
-    if (owner == target) { owner->Release(); return true; }
+    if (same_com_object(owner, target)) { owner->Release(); return true; }
     bool ok = false;
     if (lock_held) {
         const auto it = g_d3d12.find(q);
         if (it != g_d3d12.end() && it->second.overlay && it->second.overlay->rtvs) {
             ID3D12Device* nat = nullptr;
-            ok = SUCCEEDED(it->second.overlay->rtvs->GetDevice(IID_PPV_ARGS(&nat))) && nat == target;
+            ok = SUCCEEDED(it->second.overlay->rtvs->GetDevice(IID_PPV_ARGS(&nat))) && same_com_object(nat, target);
             release(nat);
         }
     }
-    if (!ok && owner->GetDeviceRemovedReason() == S_OK && target->GetDeviceRemovedReason() == S_OK) {
+    if (!ok && !known_native && owner->GetDeviceRemovedReason() == S_OK && target->GetDeviceRemovedReason() == S_OK) {
         const LUID la = owner->GetAdapterLuid(), lb = target->GetAdapterLuid();
         if (la.LowPart == lb.LowPart && la.HighPart == lb.HighPart) {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -1929,7 +1985,7 @@ bool queue_on_device(ID3D12CommandQueue* q, ID3D12Device* target, bool lock_held
             ID3D12DescriptorHeap* heap = nullptr;
             if (SUCCEEDED(owner->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
                 ID3D12Device* nat = nullptr;
-                ok = SUCCEEDED(heap->GetDevice(IID_PPV_ARGS(&nat))) && nat == target;
+                ok = SUCCEEDED(heap->GetDevice(IID_PPV_ARGS(&nat))) && same_com_object(nat, target);
                 release(nat);
                 heap->Release();
             }
@@ -1955,19 +2011,7 @@ T* swapchain_get_device_checked(IDXGISwapChain* sc) {
     unk->Release();
     return verified;
 }
-// Whether a and b are one COM object (the same IUnknown).
-bool same_com_object(IUnknown* a, IUnknown* b) {
-    if (a == b) return a != nullptr;
-    if (!a || !b) return false;
-    IUnknown* ua = nullptr;
-    IUnknown* ub = nullptr;
-    const bool ok = SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ua))) &&
-                    SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ub))) &&
-                    ua && ua == ub;
-    if (ua) ua->Release();
-    if (ub) ub->Release();
-    return ok;
-}
+// Whether a and b are one COM object (the same IUnknown): defined above CreatedQueue.
 
 // The menu over this swap chain's back buffer, before its Present. Never throws.
 // NR Control is drawn as OptiScaler draws its own menu (its wrapper of the real swap chain, under every proxy): at the
@@ -1977,6 +2021,7 @@ bool same_com_object(IUnknown* a, IUnknown* b) {
 // frames only where the generator made them from the back buffer at that Present; a generator that takes the game's
 // frame earlier (a game dispatching FSR frame generation itself, DLSS-G through NGX) showed it on every other frame.
 std::atomic<ULONGLONG> g_system_drawn_ms{0};   // NR Control drawn at the system's Present then
+std::atomic<ULONGLONG> g_system_no_queue_ms{0}; // System D3D12 Present seen with no resolved queue
 std::atomic<bool> g_dxgi_suppressed{false};
 // `known`: the game's own swap chain's queue (D3D12) or device (D3D11), given by draw_game while the system's Present
 // has not drawn the menu for a second (it is not hooked, or sees no presents) - the menu drawn there, no hooks run;
@@ -2047,34 +2092,40 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
                 (d12dev = swapchain_get_device_checked<ID3D12Device>(sc))) {
                 // the queue it was made with (frame generation's presenting thread may execute nothing), else the
                 // direct queue this thread executed on last
-                if ((q12 = created_queue(sc)) && !queue_on_device(q12, d12dev, menu_here)) release(q12);
+                ID3D12Device* created_nat = nullptr;
+                if ((q12 = created_queue(sc, &created_nat)) && !queue_on_device(q12, d12dev, menu_here, created_nat)) release(q12);
+                release(created_nat);
                 if (ID3D12CommandQueue* last = q12 ? nullptr : last_direct_queue())
                     if (queue_on_device(last, d12dev, menu_here)) { q12 = last; q12->AddRef(); }
+                size_t cands_n = 0;
+                bool ambiguous = false;
                 if (!q12) {   // a queue a swap chain for this window was made with - only when exactly one is this device's
                     DXGI_SWAP_CHAIN_DESC wd{};
                     if (SUCCEEDED(sc->GetDesc(&wd)) && wd.OutputWindow) {
-                        const auto cands = created_queues_for_window(wd.OutputWindow);
+                        auto cands = created_queues_for_window(wd.OutputWindow);
+                        cands_n = cands.size();
                         ID3D12CommandQueue* unique = nullptr;
-                        bool ambiguous = false;
-                        for (ID3D12CommandQueue* c : cands) {
-                            if (queue_on_device(c, d12dev, menu_here)) {
+                        for (const auto& [c, c_nat] : cands) {
+                            if (queue_on_device(c, d12dev, menu_here, c_nat)) {
                                 if (!unique) unique = c;
                                 else ambiguous = true;
                             }
                         }
                         if (unique && !ambiguous) { q12 = unique; q12->AddRef(); }
-                        for (ID3D12CommandQueue* c : cands) c->Release();
+                        for (auto& [c, c_nat] : cands) { c->Release(); release(c_nat); }
                     }
                 }
                 release(d12dev);
                 if (!q12) {   // no frame executed on this thread yet: next Present
+                    g_system_no_queue_ms.store(GetTickCount64(), std::memory_order_relaxed);
                     // said (the first three, then every 1000th): a Present thread of frame generation's that never
                     // executes a list would leave the menu off its frames - it would flicker
                     static std::atomic<uint64_t> skipped{0};
                     const uint64_t n = ++skipped;
                     if (n <= 3 || n % 1000 == 0)
                         say("a Present on thread " + std::to_string(GetCurrentThreadId()) + " has no D3D12 queue to draw on; "
-                            "the menu is not on that frame (" + std::to_string(n) + " so far)");
+                            "the menu is not on that frame (" + std::to_string(n) + " so far; " +
+                            std::to_string(cands_n) + " window candidate(s)" + (ambiguous ? ", ambiguous" : "") + ")");
                     t_inside = false;
                     return;
                 }
@@ -2150,7 +2201,10 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
                 g_api_name = "D3D12";
                 k.overlay->present(sc);
             }
-            if (!known) g_system_drawn_ms = GetTickCount64();
+            if (!known) {
+                g_system_drawn_ms = GetTickCount64();
+                g_system_no_queue_ms.store(0, std::memory_order_relaxed);
+            }
         } else if (g_failed_for != sc) {
             g_failed_for = sc;
             IUnknown* u = nullptr;
@@ -2427,11 +2481,14 @@ void vulkan_forget(VkDevice device, VkSwapchainKHR sc) {
 void watch_queues(ID3D12Device* device) {
     static std::once_flag once;
     std::call_once(once, [device] {
-        ID3D12Device* const real_dev = nr::pe::split::unwrap_d3d12_object(device);   // (under Streamline's proxy)
+        ID3D12Device* const unwrapped = nr::pe::split::unwrap_d3d12_object(device);   // (under Streamline's proxy)
+        ID3D12Device* real_dev = native_device_of(unwrapped);   // (under ReShade's wrapper too)
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         ID3D12CommandQueue* q = nullptr;
-        if (!real_dev || FAILED(real_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) || !q) {
+        const bool ok = real_dev && SUCCEEDED(real_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) && q;
+        release(real_dev);
+        if (!ok) {
             say("no queue to learn the swap chains' queue from; no menu over D3D12 swap chains");
             return;
         }
@@ -2464,13 +2521,24 @@ void note_swapchain_queue(IDXGISwapChain* swap_chain, ID3D12CommandQueue* queue)
     HWND hwnd = nullptr;
     DXGI_SWAP_CHAIN_DESC sd{};
     if (SUCCEEDED(swap_chain->GetDesc(&sd))) hwnd = sd.OutputWindow;
+    ID3D12Device* native_dev = nullptr;
+    {
+        ID3D12Device* owner = nullptr;
+        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&owner))) && owner) {
+            bool unwrapped = false;
+            ID3D12Device* nat = native_device_of(owner, &unwrapped);
+            if (unwrapped && nat) native_dev = nat;
+            else release(nat);
+            owner->Release();
+        }
+    }
     std::lock_guard<std::mutex> g(g_created_mutex);
     for (auto it = g_created.begin(); it != g_created.end();)
-        if (it->sc == swap_chain || queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); }
+        if (it->sc == swap_chain || queue_removed(it->queue)) { drop_created(*it); it = g_created.erase(it); }
         else ++it;
-    while (g_created.size() >= kCreatedKept) { g_created.front().queue->Release(); g_created.erase(g_created.begin()); }
+    while (g_created.size() >= kCreatedKept) { drop_created(g_created.front()); g_created.erase(g_created.begin()); }
     queue->AddRef();
-    g_created.push_back({swap_chain, hwnd, queue});
+    g_created.push_back({swap_chain, hwnd, queue, native_dev});
 }
 void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame) {
     if (!swap_chain || !device) return;
@@ -2480,6 +2548,19 @@ void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame) {
     if (now - g_system_drawn_ms.load() < 1000) {   // drawn at the system's Present, on every frame shown
         if (new_frame) g_game_frame_new = true;     // (its first one after this does the frame's bookkeeping)
         return;
+    }
+    const ULONGLONG noq_ms = g_system_no_queue_ms.load(std::memory_order_relaxed);
+    if (noq_ms && (now <= noq_ms || now - noq_ms < 1000)) {
+        ID3D12CommandQueue* q12 = nullptr;
+        const bool is_d12 = SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&q12))) && q12;
+        release(q12);
+        if (is_d12) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true, std::memory_order_relaxed))
+                say("system D3D12 Present is active without a resolved queue; skipping the game's swap chain fallback to avoid device removal");
+            if (new_frame) g_game_frame_new = true;
+            return;
+        }
     }
     // the fallback: drawn here, and this game frame's bookkeeping done here - not again at the system's Present when it
     // takes over (the layer rows would read "not run" for a frame)

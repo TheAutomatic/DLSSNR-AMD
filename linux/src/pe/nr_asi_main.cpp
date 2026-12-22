@@ -10885,10 +10885,6 @@ bool d11_route_ready(ID3D11Device* device) {
     g_route_queue.store(g_d11.queue);
     g_route_family.store(g_d11.family);
     g_route_device.store(hd.device);
-    // the builds' uploads under DXVK's own submission-queue lock, as the ReShade route's D3D11 path takes it (DXVK's
-    // submissions: its lock, then the per-queue one inside our detour of vkQueueSubmit - the same order)
-    if (rc == int(NVSDK_NGX_Result_Success))
-        nr::dlssnr::vk_queue_lock([interop] { interop->LockSubmissionQueue(); }, [interop] { interop->ReleaseSubmissionQueue(); });
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = g_d11.family;
@@ -10911,6 +10907,9 @@ bool d11_route_ready(ID3D11Device* device) {
         interop->Release();
         return false;
     }
+    // the builds' uploads under DXVK's own submission-queue lock, as the ReShade route's D3D11 path takes it (DXVK's
+    // submissions: its lock, then the per-queue one inside our detour of vkQueueSubmit - the same order)
+    nr::dlssnr::vk_queue_lock([interop] { interop->LockSubmissionQueue(); }, [interop] { interop->ReleaseSubmissionQueue(); });
     device->AddRef();
     g_d11.device = device;
     g_d11.interop = interop;

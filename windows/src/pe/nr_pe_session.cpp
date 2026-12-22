@@ -4348,8 +4348,11 @@ Session::~Session() {
     if (impl_->neutral_mv_memory) vkFreeMemory(impl_->handles.device, impl_->neutral_mv_memory, nullptr);
     if (impl_->pool) vkDestroyCommandPool(impl_->handles.device, impl_->pool, nullptr);
     if (impl_->raw11_pool) {   // nothing freed while the GPU may still run it (not done in 2 s: left as it is)
-        if (vkWaitForFences(impl_->handles.device, Impl::kRaw11, impl_->raw11_fence, VK_TRUE, 2000000000ull) == VK_SUCCESS) {
-            for (VkFence f : impl_->raw11_fence) if (f) vkDestroyFence(impl_->handles.device, f, nullptr);
+        VkFence live[Impl::kRaw11];
+        uint32_t n = 0;
+        for (VkFence f : impl_->raw11_fence) if (f) live[n++] = f;
+        if (n == 0 || vkWaitForFences(impl_->handles.device, n, live, VK_TRUE, 2000000000ull) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < n; ++i) vkDestroyFence(impl_->handles.device, live[i], nullptr);
             vkDestroyCommandPool(impl_->handles.device, impl_->raw11_pool, nullptr);
         }
     }
@@ -4378,8 +4381,12 @@ bool Session::wait_idle() {
     nr::pe::watchdog::Phase phase("waiting for NR's GPU work (session wait_idle)");
     bool done = impl_->wait_for_own_cmd();
     for (auto& slot : impl_->slots) done = impl_->wait_slot(slot) && done;
-    if (impl_->raw11_pool)   // the D3D10/11 raw recordings (HUD FIX and the compare tools on the ReShade route)
-        done = vkWaitForFences(impl_->handles.device, Impl::kRaw11, impl_->raw11_fence, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
+    if (impl_->raw11_pool) {   // the D3D10/11 raw recordings (HUD FIX and the compare tools on the ReShade route)
+        VkFence live[Impl::kRaw11];
+        uint32_t n = 0;
+        for (VkFence f : impl_->raw11_fence) if (f) live[n++] = f;
+        if (n > 0) done = vkWaitForFences(impl_->handles.device, n, live, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
+    }
     for (VkFence f : impl_->part_fence)   // (ReShade's Vulkan path) frame reuse's parts submitted in lists of the session's
         if (f) done = vkWaitForFences(impl_->handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
     if (impl_->bdev) impl_->bdev->wait_idle();
