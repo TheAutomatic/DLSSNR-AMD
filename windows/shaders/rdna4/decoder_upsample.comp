@@ -44,17 +44,16 @@ void main() {
     const uint so=(pc.skip+at(t,c0))/4u, dq=(pc.dst+at(t,c0))/4u, pq=(pc.src+it*512u+c0)/4u;
     const fe4m3vec4 s0=data4[so], s1=data4[so+1u];
     const f16vec4 p0=projected4[pq], p1=projected4[pq+1u];
-    NR_E4M3 q[8];
+    NR_F16 v[8];
     for(uint cc=0u;cc<8u;++cc) {
         const uint c=c0+cc;
         const NR_E4M3 sk=cc<4u?s0[cc]:s1[cc-4u];
         const NR_F16 pr=cc<4u?p0[cc]:p1[cc-4u];
         NR_F16 residual=NR_F16(NR_F16(sk)*gain[pc.gain_off+c]);
-        NR_F16 value=NR_F16(pr+residual);
-        q[cc]=nr_quant_e4m3(value);
+        v[cc]=NR_F16(pr+residual);
     }
-    data4[dq]=fe4m3vec4(q[0],q[1],q[2],q[3]);
-    data4[dq+1u]=fe4m3vec4(q[4],q[5],q[6],q[7]);
+    data4[dq]=nr_quant4_h(f16vec4(v[0],v[1],v[2],v[3]));
+    data4[dq+1u]=nr_quant4_h(f16vec4(v[4],v[5],v[6],v[7]));
 #elif NR_DECUPS_VEC > 1
     // NR_DECUPS_VEC consecutive channels per invocation; each element's
     // arithmetic is the scalar expression below, unchanged.

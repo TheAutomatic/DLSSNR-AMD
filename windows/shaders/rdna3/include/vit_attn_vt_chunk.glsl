@@ -80,8 +80,7 @@
 #endif
                     f16vec2 pp = nr_vit_exp2(a);
 #if NR_VQP
-                    pp = f16vec2(nr_quant_e4m3(pp.x * NR_F16(ps)),
-                                 nr_quant_e4m3(pp.y * NR_F16(ps)));
+                    pp = nr_quant_pair(pp * NR_F16(ps));
 #endif
                     pv[c >> 1] = pp;
                     // The e4m3 rounding of the probability; the denominator keeps `pp`.

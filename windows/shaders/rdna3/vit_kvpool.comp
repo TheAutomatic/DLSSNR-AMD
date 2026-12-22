@@ -34,8 +34,7 @@ void main() {
     if ((pc.hmask & (1u << head)) == 0u || (((head < 16u ? pc.code0 : pc.code1) >> (2u * (head & 15u))) & 3u) != sh) return;
     const uint cb = (part == 0u ? 1024u : 2048u) + head * 32u;
     if (tp >= np) {
-        const fe4m3vec4 z = fe4m3vec4(nr_quant_e4m3(NR_F16(0.0)), nr_quant_e4m3(NR_F16(0.0)), nr_quant_e4m3(NR_F16(0.0)),
-                                      nr_quant_e4m3(NR_F16(0.0)));
+        const fe4m3vec4 z = f16vec4(0.0hf);
         for (uint q = 0u; q < 8u; ++q) act_x4[nr_at4(t0 + tp, cb + 4u * q)] = z;
         return;
     }
@@ -56,7 +55,7 @@ void main() {
     const float s = (part == 0u && (pc.flags & 255u) != 0u) ? (n2 > 0.0 ? inversesqrt(n2) : 0.0) : 1.0 / float(fy * fx);
     for (uint q = 0u; q < 8u; ++q) {
         const vec4 o = v[q] * s;
-        act_x4[nr_at4(t0 + tp, cb + 4u * q)] = fe4m3vec4(nr_quant_e4m3(NR_F16(o.x)), nr_quant_e4m3(NR_F16(o.y)),
-                                                          nr_quant_e4m3(NR_F16(o.z)), nr_quant_e4m3(NR_F16(o.w)));
+        act_x4[nr_at4(t0 + tp, cb + 4u * q)] = fe4m3vec4(nr_quant_pair(f16vec2(NR_F16(o.x), NR_F16(o.y))),
+                                                          nr_quant_pair(f16vec2(NR_F16(o.z), NR_F16(o.w))));
     }
 }

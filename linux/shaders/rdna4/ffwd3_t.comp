@@ -75,6 +75,10 @@ pc;
     const uint ix=(base)/4u + ((row)/32u)*((K)/16u)*128u + ((k)/16u)*128u + (gl_LocalInvocationID.x%32u)*4u; \
     const fe4m3vec4 v0=wpair4[ix],v1=wpair4[ix+1u],v2=wpair4[ix+2u],v3=wpair4[ix+3u]; \
     for(int c=0;c<4;++c) {w0[c]=v0[c];w0[c+4]=v1[c];w1[c]=v2[c];w1[c+4]=v3[c];} }
+#define NR_FFWD_LOAD2_PRE(w0,w1,base4_l,row,k,K) { \
+    const uint ix=(base4_l) + ((row)/32u)*((K)/16u)*128u + ((k)/16u)*128u; \
+    const fe4m3vec4 v0=wpair4[ix],v1=wpair4[ix+1u],v2=wpair4[ix+2u],v3=wpair4[ix+3u]; \
+    for(int c=0;c<4;++c) {w0[c]=v0[c];w0[c+4]=v1[c];w1[c]=v2[c];w1[c+4]=v3[c];} }
 #define S1_N(n) { \
     NR_FRAG_A w0,w1; \
     NR_FFWD_LOAD2(w0,w1,agrp,uint(n)*32u,k,pc.C) \
@@ -244,6 +248,9 @@ void main() {
             fe4m3vec2 q=nr_ffwd_quant(f16vec2(acc1[n][m][c],acc1[n][m][c+1]));
             r[n][m][c]=q.x;r[n][m][c+1]=q.y;
         }
+    const uint q_lane4 = (gl_LocalInvocationID.x % 32u) * 4u;
+    const uint q0grp4_l = q0grp / 4u + q_lane4;
+    const uint q2grp4_l = q2grp / 4u + q_lane4;
     for (uint chunk = 0u; chunk < 4u; ++chunk) {
         uint jbase = chunk * 64u;
         NR_FRAG_ACC acc2[4][2];
@@ -251,7 +258,7 @@ void main() {
         for (uint k = 0u; k < 4u; ++k)
             for(uint n=0u;n<4u;n+=2u) {
                 NR_FRAG_A w0,w1;
-                NR_FFWD_LOAD2(w0,w1,q0grp,jbase+n*16u,k*16u,64u)
+                NR_FFWD_LOAD2_PRE(w0,w1,q0grp4_l,jbase+n*16u,k*16u,64u)
                 for (int m = 0; m < 2; ++m) { NR_MMA(acc2[n][m],w0,r[k][m]);NR_MMA(acc2[n+1u][m],w1,r[k][m]); }
             }
         NR_FRAG_B h[4][2];
@@ -263,7 +270,7 @@ void main() {
         for (uint k = 0u; k < 4u; ++k)
             for(uint n=0u;n<4u;n+=2u) {
                 NR_FRAG_A w0,w1;
-                NR_FFWD_LOAD2(w0,w1,q2grp,n*16u,jbase+k*16u,256u)
+                NR_FFWD_LOAD2_PRE(w0,w1,q2grp4_l,n*16u,jbase+k*16u,256u)
                 for (int m = 0; m < 2; ++m) { NR_MMA(acc3[n][m],w0,h[k][m]);NR_MMA(acc3[n+1u][m],w1,h[k][m]); }
             }
     }
@@ -341,13 +348,16 @@ void main() {
         }
     NR_FRAG_ACC acc3[4][NR_FFWD_TPW];
     for (int n = 0; n < 4; ++n) for (int m = 0; m < NR_FFWD_TPW; ++m) acc3[n][m] = NR_ACC_ZERO;
+    const uint q_lane4 = (gl_LocalInvocationID.x % 32u) * 4u;
+    const uint q0grp4_l = q0grp / 4u + q_lane4;
+    const uint q2grp4_l = q2grp / 4u + q_lane4;
     for (uint chunk = 0u; chunk < 8u; ++chunk) {
         uint jbase = chunk * 32u;
         NR_FRAG_ACC acc2[2][NR_FFWD_TPW];
         for (int n = 0; n < 2; ++n) for (int m = 0; m < NR_FFWD_TPW; ++m) acc2[n][m] = NR_ACC_ZERO;
         for (uint k = 0u; k < 4u; ++k) {
             NR_FRAG_A w0,w1;
-            NR_FFWD_LOAD2(w0,w1,q0grp,jbase,k*16u,64u)
+            NR_FFWD_LOAD2_PRE(w0,w1,q0grp4_l,jbase,k*16u,64u)
             for (int m = 0; m < NR_FFWD_TPW; ++m) { NR_MMA(acc2[0][m],w0,r[k][m]);NR_MMA(acc2[1][m],w1,r[k][m]); }
         }
         NR_FRAG_B h[2][NR_FFWD_TPW];
@@ -359,7 +369,7 @@ void main() {
         for (uint k = 0u; k < 2u; ++k)
             for(uint n=0u;n<4u;n+=2u) {
                 NR_FRAG_A w0,w1;
-                NR_FFWD_LOAD2(w0,w1,q2grp,n*16u,jbase+k*16u,256u)
+                NR_FFWD_LOAD2_PRE(w0,w1,q2grp4_l,n*16u,jbase+k*16u,256u)
                 for (int m = 0; m < NR_FFWD_TPW; ++m) { NR_MMA(acc3[n][m],w0,h[k][m]);NR_MMA(acc3[n+1u][m],w1,h[k][m]); }
             }
     }

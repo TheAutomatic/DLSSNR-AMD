@@ -488,7 +488,7 @@ fe4m3vec2 nr_quant_pair(f16vec2 v) {
 NR_E4M3 nr_quant_e4m3(NR_F16 v) {
     return NR_E4M3(clamp(v, NR_F16(-448.0), NR_F16(448.0)));
 }
-NR_E4M3 nr_quant_e4m3(float v) { return nr_quant_e4m3(NR_F16(v)); }
+NR_E4M3 nr_quant_e4m3(float v) { return nr_quant_e4m3(NR_F16(clamp(v, -448.0, 448.0))); }
 fe4m3vec2 nr_quant_pair32(vec2 x) {
     return nr_quant_pair(f16vec2(clamp(x, vec2(-448.0), vec2(448.0))));
 }

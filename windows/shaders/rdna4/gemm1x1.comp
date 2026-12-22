@@ -705,6 +705,7 @@ void nr_finish_tile(uint tok0, uint ch0, uint wave, uint lane) {   // NOLINT
     const uint pixel = linear % (pc.crow * pc.rows);
     sdx = pixel % pc.crow; sdy = pixel / pc.crow;
     s_oob = (pc.ds_raster != 2u && (spy >= writer_rows || spx >= pc.raster)) ||
+        (pc.ds_raster == 2u && (spx >= pc.crow || spy >= pc.rows)) ||
         sdx >= pc.otx * 4u || dst_group >= pc.N / 16u;
     // C32's native DS epilogue clears the padded output rectangle using the
     // consumer's padded plane stride, after storing with the unpadded stride.
@@ -722,7 +723,7 @@ void nr_finish_tile(uint tok0, uint ch0, uint wave, uint lane) {   // NOLINT
     // carried those 36 tokens into a warm cast over the whole picture. Rows
     // were already zero, so extents whose width/32 is a multiple of 4 (1920,
     // 2560, 3840) never showed it; render resolutions such as 960 or 1344 did.
-    if (pc.clear_x != 0u && (sdx >= pc.clear_x || sdy >= pc.clear_y))
+    if ((pc.clear_x != 0u && sdx >= pc.clear_x) || (pc.clear_y != 0u && sdy >= pc.clear_y))
         for (int v = 0; v < 8; ++v) outv[v] = NR_F16(0.0);
     const uint ob = (pc.o_off
                      + (((sdy / 4u) * pc.otx + sdx / 4u) * (pc.N / 16u) + dst_group) * 256u
@@ -868,7 +869,7 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
     const uint rq = (pc.r_off + tile + tk * 16u + c8) / 4u;
     const fe4m3vec4 r0 = act_e4m3x4[rq], r1 = act_e4m3x4[rq + 1u];
 #endif
-    NR_E4M3 qv[8];
+    NR_F16 vh[8];
     for (int c = 0; c < 8; ++c) {
         float raw = a[c];
 #ifdef NR_NO_RESIDUAL
@@ -883,9 +884,10 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
         NR_F16 v = NR_F16(NR_ACT_APPLY(raw + float(g) * float(r)));
 #endif
 #endif
-        qv[c] = nr_quant_e4m3(v);
+        vh[c] = v;
     }
-    const fe4m3vec4 q0 = fe4m3vec4(qv[0], qv[1], qv[2], qv[3]), q1 = fe4m3vec4(qv[4], qv[5], qv[6], qv[7]);
+    const fe4m3vec4 q0 = nr_quant4_h(f16vec4(vh[0], vh[1], vh[2], vh[3]));
+    const fe4m3vec4 q1 = nr_quant4_h(f16vec4(vh[4], vh[5], vh[6], vh[7]));
     const uint t = tok0 + tk;
 #if NR_OUT_PERM == 1
     // Raster token -> tile position (see the unswapped NR_OUT_PERM note).
@@ -922,9 +924,6 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
 #if NR_OUT_PERM
     NR_E4M3 qv[8];
 #endif
-#if NR_POOL_FRAG
-    NR_F16 pvv[8];
-#endif
     NR_F16 vh[8];
 #else
     NR_FRAG_ACC16 result;
@@ -957,9 +956,6 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
 #ifdef NR_OUT_E4M3
         // Windows: the eight values quantised four at a time after the loop (nr_quant4_h).
         vh[c] = v;
-#if NR_POOL_FRAG
-        pvv[c] = v;
-#endif
 #else
         result[c] = v;
 #endif
@@ -990,38 +986,45 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
     // keeps the tiled store and adds the raster copy at p_off (the forward
     // repack after FinalHead). pc.W/pc.rows are the ViT raster; rows == 0 turns
     // the copy off. Same bytes as the repack, which moves y < rows only.
+    const uint perm_tw = pc.W / 4u, perm_nt = pc.N / 16u, perm_cb = ch0 / 16u;
     for (uint g = 0u; g < 2u; ++g) {
         const uint t = tok0 + row0 + 4u * g;
 #if NR_OUT_PERM == 1
         const uint y = t / pc.W, x = t % pc.W;
-        const uint d = ((y / 4u) * (pc.W / 4u) + x / 4u) * 16u + (y % 4u) * 4u;
-        const uint base = pc.o_off + ((d / 16u) * (pc.N / 16u) + ch0 / 16u) * 256u + (d % 16u) * 16u + col;
+        const uint d = ((y / 4u) * perm_tw + x / 4u) * 16u + (y % 4u) * 4u;
+        const uint base = pc.o_off + ((d / 16u) * perm_nt + perm_cb) * 256u + (d % 16u) * 16u + col;
 #else
         const uint tt = t / 16u;
-        const uint y = (tt / (pc.W / 4u)) * 4u + (t % 16u) / 4u, x = (tt % (pc.W / 4u)) * 4u;
+        const uint y = (tt / perm_tw) * 4u + (t % 16u) / 4u, x = (tt % perm_tw) * 4u;
         const uint d = y * pc.W + x;
-        const uint base = pc.p_off + ((d / 16u) * (pc.N / 16u) + ch0 / 16u) * 256u + (d % 16u) * 16u + col;
+        const uint base = pc.p_off + ((d / 16u) * perm_nt + perm_cb) * 256u + (d % 16u) * 16u + col;
 #endif
         if (y < pc.rows)
             for (uint c = 0u; c < 4u; ++c) act_e4m3[base + 16u * c] = qv[4u * g + c];
     }
 #endif
 #if NR_POOL_FRAG
-    for (uint b = 0u; b < 2u; ++b) {
-        const uint row = row0 + 2u * b, c0 = 2u * b;
-        const uint tiles_x = pc.W / 4u;
-        const uint tx = (tok0 / 16u) % tiles_x, ty = (tok0 / 16u) / tiles_x;
-        const uint ox = 2u * tx + (row % 4u) / 2u;
-        const uint oy = 2u * ty + (row / 4u) / 2u;
-        const uint ow = ((pc.W + 1u) / 2u + 3u) & ~3u;
-        const uint oh = ((pc.rows + 1u) / 2u + 3u) & ~3u;
-        if (pc.rows != 0u && oy >= oh) continue;
-        const uint otok = ((oy / 4u) * (ow / 4u) + ox / 4u) * 16u + 4u * (oy % 4u) + (ox % 4u);
-        const NR_F16 pa = NR_F16(float(pvv[c0]) + float(pvv[c0 + 1u]));
-        const NR_F16 pc2 = NR_F16(float(pvv[c0 + 4u]) + float(pvv[c0 + 5u]));
-        const NR_F16 pv = NR_F16(NR_F16(pa + pc2) * NR_F16(0.25));
-        act_e4m3[pc.p_off + ((otok / 16u) * (pc.N / 16u) + ch0 / 16u) * 256u + (otok % 16u) * 16u + col] =
-            nr_quant_e4m3(pv);
+    const uint pool_tiles_x = pc.W / 4u;
+    const uint pool_t16 = tok0 / 16u;
+    const uint pool_tx = pool_t16 % pool_tiles_x, pool_ty = pool_t16 / pool_tiles_x;
+    const uint pool_ow = ((pc.W + 1u) / 2u + 3u) & ~3u;
+    const uint pool_oh = ((pc.rows + 1u) / 2u + 3u) & ~3u;
+    const uint pool_oy = 2u * pool_ty + (row0 / 4u) / 2u;
+    const uint pool_nt = pc.N / 16u, pool_cb = ch0 / 16u;
+    if (pc.rows == 0u || pool_oy < pool_oh) {
+        const uint pool_ow4 = pool_ow / 4u;
+        const uint pool_oy4 = (pool_oy / 4u) * pool_ow4;
+        const uint pool_oym = 4u * (pool_oy % 4u);
+        for (uint b = 0u; b < 2u; ++b) {
+            const uint row = row0 + 2u * b, c0 = 2u * b;
+            const uint ox = 2u * pool_tx + (row % 4u) / 2u;
+            const uint otok = (pool_oy4 + ox / 4u) * 16u + pool_oym + (ox % 4u);
+            const NR_F16 pa = NR_F16(float(vh[c0]) + float(vh[c0 + 1u]));
+            const NR_F16 pc2 = NR_F16(float(vh[c0 + 4u]) + float(vh[c0 + 5u]));
+            const NR_F16 pv = NR_F16(NR_F16(pa + pc2) * NR_F16(0.25));
+            act_e4m3[pc.p_off + ((otok / 16u) * pool_nt + pool_cb) * 256u + (otok % 16u) * 16u + col] =
+                nr_quant_e4m3(pv);
+        }
     }
 #endif
 #if defined(NR_OUT_E4M3) && NR_OUT_PERM == 1
@@ -1072,6 +1075,7 @@ layout(set=0, binding=3, std430) readonly buffer QkvScale { float qkv_scale[]; }
     sum = sum + other; }   /* Windows: one packed add (LLPC scalarised the per-component form) */
 void nr_finish_qkv_pair(NR_FRAG_ACC a, NR_FRAG_ACC b, uint tok0, uint ch0, uint lane) {
     if (tok0 >= pc.M) return;
+    const NR_F16 scale = ch0 < 1024u ? NR_F16(qkv_scale[pc.r_off + ch0 / 32u]) : NR_F16(0.0);
     NR_FRAG_E4M3 out0, out1;
     for (int c=0;c<8;c+=2) {
 #if NR_QKV_SOURCE_ORDER
@@ -1094,7 +1098,6 @@ void nr_finish_qkv_pair(NR_FRAG_ACC a, NR_FRAG_ACC b, uint tok0, uint ch0, uint 
             x=x*inv; y=y*inv;
             if (ch0 < 1024u) {
                 x=x*f16vec2(NR_F16(sqrt(32.0))); y=y*f16vec2(NR_F16(sqrt(32.0)));
-                NR_F16 scale=NR_F16(qkv_scale[pc.r_off+ch0/32u]);
                 x=x*f16vec2(scale); y=y*f16vec2(scale);
             }
 #else
@@ -1106,7 +1109,6 @@ void nr_finish_qkv_pair(NR_FRAG_ACC a, NR_FRAG_ACC b, uint tok0, uint ch0, uint 
             }
             x=x*inv; y=y*inv;
             if (ch0 < 1024u) {
-                NR_F16 scale=NR_F16(qkv_scale[pc.r_off+ch0/32u]);
                 x=x*f16vec2(scale); y=y*f16vec2(scale);
             }
 #endif

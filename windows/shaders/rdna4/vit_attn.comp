@@ -556,12 +556,13 @@ void main() {
         // The host must not set mode bit 1 (interleave) with this build.
         {
             for (uint n = 0u; n < 2u; ++n) {
-                NR_E4M3 qv[8];
-                for (int c = 0; c < 8; ++c)
-                    qv[c] = nr_quant_e4m3(NR_F16(NR_F16(ctx[b][n][c]) * inv));
                 const uint o4 = nr_at(pc.o_off, q, qbase + n * 16u + row0, uint(NR_C)) >> 2;
-                act_x4[o4] = fe4m3vec4(qv[0], qv[1], qv[2], qv[3]);
-                act_x4[o4 + 1u] = fe4m3vec4(qv[4], qv[5], qv[6], qv[7]);
+                act_x4[o4] = nr_quant4_h(f16vec4(
+                    NR_F16(ctx[b][n][0]), NR_F16(ctx[b][n][1]),
+                    NR_F16(ctx[b][n][2]), NR_F16(ctx[b][n][3])) * f16vec4(inv));
+                act_x4[o4 + 1u] = nr_quant4_h(f16vec4(
+                    NR_F16(ctx[b][n][4]), NR_F16(ctx[b][n][5]),
+                    NR_F16(ctx[b][n][6]), NR_F16(ctx[b][n][7])) * f16vec4(inv));
             }
             continue;
         }

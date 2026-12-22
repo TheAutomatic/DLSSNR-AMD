@@ -18,7 +18,8 @@
 
 bool nr_style_grade_closed_valid(NrGrade g) {
     return g.black == 0.0 && g.white == 1.0 && g.tint1 == 0.0 && g.tint2 == 0.0 && g.gamma == 0.0 && g.sat_power == 0.0 &&
-           g.band0 == 0.0 && g.band1 == 0.0 && g.band2 == 0.0 && g.band3 == 0.0 && g.band4 == 0.0 && g.saturation <= 0.0;
+           g.band0 == 0.0 && g.band1 == 0.0 && g.band2 == 0.0 && g.band3 == 0.0 && g.band4 == 0.0 &&
+           g.saturation <= 0.0 && g.saturation >= -1.0;
 }
 
 // nr_style_grade(style, base, rgb, intensity) in closed form (same arguments and result).

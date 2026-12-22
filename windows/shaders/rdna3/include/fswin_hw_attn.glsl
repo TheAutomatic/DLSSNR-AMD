@@ -117,8 +117,11 @@
                     out_context[c + 1] = qp.y;
                 }
 #else
-                for (int c = 0; c < 8; ++c)
-                    out_context[c] = nr_quant_e4m3(NR_F16(a[m][c]));
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 qp = nr_quant_pair(f16vec2(NR_F16(a[m][c]), NR_F16(a[m][c + 1])));
+                    out_context[c] = qp.x;
+                    out_context[c + 1] = qp.y;
+                }
 #endif
 #if NR_HWAVES
                 // Over this wave's own V tiles for dim fragment e, which the j
@@ -140,8 +143,11 @@
                     NR_OPPUT(cq[m][hh * NR_DF + e], c, qp)
                 }
 #else
-                for (int c = 0; c < 8; ++c)
-                    cq[m][hh * NR_DF + e][c] = nr_quant_e4m3(NR_F16(a[m][c]));
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 qp = nr_quant_pair(f16vec2(NR_F16(a[m][c]), NR_F16(a[m][c + 1])));
+                    cq[m][hh * NR_DF + e][c] = qp.x;
+                    cq[m][hh * NR_DF + e][c + 1] = qp.y;
+                }
 #endif
 #endif
             }

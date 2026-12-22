@@ -132,10 +132,17 @@ layout(set = 0, binding = NR_TC_WBIND, std430) readonly buffer NrTChainW { uint 
 // a frame complete it (high 12 bits); ~0 = nothing to wait for.
 #define NR_TC_WAIT_TILE(nr_tile_id) { \
             const uint nr_tx = nr_tc_w[nr_ttb + uint(nr_tile_id)]; \
-            if (nr_tx != 0xFFFFFFFFu) \
-                while (nr_tb != 0u && subgroupBroadcastFirst(atomicAdd(nr_tc_u[nr_twt + (nr_tx & 0xFFFFFu)], 0u)) \
-                       < (nr_tx >> 20u) * nr_te) \
-                    --nr_tb; }
+            if (nr_tx != 0xFFFFFFFFu) { \
+                const uint nr_tt = (nr_tx >> 20u) * nr_te; \
+                const uint nr_ta = nr_twt + (nr_tx & 0xFFFFFu); \
+                while (nr_tb != 0u) { \
+                    uint nr_tv = 0u; \
+                    if (subgroupElect()) \
+                        nr_tv = atomicLoad(nr_tc_u[nr_ta], gl_ScopeDevice, \
+                                           gl_StorageSemanticsBuffer, gl_SemanticsAcquire); \
+                    if (subgroupBroadcastFirst(nr_tv) >= nr_tt) break; \
+                    --nr_tb; \
+                } } }
 #define NR_TC_WAIT_END \
             if (nr_tb == 0u && subgroupElect()) atomicMax(nr_tc_u[nr_tc_w[nr_tc_rec + 5u]], 1u); \
         } \

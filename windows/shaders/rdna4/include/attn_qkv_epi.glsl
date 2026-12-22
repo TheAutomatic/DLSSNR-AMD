@@ -8,6 +8,7 @@
             // shares, (((t0+t4)+(t2+t6))+((t1+t5)+(t3+t7))) with t_c = s_c +
             // s_{c+8}; stride 8 is the other lane half, 4,2,1 are in the lane.
             // Each pair add is commutative bit for bit, so this is that value.
+            const f16vec2 qk_scale = f16vec2(NR_F16(wgt_f32[pc.s_off + h]), NR_F16(1.0));
             for (int i = 0; i < NR_AM; ++i) {
                 NR_FRAG_E4M3 vfr0, vfr1, qf0, qf1, kf0, kf1;
 #if NR_ATTN_EDGE
@@ -15,8 +16,7 @@
 #else
                 [[dont_flatten]] if (nr_tile_oob(mtok0 / 16u + uint(i))) {
 #endif
-                    const f16vec2 zscale = f16vec2(NR_F16(wgt_f32[pc.s_off + h]), NR_F16(1.0));
-                    precise f16vec2 zs = f16vec2(0.0hf) * zscale;
+                    precise f16vec2 zs = f16vec2(0.0hf) * qk_scale;
                     const fe4m3vec2 zq = nr_attn_quant(zs), zv = nr_attn_quant(f16vec2(0.0hf));
                     for (int cc = 0; cc < 8; ++cc) {
                         qf0[cc] = zq.x; qf1[cc] = zq.x; kf0[cc] = zq.y; kf1[cc] = zq.y;
@@ -28,24 +28,24 @@
                         vfr0[cc] = v.x; vfr1[cc] = v.y;
                     }
                     f16vec2 qk0[8], qk1[8];
-                    precise f16vec2 t[8];
+                    precise vec2 t[8];
                     for (int c = 0; c < 8; ++c) {
                         qk0[c] = f16vec2(NR_F16(qacc[i][0][c]), NR_F16(qacc[i][2][c]));
                         qk1[c] = f16vec2(NR_F16(qacc[i][1][c]), NR_F16(qacc[i][3][c]));
-                        precise f16vec2 sq0 = qk0[c] * qk0[c], sq1 = qk1[c] * qk1[c];
-                        precise f16vec2 sum = sq0 + sq1;
-                        t[c] = sum + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sum), 16u));
+                        const vec2 q0f = vec2(qk0[c]), q1f = vec2(qk1[c]);
+                        precise vec2 sq0 = q0f * q0f, sq1 = q1f * q1f;
+                        precise vec2 sum = sq0 + sq1;
+                        t[c] = sum + subgroupShuffleXor(sum, 16u);
                     }
-                    precise f16vec2 u0 = t[0] + t[4], u1 = t[1] + t[5], u2 = t[2] + t[6], u3 = t[3] + t[7];
-                    precise f16vec2 v0 = u0 + u2, v1 = u1 + u3;
-                    precise f16vec2 w = v0 + v1;
+                    precise vec2 u0 = t[0] + t[4], u1 = t[1] + t[5], u2 = t[2] + t[6], u3 = t[3] + t[7];
+                    precise vec2 v0 = u0 + u2, v1 = u1 + u3;
+                    precise vec2 w = v0 + v1;
                     const f16vec2 norm = f16vec2(
-                        NR_F16(inversesqrt(float(max(w.x, NR_F16(0.000062))))),
-                        NR_F16(inversesqrt(float(max(w.y, NR_F16(0.000062))))));
-                    const f16vec2 scale = f16vec2(NR_F16(wgt_f32[pc.s_off + h]), NR_F16(1.0));
+                        NR_F16(inversesqrt(max(w.x, 0.000062))),
+                        NR_F16(inversesqrt(max(w.y, 0.000062))));
                     for (int c = 0; c < 8; ++c) {
                         precise f16vec2 n0 = qk0[c] * norm, n1 = qk1[c] * norm;
-                        precise f16vec2 scaled0 = n0 * scale, scaled1 = n1 * scale;
+                        precise f16vec2 scaled0 = n0 * qk_scale, scaled1 = n1 * qk_scale;
                         const fe4m3vec2 q0 = nr_attn_quant(scaled0), q1 = nr_attn_quant(scaled1);
                         qf0[c] = q0.x; kf0[c] = q0.y; qf1[c] = q1.x; kf1[c] = q1.y;
                     }
