@@ -341,7 +341,8 @@ struct Stage::Impl {
         ucuts.resize(uN-1);uerr.assign(uN-1,{});for(uint32_t k=0;k+1<uN;++k)ucuts[k]=float(k+1)/float(uN);
         runtime_dispatch::Scope physical_scope(host.instance,host.physical_dispatch);
         std::string why;
-        if(!ctx.adopt(host.instance,host.physical,host.device,host.queue,host.queue_family,&why))
+        const nr::arch::GpuArch arch = host.arch != nr::arch::GpuArch::unknown ? host.arch : nr::arch::of(host.physical, &why);
+        if(!ctx.set_arch(arch,&why) || !ctx.adopt(host.instance,host.physical,host.device,host.queue,host.queue_family,&why))
             throw std::runtime_error("frame reuse could not adopt the host device ("+why+")");
         auto make=[&](Image& im,VkFormat fmt,uint32_t w,uint32_t h) {
             im=ctx.image(std::max(w,1u),std::max(h,1u),fmt,true,false);im.layout=VK_IMAGE_LAYOUT_GENERAL;
@@ -720,7 +721,8 @@ struct Stage::Impl {
         const auto grid=c.guides;
         runtime_dispatch::Scope physical_scope(host.instance,host.physical_dispatch);
         std::string why;
-        if(!ctx.adopt(host.instance,host.physical,host.device,host.queue,host.queue_family,&why))
+        const nr::arch::GpuArch arch = host.arch != nr::arch::GpuArch::unknown ? host.arch : nr::arch::of(host.physical, &why);
+        if(!ctx.set_arch(arch,&why) || !ctx.adopt(host.instance,host.physical,host.device,host.queue,host.queue_family,&why))
             throw std::runtime_error("frame reuse could not adopt the host device ("+why+")");
         auto make=[&](Image& im,VkFormat fmt,uint32_t w=0,uint32_t h=0) {
             im=ctx.image(w?w:c.width,h?h:c.height,fmt,true,false);im.layout=VK_IMAGE_LAYOUT_GENERAL;

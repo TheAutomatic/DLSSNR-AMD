@@ -124,7 +124,10 @@ def main():
         glslang(a.arch, R / 'linux/shaders' / a.arch / base['source'], base['defines'] + v['add'],
                 out / 'temporal' / f'{name}.spv')
     grade = table['style_grade']
-    for suffix, add in (('_grade', grade['add']), ('_grade_accel', grade['accel_add'])):
+    grade_variants = [('_grade', grade['add'])]
+    if 'accel_add' in grade:
+        grade_variants.append(('_grade_accel', grade['accel_add']))
+    for suffix, add in grade_variants:
         for name in grade['pipelines']:
             e = pipelines[name]
             glslang(a.arch, R / 'linux/shaders' / a.arch / e['source'], e['defines'] + add, out / f'g_{name}{suffix}.spv')

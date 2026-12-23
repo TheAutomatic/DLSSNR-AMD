@@ -33,6 +33,7 @@ python3 linux/build/generate_device_chain.py toolchain/Vulkan-Headers "$out/gen/
 for n in CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra \
          CC_SMALL_FP8_OPTIMIZED-ultra; do
     par python3 linux/build/build_network.py "$NR_GPU_ARCH" --network "$n" --out "$out/network-$n" > /dev/null
+    par python3 linux/build/build_network.py rdna3 --network "$n" --out "$out/rdna3-network-$n" > /dev/null
 done
 
 par g++ -std=c++17 -O2 -fPIC -shared -Wl,-Bsymbolic -Wl,-z,defs -static-libstdc++ -static-libgcc \
@@ -90,4 +91,11 @@ cp -- "$out/network-CC_SMALL_FP8_OPTIMIZED-ultra"/g_* "$out/network-CC_SMALL_FP8
 cp -r -- "$out/network-CC_SMALL_FP8_OPTIMIZED-ultra/temporal" "$e/shaders/temporal"
 cp -r -- "linux/data/CC_SMALL_FP8_OPTIMIZED-ultra/$NR_GPU_ARCH"/. "$e/"
 rm -f -- "$e/CC_SMALL_FP8_OPTIMIZED_INT4.bin.sha256" "$e/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin.sha256"
+for n in CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra \
+         CC_SMALL_FP8_OPTIMIZED-ultra; do
+    r3e="$out/rdna3/$n/shaders"
+    mkdir -p -- "$r3e"
+    cp -- "$out/rdna3-network-$n"/g_* "$out/rdna3-network-$n"/*.txt "$r3e/"
+    cp -r -- "$out/rdna3-network-$n/temporal" "$r3e/temporal"
+done
 echo "$out: int4 networks$(for n in CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra CC_SMALL_FP8_OPTIMIZED-ultra; do echo -n " $n $(ls "$out/$n/shaders"/g_*.spv | wc -l)"; done) pipelines"

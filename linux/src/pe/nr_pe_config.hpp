@@ -206,6 +206,8 @@ void touch_config();
 uint64_t config_epoch();
 // [Log], with its comments (read by nr_pe_log.cpp; every route's file carries it).
 void write_log(FILE* f, bool enabled, bool clear);
+// [GPU] (Architecture = auto | rdna4 | rdna3), with its comments.
+void write_gpu(FILE* f);
 // [NRControl] (NR Control, the OptiScaler route's menu: its key), with its comments.
 void write_nrcontrol(FILE* f);
 // dlssnr-amd.ini missing in `folder`: the copy install.sh keeps (dlssnr-amd/dlssnr-amd.default.ini, the file as

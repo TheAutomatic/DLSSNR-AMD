@@ -386,6 +386,13 @@ if [[ "$arch" == x86_64 || "$arch" == i686 ]]; then
     cp -- "linux/data/CC_SMALL_FP8_OPTIMIZED-ultra/$NR_GPU_ARCH/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin.sha256" "$i4/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin.sha256"
     cp -- "$out/int4/parts/dlssnr-int4-weights" "$i4/"
     cp -- "linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-balanced/$NR_GPU_ARCH/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin.sha256" "$i4/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin.sha256"
+    # RDNA3 / RDNA3.5 INT4 shaders go directly into dlssnr-amd/rdna3/ (install.sh copies dlssnr-amd/ recursively,
+    # keeping compat.json layoutSchema 1 intact).
+    for n in CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra \
+             CC_SMALL_FP8_OPTIMIZED-ultra; do
+        mkdir -p -- "$pkg/dlssnr-amd/rdna3/$n"
+        cp -r -- "$out/int4/parts/rdna3/$n/shaders" "$pkg/dlssnr-amd/rdna3/$n/shaders"
+    done
 fi
 # CC_SMALL_FP8_OPTIMIZED/: what install.sh makes CC_SMALL_FP8_OPTIMIZED's weights with - the difference of its fitted
 # weights from CC_SMALL_FP8's (linux/data/CC_SMALL_FP8_OPTIMIZED: each changed entry XOR CC_SMALL_FP8's, so it holds none

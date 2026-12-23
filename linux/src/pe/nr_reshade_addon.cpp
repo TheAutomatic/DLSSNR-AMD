@@ -3959,6 +3959,7 @@ void fill_view() {
         // [Network] Model as the file has it (the session's want_net is the last call's: a layer's own network)
         view.net_want = uint32_t(std::clamp(config.network.model, 0, nr::kNetworkChoices - 1));
         view.net_known = 1;
+        view.gpu_rdna3 = st.gpu_rdna3 ? 1u : 0u;
         for (int n = 0; n < nr::kNetworkChoices; ++n)
             std::snprintf(view.net_why[n], sizeof view.net_why[n], "%s", st.unavailable[n].c_str());
         view.building = st.building ? 1u : 0u;

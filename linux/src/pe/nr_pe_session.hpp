@@ -519,6 +519,7 @@ class Session {
         // and why (the session's status)
         bool passed = false;
         std::string status;
+        bool gpu_rdna3 = false;         // running on RDNA3 / RDNA3.5 (FP16 matrices)
     };
     State state() const;
     // [Network] Model from the host's UI, as the hotkey does (the switch writes Model to the ini).

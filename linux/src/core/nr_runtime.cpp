@@ -107,11 +107,21 @@ VkDescriptorSet kernel_set(VkDevice device, VkDescriptorPool pool, const nrvk::K
     VkDescriptorSet set{};
     if (vkAllocateDescriptorSets(device, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
     const uint32_t nb = uint32_t(buffers.size()), ni = uint32_t(images.size());
-    std::vector<VkDescriptorBufferInfo> bi(nb);
+    std::vector<VkBuffer> bound(buffers);
+    if (k.twin_map && !k.twin_map->empty())
+        for (uint32_t b : k.twin_bindings) {
+            const auto twin = b < nb ? k.twin_map->find(buffers[b]) : k.twin_map->end();
+            if (twin != k.twin_map->end()) bound[b] = twin->second;
+        }
+    std::vector<uint32_t> alias_slots;
+    for (uint32_t a : k.alias_bindings)
+        if (a >= nrvk::Kernel::kAliasBase && a - nrvk::Kernel::kAliasBase < nb) alias_slots.push_back(a);
+    const uint32_t na = uint32_t(alias_slots.size());
+    std::vector<VkDescriptorBufferInfo> bi(nb + na);
     std::vector<VkDescriptorImageInfo> ii(ni);
-    std::vector<VkWriteDescriptorSet> w(nb + ni);
+    std::vector<VkWriteDescriptorSet> w(nb + ni + na);
     for (uint32_t i = 0; i < nb; ++i) {
-        bi[i] = {buffers[i], 0, VK_WHOLE_SIZE};
+        bi[i] = {bound[i], 0, VK_WHOLE_SIZE};
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = set; w[i].dstBinding = i; w[i].descriptorCount = 1;
         w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &bi[i];
@@ -124,7 +134,13 @@ VkDescriptorSet kernel_set(VkDevice device, VkDescriptorPool pool, const nrvk::K
                                                       : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         w[nb + i].pImageInfo = &ii[i];
     }
-    vkUpdateDescriptorSets(device, nb + ni, w.data(), 0, nullptr);
+    for (uint32_t i = 0; i < na; ++i) {
+        bi[nb + i] = {buffers[alias_slots[i] - nrvk::Kernel::kAliasBase], 0, VK_WHOLE_SIZE};
+        w[nb + ni + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[nb + ni + i].dstSet = set; w[nb + ni + i].dstBinding = alias_slots[i]; w[nb + ni + i].descriptorCount = 1;
+        w[nb + ni + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nb + ni + i].pBufferInfo = &bi[nb + i];
+    }
+    vkUpdateDescriptorSets(device, nb + ni + na, w.data(), 0, nullptr);
     return set;
 }
 
@@ -1400,7 +1416,19 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // development tree has build/ and artifacts/ at its root instead.
     const auto data = std::filesystem::is_directory(root / "dlssnr-amd") ? root / "dlssnr-amd" : root;
     const bool installed = data != root;
-    const auto network_shaders = installed ? data / "shaders" : root / "build";
+    std::string arch_how;
+    const nr::arch::GpuArch gpu_arch = host.arch != nr::arch::GpuArch::unknown
+        ? host.arch : nr::arch::of(host.physical, &arch_how);
+    const bool rdna3 = gpu_arch == nr::arch::GpuArch::rdna3;
+    nr::logf("[nr] GPU architecture: %s%s%s", nr::arch::name(gpu_arch),
+             arch_how.empty() ? "" : " (", arch_how.empty() ? "" : (arch_how + ")").c_str());
+    if (!nr::arch::has_network(gpu_arch))
+        throw std::runtime_error(std::string("NR has no network for this GPU's architecture (") +
+                                 nr::arch::name(gpu_arch) + (arch_how.empty() ? "" : ": " + arch_how) + ")");
+    const std::filesystem::path shader_base = installed
+        ? (rdna3 ? data / "rdna3" : data)
+        : (rdna3 ? root / "build/linux/rdna3/network" : root / "build");
+    const auto network_shaders = installed ? shader_base / "shaders" : shader_base;
     // The network runs at the frame's own extent; the composition around it is its callers' (nr_renodx.cpp,
     // nr_wilsjo2_flow.hpp): the runtime hands back the post block's answer, the DLL's own composition.
     const uint32_t mw = config.width, mh = config.height;
@@ -1410,7 +1438,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // tree; missing: CC_SILVER_AARDWOLD, and the log says why.
     NetworkModel network = NetworkModel::SmallFp8;
     bool small_fp8_optimized = false, silver_aardwold_optimized = false;
-    const std::filesystem::path xroot = data / "CC_SMALL_FP8_OPTIMIZED", oroot = data / "CC_SILVER_AARDWOLD_OPTIMIZED";
+    const std::filesystem::path xroot = shader_base / "CC_SMALL_FP8_OPTIMIZED", oroot = shader_base / "CC_SILVER_AARDWOLD_OPTIMIZED";
+    const std::string opt_prefix = rdna3 ? "dlssnr-amd/rdna3/" : "dlssnr-amd/";
     {
         std::string env;
 #ifdef _WIN32
@@ -1427,10 +1456,12 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         // CC_SMALL_FP8_OPTIMIZED: CC_SMALL_FP8 with its own weights (CC_SMALL_FP8_OPTIMIZED.bin, made by install.sh
         // from CC_SMALL_FP8.bin) and shaders (CC_SMALL_FP8_OPTIMIZED/shaders: Quality; Performance below); anything
         // missing: CC_SMALL_FP8.
+        const std::string x_inc = opt_prefix + "CC_SMALL_FP8_OPTIMIZED/ is incomplete";
+        const std::string o_inc = opt_prefix + "CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete";
         if (v == 2) {
             const char* missing = !installed ? "not an installed tree"
                 : !std::filesystem::is_regular_file(xroot / "shaders" / "fixed-attention.txt", ec) ||
-                          !std::filesystem::is_directory(xroot / "shaders" / "temporal", ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/ is incomplete"
+                          !std::filesystem::is_directory(xroot / "shaders" / "temporal", ec) ? x_inc.c_str()
                 : !std::filesystem::is_regular_file(data / "CC_SMALL_FP8_OPTIMIZED.bin", ec)
                           ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)"
                 : nullptr;
@@ -1448,7 +1479,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             network = NetworkModel::SilverAardwold;
             const char* missing = !installed ? "not an installed tree"
                 : !std::filesystem::is_regular_file(oroot / "shaders" / "fixed-attention.txt", ec) ||
-                          !std::filesystem::is_directory(oroot / "shaders" / "temporal", ec) ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete"
+                          !std::filesystem::is_directory(oroot / "shaders" / "temporal", ec) ? o_inc.c_str()
                 : !std::filesystem::is_regular_file(data / "CC_SILVER_AARDWOLD_OPTIMIZED.bin", ec)
                           ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin is missing (run install.sh again)"
                 : nullptr;
@@ -1533,6 +1564,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     if (transfer != Transfer::Identical && !(props[host.queue_family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
         throw std::invalid_argument("NR colour format conversion requires a graphics-capable queue");
     std::string why;
+    if (!s.ctx.set_arch(gpu_arch, &why)) throw std::runtime_error(why);
     if (!s.ctx.adopt(host.instance, host.physical, host.device, host.queue, host.queue_family, &why))
         throw std::runtime_error("NR device unsupported: " + why);
     s.ctx.queue_lock = host.queue_lock; s.ctx.queue_unlock = host.queue_unlock;
@@ -1590,14 +1622,15 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     std::filesystem::path i4root = data / (level == nr::kLayersPerformance ? "CC_SILVER_AARDWOLD_OPTIMIZED-performance"
                                            : level == nr::kLayersUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED-ultra"
                                            : "CC_SILVER_AARDWOLD_OPTIMIZED-balanced");
+    std::filesystem::path i4spv_root = shader_base / i4root.filename();
     std::filesystem::path i4weights = data / "CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin";
     if (level >= nr::kLayersBalanced && (silver_aardwold_optimized || !installed)) {
         std::error_code ec;
-        const std::string incomplete = "dlssnr-amd/" + i4root.filename().string() + "/ is incomplete";
+        const std::string incomplete = opt_prefix + i4root.filename().string() + "/ is incomplete";
         const std::string no_weights = "dlssnr-amd/" + i4weights.filename().string() + " is missing (run install.sh again)";
         const char* missing = network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8 has no int4 layers"
             : !installed ? "not an installed tree"
-            : !std::filesystem::is_directory(i4root / "shaders" / "temporal", ec) || !std::filesystem::is_directory(i4root / "vit", ec) ||
+            : !std::filesystem::is_directory(i4spv_root / "shaders" / "temporal", ec) || !std::filesystem::is_directory(i4root / "vit", ec) ||
                       !std::filesystem::is_regular_file(i4root / "settings.txt", ec) ? incomplete.c_str()
             : !std::filesystem::is_regular_file(i4weights, ec) ? no_weights.c_str()
             : !s.ctx.pipeline_binary ? "the game's Vulkan device has no VK_KHR_pipeline_binary"
@@ -1615,8 +1648,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             if (std::filesystem::is_directory(i4root / "swin", ec)) int4_cfg["NR_SWI4_DIR"] = (i4root / "swin").string();
             int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
             // the rewritten pipeline binaries (nrvk.hpp create_iu4), keyed by driver like pipeline.cache
-            std::filesystem::create_directories(i4root / "pipeline-binaries", ec);
-            if (!ec) int4_cfg["NR_I4_CACHE"] = (i4root / "pipeline-binaries").string();
+            std::filesystem::create_directories(i4spv_root / "pipeline-binaries", ec);
+            if (!ec) int4_cfg["NR_I4_CACHE"] = (i4spv_root / "pipeline-binaries").string();
             const auto t = slurp((i4root / "settings.txt").string());
             nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
             nr::logf("[nr] CC_SILVER_AARDWOLD_OPTIMIZED (layers: %s) (%s)", nr::layers_word(level), int4_from);
@@ -1634,7 +1667,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // settings.txt; vit-sink/
     // for the 1440p-class frames), the int4 weights the installer made (CC_SMALL_FP8_OPTIMIZED_INT4.bin, _SINK.bin) and VK_KHR_pipeline_binary,
     // as CC_SILVER_AARDWOLD_OPTIMIZED's int4 levels; anything missing: Performance, and the log says why.
-    const std::filesystem::path sroot = data / "CC_SMALL_FP8_OPTIMIZED-performance";
+    const std::filesystem::path sroot = shader_base / "CC_SMALL_FP8_OPTIMIZED-performance";
     if (small_fp8_optimized) {
         int lv = config.layers;
         if (lv < 0) {
@@ -1644,19 +1677,21 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         const int want = nr::network_with_layers(nr::kSmallFp8Optimized, lv);
         bool perf = want != nr::kSmallFp8Optimized, ultra = want == nr::kSmallFp8OptimizedUltra;
         std::error_code ec;
+        const std::string s_inc = opt_prefix + "CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete";
         if (perf && (!std::filesystem::is_regular_file(sroot / "shaders" / "vit-kv-pool.txt", ec) ||
                      !std::filesystem::is_directory(sroot / "shaders" / "temporal", ec))) {
-            nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: performance) requested but dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/ is "
-                     "incomplete: quality");
-            impl_->network_note = "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete";
+            nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: performance) requested but %s: quality", s_inc.c_str());
+            impl_->network_note = s_inc;
             perf = ultra = false;
         }
 #if NR_INT4
         if (ultra) {
             const std::filesystem::path uroot = data / "CC_SMALL_FP8_OPTIMIZED-ultra", uweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4.bin";
+            const std::filesystem::path uspv = shader_base / "CC_SMALL_FP8_OPTIMIZED-ultra";
+            const std::string u_inc = opt_prefix + "CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete";
             const char* missing = !installed ? "not an installed tree"
-                : !std::filesystem::is_directory(uroot / "shaders" / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
-                          !std::filesystem::is_regular_file(uroot / "settings.txt", ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
+                : !std::filesystem::is_directory(uspv / "shaders" / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
+                          !std::filesystem::is_regular_file(uroot / "settings.txt", ec) ? u_inc.c_str()
                 : !std::filesystem::is_regular_file(uweights, ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin is missing (run install.sh again)"
                 : !s.ctx.pipeline_binary ? "the game's Vulkan device has no VK_KHR_pipeline_binary"
                 : nullptr;
@@ -1668,7 +1703,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                              "(install.sh prints the whole line)", (data / "int4" / "layer").string().c_str());
                 ultra = false;
             } else {
-                int4 = true; i4root = uroot; i4weights = uweights;
+                int4 = true; i4root = uroot; i4spv_root = uspv; i4weights = uweights;
                 int4_cfg.clear();
                 int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
                 int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
@@ -1682,8 +1717,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                     nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED ultra performance: no int4 weights for 1440p-class frames "
                              "(CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin; run install.sh again): Performance there");
                 }
-                std::filesystem::create_directories(i4root / "pipeline-binaries", ec);
-                if (!ec) int4_cfg["NR_I4_CACHE"] = (i4root / "pipeline-binaries").string();
+                std::filesystem::create_directories(i4spv_root / "pipeline-binaries", ec);
+                if (!ec) int4_cfg["NR_I4_CACHE"] = (i4spv_root / "pipeline-binaries").string();
                 const auto t = slurp((i4root / "settings.txt").string());
                 nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
             }
@@ -1723,7 +1758,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         "--spv-dir", network_shaders.string(),
         "--host-boundary", arena_reuse() ? "--reuse" : "--no-reuse", "--source-width", std::to_string(mw),
         "--source-height", std::to_string(mh), "--accumulation", config.accumulation,
-        "--pipeline-cache", (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache").string(),
+        "--pipeline-cache", (installed ? shader_base / "pipeline.cache" : root / (rdna3 ? "dlssnr-amd-rdna3.pipelinecache" : "dlssnr-amd.pipelinecache")).string(),
         "--lazy-images"};
     if (small_fp8_optimized || silver_aardwold_optimized) {   // CC_SMALL_FP8_OPTIMIZED, CC_SILVER_AARDWOLD_OPTIMIZED: their own shaders and pipeline caches
         const std::filesystem::path own = small_fp8_optimized ? impl_->small_fp8_performance ? sroot : xroot : oroot;
@@ -1735,8 +1770,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
 #if NR_INT4
     if (int4)   // with the int4 layers: their own shaders and pipeline cache
         for (size_t i = 0; i + 1 < arguments.size(); ++i) {
-            if (arguments[i] == "--spv-dir") arguments[i + 1] = (i4root / "shaders").string();
-            if (arguments[i] == "--pipeline-cache") arguments[i + 1] = (i4root / "pipeline.cache").string();
+            if (arguments[i] == "--spv-dir") arguments[i + 1] = (i4spv_root / "shaders").string();
+            if (arguments[i] == "--pipeline-cache") arguments[i + 1] = (i4spv_root / "pipeline.cache").string();
         }
 #endif
     // The weights as one file (linux/package/model-tools/pack_model.py); the names inside are
@@ -1919,7 +1954,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                                  impl_->graph_post->push_range, {&s.surf0, &s.surf1, &s.tex_in});
         impl_->style_grade = true;
         const std::filesystem::path accel_spv = grade_spv.parent_path() / "g_fswinimagepost32_grade_accel.spv";
-        impl_->style_grade_accel = std::filesystem::exists(accel_spv);
+        impl_->style_grade_accel = !rdna3 && std::filesystem::exists(accel_spv);
         if (impl_->style_grade_accel)
             impl_->post_grade_accel.create(s.ctx, accel_spv.string(),
                                            {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle},
@@ -1929,13 +1964,13 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     if (temporal_config.enable) {
         auto& t = impl_->temporal;
         auto shaders = std::filesystem::canonical(temporal_config.shaders.empty()
-            ? (installed ? data / "shaders/temporal" : root / "build/linux/rdna4/network/temporal")
+            ? (installed ? shader_base / "shaders/temporal" : root / (rdna3 ? "build/linux/rdna3/network/temporal" : "build/linux/rdna4/network/temporal"))
             : std::filesystem::path(temporal_config.shaders));
         if (small_fp8_optimized) shaders = std::filesystem::canonical((impl_->small_fp8_performance ? sroot : xroot) / "shaders" / "temporal");
         if (silver_aardwold_optimized) shaders = std::filesystem::canonical(oroot / "shaders" / "temporal");
 #if NR_INT4
         // with the int4 layers, the temporal pre/post variants built with their network's defines: <level>/shaders/temporal
-        if (int4) shaders = std::filesystem::canonical(i4root / "shaders" / "temporal");
+        if (int4) shaders = std::filesystem::canonical(i4spv_root / "shaders" / "temporal");
 #endif
         require_variant_profile(shaders);
         const auto temporal_rel = shaders.lexically_relative(root);
@@ -2340,7 +2375,8 @@ uint64_t network_ram_bytes(const RuntimeCore& core) {
 
 static bool adopt_for(nrvk::Context& ctx, const HostDevice& host) {
     std::string why;
-    if (!ctx.adopt(host.instance, host.physical, host.device, host.queue, host.queue_family, &why)) {
+    const nr::arch::GpuArch arch = host.arch != nr::arch::GpuArch::unknown ? host.arch : nr::arch::of(host.physical, &why);
+    if (!ctx.set_arch(arch, &why) || !ctx.adopt(host.instance, host.physical, host.device, host.queue, host.queue_family, &why)) {
         nr::logf("[nr] the network's memory cannot be moved: %s", why.c_str());
         return false;
     }
@@ -2376,6 +2412,10 @@ void release_network(const RuntimeCore& core, std::vector<uint8_t>&& weights) {
     vkDestroyBuffer(a->device, a->wgt.handle, nullptr);
     vkFreeMemory(a->device, a->wgt.memory, nullptr);
     a->wgt = nrvk::Buffer{};
+    if (a->wgt_e.mapped) vkUnmapMemory(a->device, a->wgt_e.memory);
+    if (a->wgt_e.handle) vkDestroyBuffer(a->device, a->wgt_e.handle, nullptr);
+    if (a->wgt_e.memory) vkFreeMemory(a->device, a->wgt_e.memory, nullptr);
+    a->wgt_e = nrvk::Buffer{};
     a->act_want = a->act_need ? a->act_need : a->act ? a->act->cap : a->act_want;
     a->act.reset();
     a->loaded = 0;
@@ -2398,25 +2438,40 @@ bool reload_network(const HostDevice& host, const RuntimeCore& core, const std::
     if (!arena) {
         if (act && act->act && act->act->device == a->device && act->act->cap >= a->act_want) {
             arena = act->act;
+            if (ctx.rdna3 && arena && !arena->twin.handle && arena->cap)
+                arena->twin = ctx.buffer(VkDeviceSize(arena->cap) * 2);
         } else {
             auto g = std::make_shared<GraphAct>();
             g->device = a->device; g->cap = size_t(double(a->act_want) * std::max(1.0, slack) + 255) / 256 * 256;
             nr::vram::Scope kind(nr::vram::kActivations);
             g->buf = ctx.buffer(g->cap);   // freed by ~GraphAct if what follows throws
+            if (ctx.rdna3) g->twin = ctx.buffer(VkDeviceSize(g->cap) * 2);
             arena = std::move(g);
         }
+    } else if (ctx.rdna3 && !arena->twin.handle && arena->cap) {
+        arena->twin = ctx.buffer(VkDeviceSize(arena->cap) * 2);
     }
-    nrvk::Buffer w = [&] {
-        nr::vram::Scope kind(nr::vram::kWeights);
-        return ctx.buffer(a->wgt_cap);
-    }();
+    nrvk::Buffer w{}, w_e{};
+    nr::vram::Scope kind(nr::vram::kWeights);
     try {
+        w = ctx.buffer(a->wgt_cap);
+        if (ctx.rdna3) w_e = ctx.buffer(VkDeviceSize(a->wgt_cap) * 2);
         ctx.upload(w, 0, a->host_weights.data(), a->host_weights.size());
+        if (ctx.rdna3) {
+            std::array<uint16_t, 256> to_f16{};
+            for (int i = 0; i < 256; ++i) to_f16[size_t(i)] = tin::f_to_f16(tin::e4m3_to_f(uint8_t(i)));
+            std::vector<uint8_t> f16_buf(a->host_weights.size() * 2);
+            uint16_t* out = reinterpret_cast<uint16_t*>(f16_buf.data());
+            for (size_t i = 0; i < a->host_weights.size(); ++i) out[i] = to_f16[a->host_weights[i]];
+            ctx.upload(w_e, 0, f16_buf.data(), f16_buf.size());
+        }
     } catch (...) {
-        ctx.destroy(w);
+        if (w.handle) ctx.destroy(w);
+        if (w_e.handle) ctx.destroy(w_e);
         throw;
     }
     a->wgt = w;
+    if (ctx.rdna3) a->wgt_e = w_e;
     a->act = std::move(arena);
     a->loaded = 0;   // the tail and the noise fields: the first recording (retarget)
     std::vector<uint8_t>().swap(a->host_weights);

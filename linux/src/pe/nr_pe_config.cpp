@@ -8,6 +8,7 @@
 #include "nr_ini_int4.hpp"
 #include "nr_ini_network.hpp"
 #include "nr_pe_log.hpp"
+#include "nr_gpu_arch.hpp"
 
 #include <windows.h>
 #include <algorithm>
@@ -1878,6 +1879,37 @@ bool restore_ini(const std::string& folder) {
     return true;
 }
 
+void write_gpu(FILE* f) {
+    std::fprintf(f,
+        "\n[GPU]\n"
+        "; Which network the GPU runs is decided by its architecture. Takes effect when the game restarts.\n"
+        "\n"
+        "Architecture = auto\n"
+        "; auto (default) = the GPU's PCI device ID as reported by Vulkan (or Wine's device registry when spoofed)\n"
+        "; rdna4 = RDNA4. rdna3 = RDNA3 or RDNA3.5 (SPIR-V via Mesa RADV, experimental)\n"
+        "; Set it by hand only where NR says it cannot tell the GPU: it is then used as set, whatever the IDs say\n"
+        "; (a wrong one runs another GPU's shaders and the game may stop - set it back to auto)\n");
+}
+
+nr::arch::GpuArch gpu_manual(std::string* said) {
+    static const std::pair<nr::arch::GpuArch, std::string> v = [] {
+        char b[32] = {};
+        const std::string ini = std::string(nr::pe::module_folder()) + "\\dlssnr-amd.ini";
+        nr::u8::profile("GPU", "Architecture", "auto", b, sizeof b, ini);
+        std::string t;
+        for (const char* c = b; *c; ++c)
+            if (!std::isspace(static_cast<unsigned char>(*c))) t += char(std::tolower(static_cast<unsigned char>(*c)));
+        if (t == "rdna4") return std::make_pair(nr::arch::GpuArch::rdna4, t);
+        if (t == "rdna3") return std::make_pair(nr::arch::GpuArch::rdna3, t);
+        if (!t.empty() && t != "auto")
+            log("[nr] dlssnr-amd.ini [GPU] Architecture = %s not understood (auto, rdna4 or rdna3): auto", t.c_str());
+        return std::make_pair(nr::arch::GpuArch::unknown, std::string("auto"));
+    }();
+    if (said) *said = v.second;
+    return v.first;
+}
+const bool g_gpu_manual_registered = (nr::arch::manual_reader() = &gpu_manual, true);
+
 void write_log(FILE* f, bool enabled, bool clear) {
     std::fprintf(f,
         "\n[Log]\n"
@@ -1917,6 +1949,7 @@ bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {
             write_inspect(f, InspectConfig{});
             write_hudfix(f, HudFixConfig{});
             write_nrcontrol(f);
+            write_gpu(f);
             write_log(f, d.log_enabled, d.log_clear);
             std::fclose(f);
             log("[nr] dlssnr-amd.ini was missing (and dlssnr-amd\\dlssnr-amd.default.ini too): written with the defaults");
@@ -2307,6 +2340,7 @@ void Config::save(const std::string& path, bool whole) {
         hud.mode = 0;   // HUD FIX off on the ReShade route
         write_hudfix(f, hud);
     }
+    write_gpu(f);
     write_log(f, log_enabled, log_clear);
     std::fclose(f);
     stamp_ = stamp_of(path);

@@ -1604,14 +1604,36 @@ inline void draw_network_options(nr::ini_edit::Ini& ini, const nr::control::Shar
              "a network and 66 MB more each further pass. With several passes the two can differ in fine detail. "
              "Takes effect at once; the previous result starts afresh.");
     }
+    {   // [GPU] Architecture: auto, or set by hand where NR cannot tell the GPU (nr_gpu_arch.hpp with_manual)
+        static const char* const keys[] = {"auto", "rdna4", "rdna3"};
+        static const char* const names[] = {NR_N("Auto (recommended)"), "RDNA4", NR_N("RDNA3 / RDNA3.5")};
+        std::string v = ini.get("GPU", "Architecture", "auto");
+        for (char& ch : v) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        const int cur = v == "rdna4" ? 1 : v == "rdna3" ? 2 : 0;
+        if (ImGui::BeginCombo(tr("GPU architecture (restart the game)##gpu"), tr(names[cur]))) {
+            for (int i = 0; i < 3; ++i)
+                if (ImGui::Selectable(tr(names[i]), i == cur)) ini.set("GPU", "Architecture", keys[i]);
+            ImGui::EndCombo();
+        }
+        help("[GPU] Architecture. Auto (default): the GPU's PCI device ID as reported by Vulkan (or Wine's device "
+             "registry when spoofed). Set it by hand only where NR says it cannot tell this GPU: it is then used as "
+             "set, whatever the IDs say (a wrong one runs another GPU's shaders and the game may stop - set it back "
+             "to Auto). Takes effect when the game restarts.");
+    }
     ini_flag(ini, "Style grade (Natural / Cinematic)", "Network", "Style Grade", "1",
              "[Network] Style Grade. On (default): Natural and Cinematic are graded after the network as NVIDIA's DLL "
              "does. Off: the picture these styles had up to 0.0.6, without that grade. Standard is not affected. "
              "Takes effect at once.");
-    ini_flag(ini, "Style grade acceleration", "Network", "Style Grade Acceleration", "1",
-             "[Network] Style Grade Acceleration. On (default): Natural and Cinematic are graded with an equivalent formula "
-             "that takes less GPU time. Off: the grade "
-             "computed step by step. Only while Style grade is on. Takes effect at once.");
+    {   // RDNA4 only: greyed on RDNA3 / RDNA3.5, where the grade is computed step by step
+        const bool rdna3 = s && s->gpu_rdna3 != 0;
+        ImGui::BeginDisabled(rdna3);
+        ini_flag(ini, "Style grade acceleration", "Network", "Style Grade Acceleration", "1",
+                 "[Network] Style Grade Acceleration. On (default): Natural and Cinematic are graded with an equivalent formula "
+                 "that takes less GPU time. Off: the grade "
+                 "computed step by step. Only while Style grade is on. Takes effect at once.");
+        ImGui::EndDisabled();
+        if (rdna3) ImGui::TextDisabled("%s", tr("Style grade acceleration: RDNA4 only"));
+    }
     ini_flag(ini, "Motion without depth", "Network", "Motion Without Depth", "1",
              "[Network] Motion Without Depth. Where the network's previous-frame lookup reads its motion vector.\n"
              "On (default): the pixel's own vector, depth not used, as NVIDIA's DLL does.\n"

@@ -14,7 +14,7 @@
 namespace nr::control {
 
 inline constexpr uint32_t kMagic = 0x4C4F5243u;   // "CROL"
-inline constexpr uint32_t kVersion = 19;   // 19: Anti-Latency / even frame pacing; 18: nine networks (CC_SMALL_FP8_OPTIMIZED at Ultra Performance); 17: eight networks (CC_SMALL_FP8_OPTIMIZED at Performance); 16: frame reuse in the layer rows; 15: six networks (CC_SILVER_AARDWOLD_OPTIMIZED's three levels)
+inline constexpr uint32_t kVersion = 20;   // 20: gpu_rdna3; 19: Anti-Latency / even frame pacing; 18: nine networks (CC_SMALL_FP8_OPTIMIZED at Ultra Performance); 17: eight networks (CC_SMALL_FP8_OPTIMIZED at Performance); 16: frame reuse in the layer rows; 15: six networks (CC_SILVER_AARDWOLD_OPTIMIZED's three levels)
 inline constexpr uint32_t kPanelLines = 10;
 inline constexpr uint32_t kMaxLayers = 8;
 // The engine-data line nr_engine_panel.hpp writes when the game gives no exposure and nothing covers it (its start;
@@ -148,6 +148,7 @@ struct Shared {
     // generation); latency_updated: GetTickCount (low 32 bits) of the last write
     uint32_t al_state, pace_state, latency_updated, pace_presents;
     float al_period_ms, al_latency_ms, pace_hold_ms, pace_hold_frames;
+    uint32_t gpu_rdna3;             // DLL -> menu: 1 when running on RDNA3 / RDNA3.5 (FP16 matrices), 0 on RDNA4
 };
 static_assert(sizeof(Shared) % 4 == 0, "a plain array of words");
 

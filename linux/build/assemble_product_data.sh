@@ -30,9 +30,14 @@ rm -rf -- "$dst"; mkdir -p -- "$dst/shaders/runtime" "$dst/shaders/temporal"
 
 # Every network set and the outer shaders at once (linux/build/parallel.sh), then their files copied into place.
 source linux/build/parallel.sh
+rdna3_spv=build/linux/rdna3/network
 par python3 linux/build/build_network.py "$NR_GPU_ARCH" --out "$NR_PRODUCT_SPV" > /dev/null
 for n in CC_SMALL_FP8_OPTIMIZED CC_SMALL_FP8_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED; do
     par python3 linux/build/build_network.py "$NR_GPU_ARCH" --network "$n" --out "$NR_PRODUCT_SPV-$n" > /dev/null
+done
+par python3 linux/build/build_network.py rdna3 --out "$rdna3_spv" > /dev/null
+for n in CC_SMALL_FP8_OPTIMIZED CC_SMALL_FP8_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED; do
+    par python3 linux/build/build_network.py rdna3 --network "$n" --out "$rdna3_spv-$n" > /dev/null
 done
 par bash linux/build/build_renodx.sh "$dst/shaders/renodx" > /dev/null
 par bash linux/build/build_frame_reuse.sh "$dst/shaders/frame-reuse" > /dev/null
@@ -67,6 +72,20 @@ for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constant
     cp -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED/$f" "$os/"
 done
 cp -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED"/temporal/* "$os/temporal/"
+# RDNA3 / RDNA3.5 (gfx11 FP16 WMMA) SPIR-V shaders live under dlssnr-amd/rdna3/ alongside the shared weights.
+r3="$dst/rdna3"; mkdir -p -- "$r3/shaders/runtime" "$r3/shaders/temporal"
+cp -- "$rdna3_spv"/g_*.spv "$rdna3_spv"/*.txt "$r3/shaders/"
+cp -- "$rdna3_spv"/runtime/* "$r3/shaders/runtime/"
+cp -- "$rdna3_spv"/temporal/* "$r3/shaders/temporal/"
+r3x="$r3/CC_SMALL_FP8_OPTIMIZED/shaders"; mkdir -p -- "$r3x/temporal"
+cp -- "$rdna3_spv-CC_SMALL_FP8_OPTIMIZED"/g_*.spv "$rdna3_spv-CC_SMALL_FP8_OPTIMIZED"/*.txt "$r3x/"
+cp -- "$rdna3_spv-CC_SMALL_FP8_OPTIMIZED"/temporal/* "$r3x/temporal/"
+r3p="$r3/CC_SMALL_FP8_OPTIMIZED-performance/shaders"; mkdir -p -- "$r3p/temporal"
+cp -- "$rdna3_spv-CC_SMALL_FP8_OPTIMIZED-performance"/g_*.spv "$rdna3_spv-CC_SMALL_FP8_OPTIMIZED-performance"/*.txt "$r3p/"
+cp -- "$rdna3_spv-CC_SMALL_FP8_OPTIMIZED-performance"/temporal/* "$r3p/temporal/"
+r3o="$r3/CC_SILVER_AARDWOLD_OPTIMIZED/shaders"; mkdir -p -- "$r3o/temporal"
+cp -- "$rdna3_spv-CC_SILVER_AARDWOLD_OPTIMIZED"/g_*.spv "$rdna3_spv-CC_SILVER_AARDWOLD_OPTIMIZED"/*.txt "$r3o/"
+cp -- "$rdna3_spv-CC_SILVER_AARDWOLD_OPTIMIZED"/temporal/* "$r3o/temporal/"
 mkdir -p -- "$dst/lang"
 python3 linux/build/make_lang.py "$dst/lang/English.txt" linux/src/pe/nr_pe_menu.cpp linux/src/ui/nr_control_ui.hpp \
     linux/src/ui/nr_control_pages.hpp linux/src/core/nr_renodx_keys.hpp linux/src/ui/nr_wilsjo2_shared_keys.hpp \

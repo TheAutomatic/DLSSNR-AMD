@@ -404,6 +404,7 @@ void report_control(nr::pe::Session& session, const Feature* f, uint32_t route, 
     // placement's, feature's or configuration's)
     if (!ran) st.gpu_ms = st.network_ms = 0.f;
     for (int n = 0; n < nr::kNetworkChoices; ++n) st.net_why[n] = ss.unavailable[n];
+    st.gpu_rdna3 = ss.gpu_rdna3;
     if (ss.building) {
         char phase[128];
         st.building_net = ss.building_net;

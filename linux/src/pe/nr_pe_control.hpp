@@ -31,6 +31,7 @@ struct Status {
     int building_net = -1;                 // the network being built, -1 none
     float build_progress = 0.f;            // 0..1 (nr_pe_session.hpp build_progress)
     std::string build_phase;               // its stage in words
+    bool gpu_rdna3 = false;                // running on RDNA3 / RDNA3.5 (FP16 matrices)
     std::vector<std::string> panel;        // the engine-data panel's lines (nr_engine_panel.hpp)
     int layer = 0;                         // the .asi's NR-chain layer this run was (its row), 0 none
     float fast_passes = 0.f;

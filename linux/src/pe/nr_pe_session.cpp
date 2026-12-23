@@ -21,6 +21,7 @@
 #include <windows.h>
 #include "nr_pe_watchdog.hpp"
 #include "nr_pe_vkdevice.hpp"
+#include "nr_gpu_arch.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -36,6 +37,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -2684,6 +2686,7 @@ RuntimeConfig Session::Impl::make_config(uint32_t w, uint32_t h, VkFormat f) con
 HostDevice Session::Impl::make_host() const {
     HostDevice host{};
     host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
+    host.arch = handles.physical ? nr::arch::of(handles.physical) : nr::arch::GpuArch::unknown;
     vkdevice::note_gpu(handles.physical);   // NR Control's header: the GPU the network is built on
     // A real queue and its real family. Construction submits the weight upload
     // and waits for it; the game is submitting to the same underlying VkQueue,
@@ -3028,22 +3031,30 @@ void Session::Impl::resize_history_poll() {
 void Session::Impl::check_availability() {
     if (!handles.device) return;
     availability_checked = true;
-    auto exists = [&](const char* rel) {
+    auto exists = [&](const std::string& rel) {
         const DWORD a = nr::u8::attributes((root + "\\" + rel).c_str());
         return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
     };
+    const nr::arch::Identity gid = nr::arch::identify(handles.physical);
+    if (!nr::arch::has_network(gid.arch)) {
+        const std::string why = "NR has no network for this GPU's architecture (" + nr::arch::describe(gid) + ")";
+        for (int n = 0; n < nr::kNetworkChoices; ++n) net_switch.unavailable(n, why);
+        return;
+    }
+    const bool rdna3 = gid.arch == nr::arch::GpuArch::rdna3;
+    const std::string spv = rdna3 ? "dlssnr-amd\\rdna3\\" : "dlssnr-amd\\";
     if (!exists("dlssnr-amd\\CC_SMALL_FP8.bin"))
         net_switch.unavailable(nr::kSmallFp8, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.sh --dll)");
     if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
         net_switch.unavailable(nr::kSilverAardwold, "the model file is missing (run install.sh again)");
     // CC_SMALL_FP8_OPTIMIZED (Quality), then Performance: Quality's needs and its own shaders
-    if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED\\shaders\\fixed-attention.txt"))
+    if (!exists(spv + "CC_SMALL_FP8_OPTIMIZED\\shaders\\fixed-attention.txt"))
         net_switch.unavailable(nr::kSmallFp8Optimized, "not installed (run install.sh again)");
     else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED.bin"))
         net_switch.unavailable(nr::kSmallFp8Optimized, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.sh --dll)");
     if (!net_switch.reason(nr::kSmallFp8Optimized).empty())
         net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, net_switch.reason(nr::kSmallFp8Optimized));
-    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED-performance\\shaders\\vit-kv-pool.txt"))
+    else if (!exists(spv + "CC_SMALL_FP8_OPTIMIZED-performance\\shaders\\vit-kv-pool.txt"))
         net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, "not installed (run install.sh again)");
     // its Ultra Performance: Performance's needs and its int4 layers (as CC_SILVER_AARDWOLD_OPTIMIZED's)
     if (!net_switch.reason(nr::kSmallFp8OptimizedPerformance).empty())
@@ -3051,6 +3062,8 @@ void Session::Impl::check_availability() {
 #if NR_INT4
     else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED-ultra\\settings.txt"))
         net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers are not installed (run install.sh again)");
+    else if (rdna3 && !exists(spv + "CC_SMALL_FP8_OPTIMIZED-ultra\\shaders\\vit-int4.txt"))
+        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its RDNA3 int4 layers are not installed (run install.sh again)");
     else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED_INT4.bin"))
         net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 weights were not made at install (run install.sh again)");
     else if (!vkGetDeviceProcAddr(handles.device, "vkCreatePipelineBinariesKHR"))
@@ -3062,7 +3075,7 @@ void Session::Impl::check_availability() {
     // CC_SILVER_AARDWOLD_OPTIMIZED (Quality), then its int4 layers on top (Balanced, then Performance, Ultra Performance)
     if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "the model file is missing (run install.sh again)");
-    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED\\shaders\\fixed-attention.txt"))
+    else if (!exists(spv + "CC_SILVER_AARDWOLD_OPTIMIZED\\shaders\\fixed-attention.txt"))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "not installed (run install.sh again)");
     else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED.bin"))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "its weights were not made at install (run install.sh again)");
@@ -3071,6 +3084,8 @@ void Session::Impl::check_availability() {
 #if NR_INT4
     else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED-balanced\\settings.txt"))
         net_switch.unavailable(nr::kSilverAardwoldOptimized, "its int4 layers are not installed (run install.sh again)");
+    else if (rdna3 && !exists(spv + "CC_SILVER_AARDWOLD_OPTIMIZED-balanced\\shaders\\shader-constants.txt"))
+        net_switch.unavailable(nr::kSilverAardwoldOptimized, "its RDNA3 int4 layers are not installed (run install.sh again)");
     else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin"))
         net_switch.unavailable(nr::kSilverAardwoldOptimized, "its int4 weights were not made at install (run install.sh again)");
     else if (!vkGetDeviceProcAddr(handles.device, "vkCreatePipelineBinariesKHR"))
@@ -3081,11 +3096,15 @@ void Session::Impl::check_availability() {
 #endif
     // Performance and Ultra Performance: Balanced's needs (the int4 weights are one file, their FP8 weights in the
     // optimized pack) and their own data
-    for (const auto& [lv, dir] : {std::pair<int, const char*>{nr::kSilverAardwoldOptimizedPerformance, "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED-performance\\settings.txt"},
-                                  std::pair<int, const char*>{nr::kSilverAardwoldOptimizedUltra, "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED-ultra\\settings.txt"}}) {
+    for (const auto& [lv, dir, sdir] : {std::tuple<int, const char*, const char*>{nr::kSilverAardwoldOptimizedPerformance,
+                                                                                   "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED-performance\\settings.txt",
+                                                                                   "CC_SILVER_AARDWOLD_OPTIMIZED-performance\\shaders\\shader-constants.txt"},
+                                        std::tuple<int, const char*, const char*>{nr::kSilverAardwoldOptimizedUltra,
+                                                                                   "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED-ultra\\settings.txt",
+                                                                                   "CC_SILVER_AARDWOLD_OPTIMIZED-ultra\\shaders\\shader-constants.txt"}}) {
         if (!net_switch.reason(nr::kSilverAardwoldOptimized).empty())
             net_switch.unavailable(lv, net_switch.reason(nr::kSilverAardwoldOptimized));
-        else if (!exists(dir))
+        else if (!exists(dir) || (rdna3 && !exists(spv + sdir)))
             net_switch.unavailable(lv, "not installed (run install.sh again)");
     }
 }
@@ -3740,6 +3759,7 @@ Session::State Session::state() const {
     s.wilsjo2_exposure = m.w2_facts.exposure; s.wilsjo2_asked = m.w2_facts.asked; s.wilsjo2_mode = m.w2_facts.mode;
     s.wilsjo2_passes = m.w2_facts.passes; s.wilsjo2_white = m.w2_facts.white; s.wilsjo2_history = m.w2_facts.history;
     s.motion_without_depth = m.runtime ? m.runtime->motion_without_depth() : m.net_switch.file().motion_without_depth;
+    s.gpu_rdna3 = m.handles.physical && nr::arch::of(m.handles.physical) == nr::arch::GpuArch::rdna3;
     s.building = m.building && !m.build_plan;   // a plan is no network to wait for
     s.passed = !m.last_ok;
     if (s.passed) s.status = m.status;
@@ -3947,7 +3967,9 @@ void Session::set_raw_call(bool raw) {
 }
 bool Session::style_grade_active() const { return impl_->net_switch.file().style_grade; }
 bool Session::style_grade_accelerated() const {
-    return impl_->net_switch.file().style_grade && impl_->net_switch.file().style_grade_accel;
+    if (impl_->runtime) return impl_->runtime->style_grade_accelerated();
+    const bool rdna3 = impl_->handles.physical && nr::arch::of(impl_->handles.physical) == nr::arch::GpuArch::rdna3;
+    return !rdna3 && impl_->net_switch.file().style_grade && impl_->net_switch.file().style_grade_accel;
 }
 
 bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
@@ -5396,7 +5418,9 @@ public:
     bool has_il() const override { return !s_.w2_stage || s_.w2_stage->has_il(); }
     bool style_graded() const override { return s_.net_switch.file().style_grade; }
     bool style_grade_accelerated() const override {
-        return s_.net_switch.file().style_grade && s_.net_switch.file().style_grade_accel;
+        if (s_.runtime) return s_.runtime->style_grade_accelerated();
+        const bool rdna3 = s_.handles.physical && nr::arch::of(s_.handles.physical) == nr::arch::GpuArch::rdna3;
+        return !rdna3 && s_.net_switch.file().style_grade && s_.net_switch.file().style_grade_accel;
     }
     bool stage_failed() const override { return !s_.w2_stage; }
     nr::wilsjo2::PassReady pass(uint32_t, const nr::wilsjo2::PassControls&, uint32_t, uint32_t) override {

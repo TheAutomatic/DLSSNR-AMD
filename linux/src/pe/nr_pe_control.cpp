@@ -620,6 +620,7 @@ void report(const Status& st) {
         std::snprintf(s->net_why[n], sizeof s->net_why[n], "%s", st.net_why[n].c_str());
     }
     s->net_known = st.net_want >= 0;
+    s->gpu_rdna3 = st.gpu_rdna3 ? 1u : 0u;
     s->preprocess = st.preprocess;
     s->building = st.building;
     s->building_net = st.building && st.building_net >= 0 ? uint32_t(st.building_net) : nr::control::kNoNet;
