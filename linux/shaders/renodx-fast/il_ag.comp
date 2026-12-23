@@ -96,7 +96,7 @@ void main() {
         const vec2 q = vec2(px) + 0.5 + v;
         if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(pc.size)))) {
             const uint zb = floatBitsToUint(max(nc, 0.0));
-            if (dot(v, v) > 1.0) {
+            if (dot(v, v) > 0.25) {
                 const ivec2 hi_s = ivec2(pc.size) - 1;
                 const ivec2 b0 = ivec2(floor(q - 0.5));
                 for (int sy = 0; sy <= 1; ++sy)
@@ -194,7 +194,7 @@ void main() {
                 const uvec2 mt_t = pc.mbase + min(uvec2((vec2(t) + 0.5) * vec2(pc.mgrid) / vec2(pc.size)), pc.mgrid - 1u);
                 const vec2 mv_t = texelFetch(Motion, ivec2(mt_t), 0).xy * pc.mscale;
                 const float dmv = length(mv_t - mv_c);
-                const float w_mv = 1.0 - smoothstep(1.5, 5.0, dmv);
+                const float w_mv = 1.0 - smoothstep(1.5 * sc, 5.0 * sc, dmv);
                 const float wt = wt_t * wr * exp(-e2) * w_mv;
                 if (wt <= 1e-6) continue;
                 for (uint i = 0u; i < pc.n; ++i) num[i] += wt * src(i, t);

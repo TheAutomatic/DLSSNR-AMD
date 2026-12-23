@@ -2464,18 +2464,17 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
             // disagree (relative difference k0..k1) the other slots' moved increments are not used
             static const int il_judge_env_set = [] { const char* e = std::getenv("NR_IL_JUDGE"); return e && e[0] ? (e[0] == '0' ? 0 : 1) : -1; }();
             const bool il_judge_on = il_judge_env_set >= 0 ? (il_judge_env_set != 0) : s.il_judge;
-            float il_k0 = il_judge_on ? s.il_judge_k0 : s.il_box_k0;
-            float il_k1 = il_judge_on ? s.il_judge_k1 : s.il_box_k1;
-            if (il_judge_on) {
-                const char* e = std::getenv("NR_IL_JUDGE");
-                float a = il_k0, b = il_k1;
-                if (e && e[0] && e[0] != '0' && std::sscanf(e, "%f,%f", &a, &b) == 2) { il_k0 = a; il_k1 = b; }
-            } else {
-                const char* x = std::getenv("NR_IL_BOX");
-                float a = il_k0, b = il_k1;
-                if (x && x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) == 2) { il_k0 = a; il_k1 = b; }
+            float il_box_k0 = s.il_box_k0, il_box_k1 = s.il_box_k1;
+            float il_judge_k0 = s.il_judge_k0, il_judge_k1 = s.il_judge_k1;
+            if (const char* e = std::getenv("NR_IL_JUDGE")) {
+                float a = il_judge_k0, b = il_judge_k1;
+                if (e[0] && e[0] != '0' && std::sscanf(e, "%f,%f", &a, &b) == 2) { il_judge_k0 = a; il_judge_k1 = b; }
             }
-            const std::pair<bool, std::pair<float, float>> il_judge = std::make_pair(il_judge_on, std::make_pair(il_k0, il_k1));
+            if (const char* x = std::getenv("NR_IL_BOX")) {
+                float a = il_box_k0, b = il_box_k1;
+                if (x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) == 2) { il_box_k0 = a; il_box_k1 = b; }
+            }
+            const std::pair<bool, std::pair<float, float>> il_judge = std::make_pair(il_judge_on, std::make_pair(il_judge_k0, il_judge_k1));
             // The game's depth for the disocclusion check (1, 2) and vector dilation (1, 3): NRFastInterleavedDepthDisocclusion picks
             // 1 (on, 0.0.9's) or 3 (off); NR_IL_DEPTH (research) overrides it
             static const int il_depth_env = [] { const char* e = std::getenv("NR_IL_DEPTH"); return e && e[0] ? std::atoi(e) : -1; }();
@@ -2515,7 +2514,7 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
             struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, slot, n, flags; float k0, k1; uint32_t dbase[2], dgrid[2];
                      uint32_t styles; float pad0; float inten[4]; } ip{
                 {NW, NH}, {mv_base[0], mv_base[1]}, {fr.motion.width, fr.motion.height}, {mv_scale[0], mv_scale[1]}, 0u, 0u, il_n, 0u,
-                il_judge.second.first, il_judge.second.second, {fr.depth_x, fr.depth_y}, {fr.depth.width ? fr.depth.width : 1u, fr.depth.height ? fr.depth.height : 1u},
+                il_box_k0, il_box_k1, {fr.depth_x, fr.depth_y}, {fr.depth.width ? fr.depth.width : 1u, fr.depth.height ? fr.depth.height : 1u},
                 0u, 0.f, {1.f, 1.f, 1.f, 1.f}};
             // Each pass's Intensity and Style as the session gives them (pass_controls: pass 1's, or the pass's own once its
             // "Same as pass 1" is off; the Intensity always the pass's own). Not plain (a Style, an Intensity other than 1):
@@ -2580,6 +2579,8 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
                 static const int il_trust_env = [] { const char* e = std::getenv("NR_IL_TRUST"); return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1; }();
                 const bool il_trust = il_trust_env >= 0 ? (il_trust_env != 0) : s.il_trust;
                 ip.mode = mode; ip.slot = slot;
+                ip.k0 = (mode == 1u) ? il_judge_k0 : il_box_k0;
+                ip.k1 = (mode == 1u) ? il_judge_k1 : il_box_k1;
                 // NR_IL_VTRUST=1 (research): not used where the place they come from shows something moving differently now
                 const bool il_vtrust = il_switch("NR_IL_VTRUST", s.il_vtrust);
                 // NR_IL_FILL=1 (research): increments not used are replaced by their usable neighbours' (a pyramid)

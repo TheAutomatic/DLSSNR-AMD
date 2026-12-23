@@ -781,7 +781,7 @@ void body(uvec2 px) {
             for (int sy = 0; sy <= 1; ++sy)
                 for (int sx = 0; sx <= 1; ++sx)
                     win = max(win, uintBitsToFloat(texelFetch(Splat, clamp(b0_s + ivec2(sx, sy), ivec2(0), hi_s), 0).r));
-            const float tol = 0.01 * nc + 0.15 * (chi - clo);
+            const float tol = 0.01 * nc + 0.15 * min(chi - clo, 0.05 * nc);
             const float t_splat = 1.0 - clamp((win - nc - tol) / max(tol, 1e-9), 0.0, 1.0);
             float wc = 1.0;
             if ((pc.flags & 16384u) != 0u) {

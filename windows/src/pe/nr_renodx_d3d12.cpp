@@ -1398,16 +1398,15 @@ struct Stage::Impl {
         const bool il_edge = il_switch("NR_IL_EDGE", s.il_edge);
         static const int il_judge_env = [] { const char* e = std::getenv("NR_IL_JUDGE"); return e && e[0] ? (e[0] == '0' ? 0 : 1) : -1; }();
         const bool il_judge_on = il_judge_env >= 0 ? (il_judge_env != 0) : s.il_judge;
-        float il_k0 = il_judge_on ? s.il_judge_k0 : s.il_box_k0;
-        float il_k1 = il_judge_on ? s.il_judge_k1 : s.il_box_k1;
-        if (il_judge_on) {
-            const char* e = std::getenv("NR_IL_JUDGE");
-            float a = il_k0, b = il_k1;
-            if (e && e[0] && e[0] != '0' && std::sscanf(e, "%f,%f", &a, &b) == 2) { il_k0 = a; il_k1 = b; }
-        } else {
-            const char* x = std::getenv("NR_IL_BOX");
-            float a = il_k0, b = il_k1;
-            if (x && x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) == 2) { il_k0 = a; il_k1 = b; }
+        float il_box_k0 = s.il_box_k0, il_box_k1 = s.il_box_k1;
+        float il_judge_k0 = s.il_judge_k0, il_judge_k1 = s.il_judge_k1;
+        if (const char* e = std::getenv("NR_IL_JUDGE")) {
+            float a = il_judge_k0, b = il_judge_k1;
+            if (e[0] && e[0] != '0' && std::sscanf(e, "%f,%f", &a, &b) == 2) { il_judge_k0 = a; il_judge_k1 = b; }
+        }
+        if (const char* x = std::getenv("NR_IL_BOX")) {
+            float a = il_box_k0, b = il_box_k1;
+            if (x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) == 2) { il_box_k0 = a; il_box_k1 = b; }
         }
         static const int il_depth_env = [] { const char* e = std::getenv("NR_IL_DEPTH"); return e && e[0] ? std::atoi(e) : -1; }();
         const int32_t il_depth_cfg = il_depth_env >= 0 ? il_depth_env : s.il_depth;
@@ -1443,7 +1442,7 @@ struct Stage::Impl {
             {NW, NH}, {motion_direct ? m_rx : 0u, motion_direct ? m_ry : 0u},
             {motion_direct ? m_rw : f.motion_w, motion_direct ? m_rh : f.motion_h},
             {f.motion_scale_x * mvec(0) * float(NW), f.motion_scale_y * mvec(1) * float(NH)}, 0u, 0u, n, 0u,
-            il_k0, il_k1, {f.depth_x, f.depth_y}, {dw, dh}, 0u, 0.f, {1.f, 1.f, 1.f, 1.f}};
+            il_box_k0, il_box_k1, {f.depth_x, f.depth_y}, {dw, dh}, 0u, 0.f, {1.f, 1.f, 1.f, 1.f}};
         static_assert(sizeof ip == 96, "il's push block");
         // Each pass's Intensity and Style (pass_controls); not plain: the slots' networks run plain and il composes
         bool graded = false;
@@ -1478,6 +1477,8 @@ struct Stage::Impl {
             Tex& base_prev = il_bcur ? il_base : il_base2;
             const uint32_t d = il_cur, o = d ^ 1u;
             ip.mode = mode; ip.slot = slot;
+            ip.k0 = (mode == 1u) ? il_judge_k0 : il_box_k0;
+            ip.k1 = (mode == 1u) ? il_judge_k1 : il_box_k1;
             // the product's flags (nr_renodx.cpp: fresh history, trust, vector test with MvPrev + gradient prediction,
             // box test, judge, depth disocclusion and dilation, edge, the fill and its depth-aware pyramid, the proxy kept)
             using namespace nr::il_flags;
