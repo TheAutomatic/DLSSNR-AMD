@@ -1,8 +1,6 @@
 #pragma once
-// [CC_SILVER_AARDWOLD_OPTIMIZED] Layers in dlssnr-amd.ini: its level, 0 Quality (none of its layers in int4), 1
-// Balanced, 2 Performance, 3 Ultra Performance (the default; nr_ini_network.hpp); the words quality / balanced /
-// performance / ultra performance (or ultraperformance, ultra) too. [CC_SMALL_FP8_OPTIMIZED] Layers the same for it (0 /
-// 1 Quality, 2 Performance, 3 Ultra Performance; its default Quality); no other network has levels. Read by the runtime
+// [CC_SMALL_FP8_OPTIMIZED] Layers: 0 / 1 Quality (default), 2 Performance,
+// 3 Ultra Performance. No other network has levels. Read by the runtime
 // when its caller does not say (RuntimeConfig::layers), and by the config parser. -1: no file, no such key or no
 // readable value - the network's default.
 #include <cctype>

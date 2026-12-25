@@ -851,7 +851,7 @@ bool Device::submit_keyed(Job* job, uint64_t generation, const std::vector<const
             drop_locked(job, calls);
             static bool said = false;
             if (!said) { said = true; log("[nr] bridge: keyed-mutex vkQueueSubmit failed (%d)", int(r)); }
-            if (r == VK_ERROR_DEVICE_LOST && !lost_) { lost_ = true; log("[nr] bridge: our Vulkan device was lost"); }
+            if (r == VK_ERROR_DEVICE_LOST) device_lost_locked();
         } else {
             job->state = Job::Submitted;
             job->submitted = ++g_submits;
@@ -1158,6 +1158,84 @@ void Device::lost(const char* why) {
     lost_ = true;
 }
 
+void Device::device_lost_locked() {
+    if (!device_lost_) log("[nr] bridge: our Vulkan device was lost");
+    device_lost_ = lost_ = true;
+}
+
+void Device::watch_locked() {
+    if (watching_) return;
+    watching_ = true;
+    // the module held before the thread exists: an unload cannot take the code from under it (it lets go as it ends)
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&Device::watch_lost),
+                       &watch_module_);
+    if (HANDLE h = CreateThread(nullptr, 0, &Device::watch_lost, this, 0, nullptr)) { CloseHandle(h); return; }
+    log("[nr] bridge: the watch for a lost device could not start (%lu): a lost device would stop the game",
+        GetLastError());
+    if (watch_module_) FreeLibrary(watch_module_);
+    watch_module_ = nullptr;
+}
+
+DWORD WINAPI Device::watch_lost(LPVOID device) {
+    auto* d = static_cast<Device*>(device);
+    for (bool owed = false;;) {
+        Sleep(owed ? 10 : 250);
+        {
+            std::lock_guard<std::mutex> guard(d->jobs_mutex_);
+            for (auto& j : d->jobs_) {
+                if (d->device_lost_) break;
+                if (j->state == Job::Submitted && vkGetFenceStatus(d->device_, j->fence) == VK_ERROR_DEVICE_LOST)
+                    d->device_lost_locked();
+            }
+            if (!d->device_lost_) continue;
+        }
+        std::lock_guard<std::mutex> guard(d->sync_mutex_);
+        if (!(owed = d->release_lost_locked())) break;
+    }
+    if (d->watch_module_) FreeLibraryAndExitThread(d->watch_module_, 0);
+    return 0;
+}
+
+bool Device::release_lost_locked() {
+    static bool said = false;
+    bool owed = false;
+    for (auto& t : timelines_) {
+        if (!t.semaphore || !t.owed) continue;
+        ID3D12Fence* f12 = nullptr;
+        ID3D11Fence* f11 = nullptr;
+        if (FAILED(t.fence->QueryInterface(IID_PPV_ARGS(&f12)))) f12 = nullptr;
+        if (!f12 && FAILED(t.fence->QueryInterface(IID_PPV_ARGS(&f11)))) f11 = nullptr;
+        const uint64_t completed = f12 ? f12->GetCompletedValue() : f11 ? f11->GetCompletedValue() : UINT64_MAX;
+        // gone (its device removed), or nothing of ours left on it; an even value: its next `ready` not reached yet
+        if (completed != UINT64_MAX && completed < t.owed) {
+            owed = true;
+            if (completed & 1) {   // the queue signalled a hand-over's `ready` and waits for its `done`
+                bool met;
+                if (f12) {
+                    met = SUCCEEDED(f12->Signal(completed + 1));
+                } else {
+                    VkSemaphoreSignalInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+                    si.semaphore = t.semaphore;
+                    si.value = completed + 1;
+                    met = vkSignalSemaphore(device_, &si) == VK_SUCCESS;
+                }
+                if (!met) {
+                    log("[nr] bridge: a hand-over wait of our lost device could not be met from the CPU: the game's "
+                        "%s stays stopped", f12 ? "D3D12 queue" : "D3D11 context");
+                    t.owed = 0;
+                } else if (!said) {
+                    said = true;
+                    log("[nr] bridge: the game's GPU queue waited on our lost device; its waits are met from the CPU, "
+                        "the game goes on without NR");
+                }
+            }
+        }
+        if (f12) f12->Release();
+        if (f11) f11->Release();
+    }
+    return owed;
+}
+
 bool Device::submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wait_value, VkSemaphore signal,
                     uint64_t signal_value) {
     std::vector<std::function<void()>> calls;
@@ -1182,6 +1260,10 @@ bool Device::submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wa
         }
     }
     if (!calls.empty()) { for (auto& c : calls) c(); return false; }
+    // NR_TEST_FAULT=bridge_lost:@K (tests only): the K-th hand-over taken on but never run (its wait out of reach), the
+    // device then taken as lost - what a GPU fault right after the submit leaves behind
+    const bool test_lost = test_fault("bridge_lost");
+    if (test_lost) wait_value += uint64_t(1) << 40;
     VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     ts.waitSemaphoreValueCount = 1; ts.pWaitSemaphoreValues = &wait_value;
     ts.signalSemaphoreValueCount = 1; ts.pSignalSemaphoreValues = &signal_value;
@@ -1214,10 +1296,11 @@ bool Device::submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wa
             drop_locked(job, calls);
             static bool said = false;
             if (!said) { said = true; log("[nr] bridge: vkQueueSubmit failed (%d)", int(r)); }
-            if (r == VK_ERROR_DEVICE_LOST && !lost_) { lost_ = true; log("[nr] bridge: our Vulkan device was lost"); }
+            if (r == VK_ERROR_DEVICE_LOST) device_lost_locked();
         } else {
             job->state = Job::Submitted;
             job->submitted = ++g_submits;
+            if (test_lost) device_lost_locked();
             if (out_of_order && job->dropped) {
                 static bool said = false;
                 if (!said) { said = true; log("[nr] bridge: frames ran in another order than they were recorded; history restarts"); }
@@ -1318,6 +1401,7 @@ Device::Timeline* Device::timeline_d3d12(ID3D12CommandQueue* queue) {
     if (t.semaphore) t.fence = fence;
     else if (fence) fence->Release();
     if (!t.semaphore) log("[nr] bridge: no GPU hand-over on this queue: %s", why.c_str());
+    if (t.semaphore) watch_locked();
     timelines_.push_back(t);
     return timelines_.back().semaphore ? &timelines_.back() : nullptr;
 }
@@ -1347,6 +1431,7 @@ Device::Timeline* Device::timeline_d3d11(ID3D11DeviceContext* context) {
     if (t.semaphore) t.fence = fence;
     else if (fence) fence->Release();
     if (!t.semaphore) log("[nr] bridge: no GPU hand-over on the D3D11 context: %s", why.c_str());
+    if (t.semaphore) watch_locked();
     timelines_.push_back(t);
     return timelines_.back().semaphore ? &timelines_.back() : nullptr;
 }
@@ -1417,6 +1502,7 @@ bool Device::run_between(ID3D12CommandQueue* queue, Job* job, uint64_t generatio
                 static_cast<void*>(queue), static_cast<unsigned long long>(ready));
     if (!buried_.empty()) sweep_buried_locked();
     const bool ok = submit(job, generation, t->semaphore, ready, t->semaphore, done);
+    if (ok) t->owed = done;
     if (tr) log("[nr] trace b%d: the network %s; the queue's wait for %llu next", tr, ok ? "submitted" : "NOT submitted",
                 static_cast<unsigned long long>(done));
     if (!ok) {
@@ -1463,6 +1549,7 @@ bool Device::run_between(ID3D11DeviceContext* context, Job* job, uint64_t genera
     // in its batch until the next flush, with our queue waiting on it.
     c4->Flush();
     const bool ok = submit(job, generation, t->semaphore, ready, t->semaphore, done);
+    if (ok) t->owed = done;
     if (!ok && FAILED(hr = c4->Signal(fence, done))) {
         log("[nr] bridge: the D3D11 context refused a signal (0x%08lX)", (unsigned long)hr);
         c4->Release();

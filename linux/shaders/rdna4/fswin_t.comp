@@ -1,5 +1,20 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#if NR_SILVER
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#ifndef NR_GCONV3X3
+#define NR_GCONV3X3 0
+#endif
+#ifndef NR_GCONV_WIN
+#define NR_GCONV_WIN 0
+#endif
+#ifndef NR_GCONV_B1A
+#define NR_GCONV_B1A 0
+#endif
+#ifndef NR_GCONV_WINM
+#define NR_GCONV_WINM 0
+#endif
+#endif
 #extension GL_KHR_shader_subgroup_shuffle : require
 #ifndef NR_HALF_RTZ
 #define NR_HALF_RTZ 0
@@ -89,6 +104,10 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [44
 // consecutive invocations), but NIR sees a divergent value and keeps every
 // quantity derived from it in VGPRs. Reading it through readfirstlane makes
 // the same value scalar.
+#if NR_SILVER_DS128 || NR_SILVER_UP128 || NR_SILVER_UP256
+#undef NR_WAVE_UNIFORM
+#define NR_WAVE_UNIFORM 1
+#endif
 #ifndef NR_WAVE_UNIFORM
 #define NR_WAVE_UNIFORM 0
 #endif
@@ -155,6 +174,41 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [44
 #endif
 #include "coopmm.glsl"
 #include "swin_math.glsl"
+#if NR_SILVER_DECODER || NR_SILVER_END || NR_SILVER_PAIR || NR_SILVER_PRE
+float ap_recip(f16vec2 p[4][4]) {
+    f16vec2 s[4];
+    for (int j=0;j<4;++j) s[j]=(p[j][0]+p[j][1])+(p[j][2]+p[j][3]);
+    f16vec2 u=(s[0]+s[1])+(s[2]+s[3]);
+    u+=unpackFloat2x16(subgroupShuffleXor(packFloat2x16(u),16u));
+    return 1.0/(float(u.x)+float(u.y));
+}
+
+f16vec2 ap_seeded_exp(vec2 v) {
+    f16vec2 y = max(unpackFloat2x16(packHalf2x16(v)),f16vec2(1.03125hf));
+#if !NR_EXP_NOHI
+    y = min(y,f16vec2(1.5693359375hf));
+#endif
+    return unpackFloat2x16((packFloat2x16(y)<<5u)+0x7FF88000u);
+}
+
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+float ap_recip(f16vec2 p[4][4],bool vertical) {
+    f16vec2 s[4];
+    for (int j=0;j<4;++j) s[j]=(p[j][0]+p[j][1])+(p[j][2]+p[j][3]);
+    f16vec2 u=(s[0]+(vertical?s[2]:s[1]))+((vertical?s[1]:s[2])+s[3]);
+    u+=unpackFloat2x16(subgroupShuffleXor(packFloat2x16(u),16u));
+    return 1.0/(float(u.x)+float(u.y));
+}
+
+f16vec2 ap_seeded_exp(vec2 v) {
+    f16vec2 y = max(unpackFloat2x16(packHalf2x16(v)),f16vec2(1.03125hf));
+#if !NR_EXP_NOHI
+    y = min(y,f16vec2(1.5693359375hf));
+#endif
+    return unpackFloat2x16((packFloat2x16(y)<<5u)+0x7FF88000u);
+}
+
+#endif
 #if NR_IO_DOT2
 spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
 float nr_fdot2mix(f16vec2 a, f16vec2 b, float acc);
@@ -989,26 +1043,42 @@ float nr_fdot2mix(f16vec2 a, f16vec2 b, float acc);
 #endif
 fe4m3vec2 nr_qscale_fast(vec2 value, float norm, float16_t scale) {
 #if NR_QK_SCALE_FAST == 5 && NR_QK_SAT
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+    return nr_quant_pair32(value * ((norm * float(scale)) * 0.1796875));
+#else
     return nr_quant_pair32(value * (norm * float(scale)));
+#endif
 #elif NR_QK_SCALE_FAST == 1
     return nr_quant_pair(f16vec2(value) * f16vec2(float16_t(norm) * scale));
 #elif NR_QK_SCALE_FAST == 4
     return fe4m3vec2((f16vec2(value) * f16vec2(float16_t(norm))) * f16vec2(scale));
 #elif NR_QK_SCALE_FAST == 5
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+    return fe4m3vec2(value * ((norm * float(scale)) * 0.1796875));
+#else
     return fe4m3vec2(value * (norm * float(scale)));
+#endif
 #else
     return nr_quant_pair32(value * (float(norm) * float(scale)));
 #endif
 }
 fe4m3vec2 nr_kscale_fast(vec2 value, float norm) {
 #if NR_QK_SCALE_FAST == 5 && NR_QK_SAT
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+    return nr_quant_pair32(value * (norm * 0.25));
+#else
     return nr_quant_pair32(value * norm);
+#endif
 #elif NR_QK_SCALE_FAST == 1
     return nr_quant_pair(f16vec2(value) * f16vec2(norm));
 #elif NR_QK_SCALE_FAST == 4
     return fe4m3vec2(f16vec2(value) * f16vec2(float16_t(norm)));
 #elif NR_QK_SCALE_FAST == 5
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+    return fe4m3vec2(value * (norm * 0.25));
+#else
     return fe4m3vec2(value * norm);
+#endif
 #else
     return nr_quant_pair32(value * float(norm));
 #endif
@@ -1398,6 +1468,154 @@ layout(set = 0, binding = 0, std430) coherent buffer ActE4M3 { NR_E4M3 act_e4m3[
 layout(set = 0, binding = 0, std430) NR_COH    buffer ActE4M3 { NR_E4M3 act_e4m3[]; };
 #endif
 layout(set = 0, binding = 1, std430) NR_COH    buffer ActF16  { NR_F16  act_f16[]; };
+#if NR_SILVER
+#if NR_GCONV3X3
+layout(set = 0, binding = 0, std430) NR_COH readonly buffer ActU64 { uvec2 act_u64[]; };
+// 10x10 pixels x 16 ch = 1600 B, planar [half=0..1][py=0..9][px=0..11] uvec2 (stride 12 uvec2 = 24 dw = -8 banks/row -> 0 bank conflicts)
+shared uvec2 nr_gconv_lds[128];
+#endif
+#ifndef NR_B70_HEAD
+#define NR_B70_HEAD 0
+#endif
+#if NR_B70_HEAD
+// The 12 neighbour-group fields (f16) of the window's 64 pixels: [group 0..2][y][x], 4 halves a uvec2.
+#if NR_SMALL_POST
+const uvec4 nr_bias16[128] = uvec4[128](
+uvec4(1022246216u,998063317u,1016806595u,1010056313u),
+uvec4(1026243912u,1017461951u,1018510559u,1016413375u),
+uvec4(1028144430u,1013464201u,1019886842u,1016085701u),
+uvec4(1028144377u,1018969210u,1022639399u,1017855181u),
+uvec4(1019034952u,1016937771u,1011825849u,1014447297u),
+uvec4(1026243912u,1024474411u,1014185181u,1018117335u),
+uvec4(1028144423u,1025981714u,1018772724u,1017396467u),
+uvec4(1028144324u,1025981618u,1019100454u,1021918479u),
+uvec4(1019952424u,1013267784u,1015430331u,983055436u),
+uvec4(1024605479u,1026047304u,1019362529u,1006845106u),
+uvec4(1025654030u,1028144420u,1019231485u,1017265382u),
+uvec4(1025981626u,1028144118u,1021459731u,1017658658u),
+uvec4(1015430386u,1017855304u,1015102618u,1012219045u),
+uvec4(1018903732u,1026243912u,1018182861u,1007107253u),
+uvec4(1003699307u,1028144424u,1018707167u,1014250722u),
+uvec4(1015102637u,1028144320u,1019624676u,1019690271u),
+uvec4(1012808889u,1009859748u,996752455u,982793017u),
+uvec4(1017855151u,1015495752u,1008811135u,986856498u),
+uvec4(1015168193u,1005272199u,1007172781u,990788692u),
+uvec4(1017527405u,1013464162u,1018510490u,1009138739u),
+uvec4(1020345561u,1008024766u,1007238308u,981613388u),
+uvec4(1021131990u,1017396396u,1011694794u,989871177u),
+uvec4(1018510560u,1009269954u,1014971614u,999046302u),
+uvec4(1019034839u,1014774958u,1021131991u,1010711634u),
+uvec4(1020411129u,995179709u,1007566000u,967785222u),
+uvec4(1023294719u,1014447289u,1017068769u,1005010013u),
+uvec4(1022770435u,1010187414u,1015561450u,1007041702u),
+uvec4(1022573801u,1016544398u,1022508276u,1013136505u),
+uvec4(1022180649u,1016544485u,997145767u,1011891396u),
+uvec4(1024605482u,1021394102u,1009728718u,1018313937u),
+uvec4(1025981713u,1013005537u,1011694829u,1019100387u),
+uvec4(1025785069u,1018182833u,1021000973u,1021525208u),
+uvec4(1025850609u,1020083378u,1022967112u,1013005235u),
+uvec4(1023098056u,1020279938u,1026506056u,1016740647u),
+uvec4(1021394102u,1019427989u,1028144426u,1019165825u),
+uvec4(1018903711u,1016413269u,1028144370u,1021459321u),
+uvec4(1025785032u,1024408803u,1018379592u,1020083494u),
+uvec4(1022835886u,1022573713u,1025850696u,1024605478u),
+uvec4(1021066348u,1020869823u,1028144428u,1026374926u),
+uvec4(1017723984u,1019493495u,1028144332u,1026178182u),
+uvec4(1024408810u,1025522845u,1020017957u,1010449736u),
+uvec4(1023294651u,1021721710u,1024343334u,1026047304u),
+uvec4(1021525171u,1018969117u,1025719569u,1028144420u),
+uvec4(1019296884u,1015036943u,1026505950u,1028144208u),
+uvec4(1020738767u,1025785009u,1017527500u,1020935496u),
+uvec4(1020869813u,1021656132u,1016609815u,1026047304u),
+uvec4(1020345509u,1018575905u,1017461958u,1028144426u),
+uvec4(1016020100u,1017855031u,1022704752u,1028144306u),
+uvec4(1017724091u,1008483396u,1012939939u,1012546684u),
+uvec4(1017527356u,1014774570u,1018641557u,1014119453u),
+uvec4(1015888905u,1010907864u,1017134269u,1011039371u),
+uvec4(1010580306u,996817586u,1018051728u,1017330659u),
+uvec4(1020738790u,1011498055u,1020738745u,1016347760u),
+uvec4(1021131921u,1018379128u,1020935359u,1017986074u),
+uvec4(1020017759u,1014774523u,1020411107u,1017920678u),
+uvec4(1017658405u,1000028863u,1021000916u,1019231299u),
+uvec4(1022770419u,1015823458u,1021852912u,1013005455u),
+uvec4(1022180504u,1019296806u,1023622394u,1012218964u),
+uvec4(1020869785u,1017199553u,1023032573u,1017330837u),
+uvec4(1019362417u,1007106861u,1023556830u,1020673056u),
+uvec4(1024605399u,1020738800u,1021918505u,1018838128u),
+uvec4(1022508105u,1022049447u,1024474407u,1021066295u),
+uvec4(1020083281u,1021197484u,1026178322u,1018510559u),
+uvec4(1018248076u,1018772575u,1026112749u,1022180513u),
+uvec4(1015102704u,1021918505u,1008745665u,990788785u),
+uvec4(1021263043u,1024605483u,1016610013u,1006451913u),
+uvec4(1014119641u,1025981714u,1017527531u,1008221425u),
+uvec4(1017330866u,1026309346u,1022115034u,1020607764u),
+uvec4(1002192086u,1021459712u,988429198u,1007369412u),
+uvec4(1011104953u,1023360253u,998849654u,1015758047u),
+uvec4(1008811079u,1023098114u,1007238333u,1017134316u),
+uvec4(1017068573u,1022311657u,1013726355u,1022573810u),
+uvec4(1005731010u,1020280026u,983382866u,1002912929u),
+uvec4(1010842784u,1022115036u,991116357u,1012546759u),
+uvec4(1006124163u,1019755742u,995507374u,1016675548u),
+uvec4(1014316108u,1019624658u,1004485681u,1021328603u),
+uvec4(1000750243u,1016216754u,981809934u,991837293u),
+uvec4(1011432515u,1019755683u,986397729u,1007697037u),
+uvec4(1003306118u,1016609978u,988888160u,1010449583u),
+uvec4(1014447163u,1018051644u,1008090117u,1018838193u),
+uvec4(1019821384u,1015758062u,1012284572u,1014512767u),
+uvec4(1026178376u,1019821190u,1011498168u,1018248395u),
+uvec4(1028144423u,1010121889u,1016937698u,1017920727u),
+uvec4(1028144356u,1021590685u,1020673316u,1019231445u),
+uvec4(1013923144u,1019821358u,1004551252u,1016806598u),
+uvec4(1025850696u,1024671011u,1004944567u,1019296987u),
+uvec4(1028144424u,1025981710u,1013857514u,1019952377u),
+uvec4(1028144236u,1025916093u,1017527584u,1021787410u),
+uvec4(1019034920u,1018576200u,1014840519u,1010646193u),
+uvec4(1024343342u,1026440520u,1019100380u,1015823577u),
+uvec4(1025719570u,1028144421u,1017855218u,1018248434u),
+uvec4(1025981655u,1028144298u,1021721870u,1020149029u),
+uvec4(1000357088u,1022246216u,1006124167u,1016872128u),
+uvec4(1015037130u,1026178376u,1016413381u,1018576093u),
+uvec4(1009532038u,1028144430u,1016937673u,1019428091u),
+uvec4(1011170431u,1028144378u,1018313934u,1022311717u),
+uvec4(1020738790u,1024343246u,1017855173u,1021918503u),
+uvec4(1021918376u,1022508039u,1021066343u,1024605482u),
+uvec4(1020804258u,1020214279u,1019690205u,1026178322u),
+uvec4(1019690100u,1017002842u,1022180468u,1026309349u),
+uvec4(1017068615u,1022442734u,1015364754u,1022115061u),
+uvec4(1017789471u,1022114948u,1013201972u,1023622395u),
+uvec4(1013136393u,1021459576u,1018051683u,1023360254u),
+uvec4(998062909u,1019100238u,1020214117u,1023425752u),
+uvec4(1013005373u,1020738777u,1015757940u,1020738755u),
+uvec4(1018641344u,1020935269u,1014119388u,1021787334u),
+uvec4(1014381384u,1019493464u,1017199731u,1021197535u),
+uvec4(999176924u,1017134140u,1019231109u,1021131967u),
+uvec4(1013201966u,1017330872u,1013333085u,1015495850u),
+uvec4(1014446911u,1017592862u,1013660605u,1019624577u),
+uvec4(1011170028u,1015888927u,1012350078u,1017920697u),
+uvec4(998128318u,1011301303u,1017789221u,1018772575u),
+uvec4(1025522896u,1021459655u,1020280136u,1018641488u),
+uvec4(1021459572u,1021328558u,1026047304u,1015561016u),
+uvec4(1019034665u,1020214448u,1028144426u,1018117302u),
+uvec4(1014119498u,1017003125u,1028144350u,1022770311u),
+uvec4(1025522882u,1024736485u,1010318664u,1019034917u),
+uvec4(1022180451u,1023229127u,1025785160u,1024474401u),
+uvec4(1018313720u,1021525193u,1028144424u,1025916176u),
+uvec4(1007369070u,1020083342u,1028144266u,1026440398u),
+uvec4(1024081137u,1025981623u,1020738854u,1017855304u),
+uvec4(1022835871u,1022639287u,1024671016u,1026112840u),
+uvec4(1021066415u,1021131898u,1026047247u,1028144425u),
+uvec4(1018772590u,1018838085u,1026178247u,1028144320u),
+uvec4(1019886769u,1025981676u,1013464214u,1023098184u),
+uvec4(1019952274u,1023163576u,1016085518u,1026440520u),
+uvec4(1019296909u,1021394097u,1019952251u,1028144427u),
+uvec4(1015888948u,1019165845u,1021000586u,1028144365u));
+shared f16vec4 nr_vpool[16];
+shared f16vec4 nr_kpool[16];
+#else
+shared uvec2 nr_h70_lds[192];
+#endif
+#endif
+#endif
 layout(set = 0, binding = 2, std430) readonly buffer WgtE4M3 { NR_E4M3 wgt_e4m3[]; };
 layout(set = 0, binding = 3, std430) readonly buffer WgtF32  { float   wgt_f32[]; };
 #ifndef NR_SWI4
@@ -1460,6 +1678,17 @@ layout(set = 0, binding = 4, std430) readonly buffer WgtF16  { NR_F16  wgt_f16[]
 // view of the same binding can. `unpackFloat2x16` is a reinterpretation of the
 // two halves that were going to be read anyway, so no value changes.
 layout(set = 0, binding = 4, std430) readonly buffer WgtU32  { uint    wgt_u32[]; };
+#ifndef NR_GAIN_U4
+#define NR_GAIN_U4 0
+#endif
+#if NR_GAIN_U4
+#if NR_SILVER
+// r193: the eight gains of a fragment row block (16-byte aligned by put_f16) in one load
+#else
+// The eight gains of a fragment row block (16-byte aligned by put_f16) in one load
+#endif
+layout(set = 0, binding = 4, std430) readonly buffer WgtU4   { uvec4   wgt_u4[]; };
+#endif
 #ifndef NR_RESIDUAL_HALF
 #define NR_RESIDUAL_HALF 0
 #endif
@@ -1471,8 +1700,14 @@ layout(set = 0, binding = 4, std430) readonly buffer WgtU32  { uint    wgt_u32[]
 #ifndef NR_RESIDUAL_F32
 #define NR_RESIDUAL_F32 0
 #endif
+#if NR_SILVER
 #if NR_RESIDUAL_F32 && (!NR_NATIVE_RESIDUAL || !NR_PTX_ACC || NR_ACC_F16 != 0 || NR_F16_MMA || NR_RESIDUAL_HALF || NR_STREAM_MLP || NR_ABLATE_RESID)
 #error "FP32 residual experiment requires ordinary FP32 native residuals"
+#endif
+#else
+#if NR_RESIDUAL_F32 && (!NR_NATIVE_RESIDUAL || !NR_PTX_ACC || NR_ACC_F16 != 0 || NR_F16_MMA || NR_RESIDUAL_HALF || NR_ABLATE_RESID)
+#error "FP32 residual experiment requires ordinary FP32 native residuals"
+#endif
 #endif
 f16vec2 nr_residual_scale(uint off) {
 #if NR_RESIDUAL_HALF
@@ -1916,8 +2151,16 @@ layout(push_constant) uniform Push {
 #if NR_POOL_ST16
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #endif
+#if NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+#undef NR_CLAIM_LDS
+#define NR_CLAIM_LDS 1
+#endif
 #ifndef NR_CLAIM_LDS
+#if NR_SILVER
 #define NR_CLAIM_LDS 0
+#else
+#define NR_CLAIM_LDS (NR_PERSIST_DF && NR_PBATCH == 1 && NR_HWAVES && NR_WSHARE <= 1 && !NR_ACTIVATION_LUT && !NR_SWI4)
+#endif
 #endif
 #if NR_CLAIM_LDS
 #if !NR_PERSIST_DF || NR_PBATCH > 1
@@ -1955,6 +2198,42 @@ uint nr_tile_base(uint q) {
     return (uint(ty)*pc.tiles_x+uint(tx))*uint(NR_C/16)*256u;
 #endif
 }
+#if NR_SILVER
+
+#if NR_GCONV3X3
+uvec2 nr_pack8_e4m3(NR_OPB f) {
+    u8vec4 lo = u8vec4(floate4m3BitsToUintEXT(f[0]), floate4m3BitsToUintEXT(f[1]),
+                       floate4m3BitsToUintEXT(f[2]), floate4m3BitsToUintEXT(f[3]));
+    u8vec4 hi = u8vec4(floate4m3BitsToUintEXT(f[4]), floate4m3BitsToUintEXT(f[5]),
+                       floate4m3BitsToUintEXT(f[6]), floate4m3BitsToUintEXT(f[7]));
+    return uvec2(pack32(lo), pack32(hi));
+}
+NR_OPB nr_unpack8_e4m3(uvec2 v) {
+    NR_OPB f;
+    u8vec4 lo = unpack8(v.x);
+    u8vec4 hi = unpack8(v.y);
+    f[0] = uintBitsToFloate4m3EXT(lo.x); f[1] = uintBitsToFloate4m3EXT(lo.y);
+    f[2] = uintBitsToFloate4m3EXT(lo.z); f[3] = uintBitsToFloate4m3EXT(lo.w);
+    f[4] = uintBitsToFloate4m3EXT(hi.x); f[5] = uintBitsToFloate4m3EXT(hi.y);
+    f[6] = uintBitsToFloate4m3EXT(hi.z); f[7] = uintBitsToFloate4m3EXT(hi.w);
+    return f;
+}
+uvec2 nr_load_halo_e4m3(uint base_off, int pix_x, int pix_y, uint g, uint half_w) {
+#if NR_GCONV_WIN
+    return uvec2(0u);
+#endif
+    int max_x = int(pc.tiles_x * 4u) - 1;
+    int max_y = int(pc.tiles_y * 4u) - 1;
+    uint cx = uint(clamp(pix_x, 0, max_x));
+    uint cy = uint(clamp(pix_y, 0, max_y));
+    uint tile = (cy >> 2u) * pc.tiles_x + (cx >> 2u);
+    uint slot = ((cy & 3u) << 2u) | (cx & 3u);
+    uint byte_addr = base_off + (tile * uint(NR_CF) + g) * 256u + slot * 16u + half_w * 8u;
+    return act_u64[byte_addr >> 3u];
+}
+#endif
+
+#endif
 bool nr_tile_oob(uint q) {
 #if NR_PRE_FULL & 2
     return false;
@@ -2011,8 +2290,19 @@ bool nr_mlive[NR_WIN / 16];
 // Key side: an out-of-image key tile's K and V are zero, so its logit MMAs
 // leave the zero start and its P.V MMAs add nothing. Measured a tie,
 // so off: the skip would also keep a -0.0 context where the MMA makes +0.0.
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+#undef NR_EDGE_KEYS
+#define NR_EDGE_KEYS 1
+#else
+#define NR_COMPACT_EDGE (NR_PERSIST_DF && NR_HWAVES && NR_MF == 4 && NR_V_REGS && NR_BAKED_EXP_BIAS && !NR_BIAS_SEED && !NR_SWI4 && !NR_BIAS_TABLE && NR_EXP_NOHI_HEAD == 2)
+#endif
 #ifndef NR_EDGE_KEYS
+#if NR_SILVER
 #define NR_EDGE_KEYS 0
+#else
+#define NR_EDGE_KEYS NR_COMPACT_EDGE
+#endif
 #endif
 #if NR_EDGE_KEYS
 #define NR_MGJ(j) NR_MG(j)
@@ -2379,6 +2669,11 @@ shared fe4m3vec4 nr_wl[3072];
 #define NR_HS_B 0.505
 #endif
 float nr_act_horner(float x) {
+#if NR_SILVER
+#ifndef NR_KEEP_ACT
+    return max(x,0.0);
+#endif
+#endif
 #if defined(NR_SACT) && NR_SACT == 1   // CC_SMALL_FP8_OPTIMIZED: ReLU (pipelines-CC_SMALL_FP8_OPTIMIZED.json)
     return max(x,0.0);
 #endif
@@ -2411,6 +2706,11 @@ float nr_act_horner(float x) {
 #define NR_ALT_M (NR_ACT_ALT == 1 || NR_ACT_ALT == 2)
 #endif
 float nr_act_horner_b(float x) {
+#if NR_SILVER
+#ifndef NR_KEEP_ACT
+    return max(x,0.0);
+#endif
+#endif
 #if defined(NR_SACT) && NR_SACT == 1   // CC_SMALL_FP8_OPTIMIZED: ReLU (pipelines-CC_SMALL_FP8_OPTIMIZED.json)
     return max(x,0.0);
 #endif
@@ -2629,7 +2929,206 @@ float nr_fast_exp(float x) {
 #define NR_IMG_WOFF pc.image_w_off
 #endif
 #ifdef NR_FUSED_IMAGE_INPUT
+#if NR_SILVER_PRE
+// Specialized native input lift for the FP32 pre block. The host supplies
+// complete, unshifted 8x8 groups and default colour gain/layout/UV controls.
+// Style, tone, masks, seed, noise and the constant feature remain live.
+// The feature preparation below is per *pixel* of the 8x8 group, not per
+// thread, so it runs at any thread count that divides 64 - the loop is the only
+// thing the wave count touches. One wave is what makes `NR_K_REGS` legal, which
+// is the 2048 B that takes this kernel's window from 6144 B to 4096 and its
+// one-wave occupancy from five subgroups a SIMD to eight. Four waves would put
+// NR_MF at 1 and is refused for the same reason the rest of the family refuses
+// it.
+//
+// **Measured, byte-identical at both extents, and it is small.**
+//
+//   config                    LDS  VGPR  wv  ins/win  cyc/win   us 1080p  us 4K
+//   ship            fw2      6144   144  10     6650     8498      701.4   2886
+//   fw1 + NR_K_REGS          4096   192   8     6425     8266      691.3   2837
+//   fw1 alone                6144   256   5     6359     8172       -       -
+//
+// -1.4% at 1080p and -1.7% at 4K on the dispatch, twelve samples each with no
+// overlap, against a modelled -2.7%; in the frame that is -0.15% of energy at
+// both extents, which is at the resolution limit of the harness. It also
+// confirms the measured knee on a third kernel: ten subgroups to eight costs nothing,
+// and five would have cost everything. Default stays at two waves.
+#if NR_FWAVES > 2 || NR_C != 32 || NR_ACC_F16 != 0 || !defined(NR_INPUT_F16) || !defined(NR_POOL_F16)
+#error Fused image input requires the FP32 one- or two-wave C32 pre pooling kernel
+#endif
+#ifndef NR_TEMPORAL_HPASS
+#define NR_TEMPORAL_HPASS 0
+#endif
+#ifdef NR_EXTERNAL_CONTROL_MASK
+#define NR_MASK_BINDING 6
+#define NR_MASK_SAMPLER_BINDING 8
+#include "control_mask.glsl"
+layout(set=0,binding=7) uniform sampler2D nr_tex;
+#elif defined(NR_TEMPORAL)
+// The temporal variant follows the external-mask variant's shape exactly: the
+// extra scalars travel in a buffer rather than in push constants, so
+// PushPreImage keeps its size and the host's existing offsets into `d.push`
+// stay valid. Production binaries are built without this define and are
+// byte-identical to the ones this project has already validated.
+//
+//   [0] = (history and motion are usable, mv scale x, mv scale y, unused)
+//   [1] = (history width, history height, depth present, depth inverted)
+//   [2] = (uv -> motion texture: the region's share of the allocation x, y; its base x, y)
+//
+// Element 0's first component is the whole of the original's gate, resolved on the host:
+// the first-frame latch, DLSSNR.Reset and whether a motion source exists at all.
+// The shader does not re-derive it; there is one place that decision is made.
+layout(set=0,binding=6,std430) readonly buffer NrTemporal { vec4 nr_temporal[3]; };
+layout(set=0,binding=7) uniform sampler2D nr_tex;
+layout(set=0,binding=8) uniform sampler2D nr_motion;
+layout(set=0,binding=9) uniform sampler2D nr_history;
+layout(set=0,binding=10) uniform sampler2D nr_depth;
+#if NR_TEMPORAL_HPASS
+// the post block's history, reconstructed here once. The post samples the
+// history at the pixel's own vector; this block samples it at the depth-chosen
+// tap's, which is the pixel's own everywhere but at silhouettes - there it
+// reconstructs the post's a second time. The post loads the f32 value back.
+layout(set=0,binding=11,rgba32f) uniform writeonly image2D nr_hpass;
+#endif
+#include "temporal_history.glsl"
+#else
+layout(set=0,binding=6) uniform sampler2D nr_tex;
+#endif
+
+#if NR_NOISE_FIELD
+// The precomputed noise is a buffer of its own at binding 5 - the activation's vector view, which this block never
+// reads - so the runtime makes it only when frames keep seed 0 (NoiseEveryFrame off, a control mask) and binds a
+// stand-in until then, with noise_off 0: seed 0 computed here like every other seed, the same bytes.
+layout(set=0,binding=5,std430) readonly buffer NrNoiseU32 { uint nr_noise_u32[]; };
+#endif
+
+#include "image_noise.glsl"
+#if NR_FWAVES != 1 || NR_THREADS != 32 || NR_MF != 4 || NR_PBATCH > 1 || NR_WSHARE > 1
+#error Expected a single 32-lane input wave
+#endif
+void nr_prepare_features(out NR_FRAG_B16 response[4]) {
+    const uint b0_lane=gl_LocalInvocationIndex;
+    const bool b0_lo=b0_lane<16u;
+    // One pass a pixel of the 8x8 group, whatever the wave count. The trip
+    // count is a *compile-time* 64/NR_THREADS and not a `< 64u` test, so at two
+    // waves this unrolls back to the single straight-line pass it has always
+    // been - written as a dynamic loop it rolled, and the two-wave build went
+    // 6650 -> 7008 instructions a window for nothing.
+    for(uint nr_i=0u;nr_i<64u/uint(NR_THREADS);++nr_i) {
+    const uint nr_pf=(b0_lane&3u)+(b0_lane>>4u)*4u+(b0_lane&12u)*2u+nr_i*32u;
+    const uint x=gl_WorkGroupID.x*8u+nr_pf%8u;
+    const uint y=gl_WorkGroupID.y*8u+nr_pf/8u;
+    const uint sw=pc.image_source_W!=0u?pc.image_source_W:pc.tiles_x*4u;
+    const uint sh=pc.image_source_H!=0u?pc.image_source_H:pc.tiles_y*4u;
+    const int sx=x<sw?int(x):2*int(sw)-int(x)-2;
+    const int sy=y<sh?int(y):2*int(sh)-int(y)-2;
+    const vec2 uv=vec2((float(sx)+0.5)/float(sw),(float(sy)+0.5)/float(sh));
+    const vec4 rgba=textureLod(nr_tex,uv,0.0);
+    const f16vec3 centered=f16vec3(f16vec3(rgba.rgb)-f16vec3(0.5));
+    const vec3 cn=vec3(f16vec3(centered*NR_F16(0.125)));
+    float f[16];
+#if NR_NOISE_FIELD
+    // The noise features are a fixed function of (x, y, seed) and the noise
+    // gain, so the host can compute seed 0's once (noise_field.comp, the same
+    // code below) into nr_noise_u32, [row][pixel] f16 x4 over the padded
+    // working grid, and a frame of seed 0 reads them back: two dwords a pixel instead
+    // of a 32-bit hash with four quarter-rate multiplies and four
+    // transcendentals (1080p 19 us, 4K 87 us a frame). Offset 0: compute here.
+    [[dont_flatten]] if (pc.image_noise_off != 0u) {
+        const uint nr_ni = pc.image_noise_off + (y * (gl_NumWorkGroups.x * 8u) + x) * 2u;
+        const vec2 nr_n01 = unpackHalf2x16(nr_noise_u32[nr_ni]);
+        const vec2 nr_n2 = unpackHalf2x16(nr_noise_u32[nr_ni + 1u]);
+        f[0]=nr_n01.x;f[1]=nr_n01.y;f[2]=nr_n2.x;
+    } else
+#endif
+    {
+#if NR_DIAG_NONOISE
+    nr_g0=nr_g1=nr_g2=0.0;  // diagnostic only: prices the noise stream
+#else
+    nr_gauss3(x,y,pc.image_seed);
+#endif
+    f[0]=pc.image_noise*nr_g0;f[1]=pc.image_noise*nr_g1;f[2]=pc.image_noise*nr_g2;
+    }
+    f[3]=pc.image_constant;
+    f[4]=cn.x;f[5]=cn.y;f[6]=cn.z;
+    // Slots 7..9 are the history colour. The original seeds them with the
+    // current colour and only overwrites them inside the branch it takes when
+    // BOTH a history and a motion handle are present - so this default is not a
+    // stand-in for the real thing, it is what the original does with no motion.
+    f[7]=cn.x;f[8]=cn.y;f[9]=cn.z;
+#ifdef NR_TEMPORAL
+    if (nr_temporal[0].x != 0.0) {
+        // Depth picks *where* the motion vector is read, and never becomes a
+        // feature of its own: the original samples depth at the centre and four
+        // diagonals and reads motion at whichever of them is nearest the camera
+        // (the pre PTX at :339-378). On a
+        // silhouette that is what stops the background's vector being used for
+        // a foreground pixel.
+        vec2 muv = uv;
+#if NR_TEMPORAL_HPASS
+        bool moved = false;
+#endif
+        if (nr_temporal[1].z != 0.0) {
+            const vec2 step = 1.0/vec2(sw,sh);
+            const bool inverted = nr_temporal[1].w != 0.0;
+            float best = textureLod(nr_depth,uv,0.0).x;
+            for (int dy=-1; dy<=1; dy+=2) for (int dx=-1; dx<=1; dx+=2) {
+                const vec2 at = uv+vec2(dx,dy)*step;
+                const float d = textureLod(nr_depth,at,0.0).x;
+#if NR_TEMPORAL_HPASS
+                if (inverted ? d>best : d<best) { best=d; muv=at; moved=true; }
+#else
+                if (inverted ? d>best : d<best) { best=d; muv=at; }
+#endif
+            }
+        }
+        // The game's vectors in place at full resolution (the region's share of
+        // the allocation and its base in [2]), or the estimator's field ([2] = 1, 1, 0, 0).
+        const vec2 mv = textureLod(nr_motion,muv*nr_temporal[2].xy+nr_temporal[2].zw,0.0).xy*nr_temporal[0].yz;
+        const vec2 extent = nr_temporal[1].xy;
+        const vec3 hist = nr_history_5tap(nr_history,(uv+mv)*extent,vec2(0.5),
+                                          extent-0.5,1.0/extent);
+#if NR_TEMPORAL_HPASS
+        vec3 hpost = hist;
+        if (moved) {
+            const vec2 mv0 = textureLod(nr_motion,uv*nr_temporal[2].xy+nr_temporal[2].zw,0.0).xy*nr_temporal[0].yz;
+            hpost = nr_history_5tap(nr_history,(uv+mv0)*extent,vec2(0.5),extent-0.5,1.0/extent);
+        }
+        if (x < sw && y < sh) imageStore(nr_hpass, ivec2(x, y), vec4(hpost, 0.0));
+#endif
+        const f16vec3 hcentered = f16vec3(f16vec3(hist)-f16vec3(0.5));
+        const vec3 hn = vec3(f16vec3(hcentered*NR_F16(0.125)));
+        f[7]=hn.x;f[8]=hn.y;f[9]=hn.z;
+    }
+#endif
+    f[10]=pc.image_style;f[11]=pc.image_tone;f[12]=pc.image_structure;
+    f[13]=pc.image_skin;f[14]=pc.image_other;f[15]=0.0;
+#ifdef NR_EXTERNAL_CONTROL_MASK
+    vec4 mask=nr_control_mask(uv);
+    f[11]=pc.image_tone*mask.g;f[12]=pc.image_structure*mask.b;
+    f[13]=-1.0;f[14]=-1.0;
+#endif
+    // One feature calculation per pixel. Only the 16 input features need LDS;
+    // the 32 projected features pass directly into the Swin B fragments.
+    const uint token=((y%8u)/4u*2u+(x%8u)/4u)*16u+(y%4u)*4u+x%4u;
+    for (uint j=0u;j<8u;j+=2u) {
+        uint a=packFloat2x16(f16vec2(f[j],f[j+1u]));
+        uint b=packFloat2x16(f16vec2(f[j+8u],f[j+9u]));
+        uint cross_pair=subgroupShuffleXor(b0_lo?b:a,16u);
+        f16vec2 lhs=unpackFloat2x16(b0_lo?a:cross_pair);
+        f16vec2 rhs=unpackFloat2x16(b0_lo?cross_pair:b);
+        response[2u*nr_i][j]=lhs.x;
+        response[2u*nr_i][j+1u]=lhs.y;
+        response[2u*nr_i+1u][j]=rhs.x;
+        response[2u*nr_i+1u][j+1u]=rhs.y;
+    }
+    }
+
+}
+
+#else
 #include "image_input.glsl"
+#endif
 #endif
 #if NR_STYLE_GRADE == 2
 #include "nr_style_grade_closed.glsl"
@@ -2671,6 +3170,22 @@ NR_FRAG_ACC nr_swin_bias_seed(uint head, uint query, uint key, uint tok0) {
 #define NR_LXB_ nr_lxb +
 #else
 #define NR_LXB_
+#endif
+#if NR_SILVER
+#else
+
+// A wave transfers eight contiguous bytes per lane. Keep the pool, which
+// has its own addressing, and the INT4 exchange in their original layouts.
+#if NR_PERSIST_DF && NR_PBATCH == 1 && NR_HWAVES && NR_V_REGS && !NR_SWQ4 && !NR_SWI4 && !NR_ACTIVATION_LUT && NR_DF == 2 && NR_PACKED_DENSE == 7 && NR_QK_TOGETHER == 1 && NR_MF == 4
+#define NR_WINDOW_INDEX(off) (((off) - uint(m * NR_CF) * 256u) * 4u + uint(m) * 256u + lane * 8u)
+#define NR_WINDOW_STORE(v, buf, off, stride) { const uint addr = NR_WINDOW_INDEX(off); for (int u=0; u<8; ++u) buf[addr+uint(u)] = v[u]; }
+#define NR_WINDOW_LOAD_B(v, buf, off, stride) { const uint addr = NR_WINDOW_INDEX(off); for (int u=0; u<8; ++u) v[u] = buf[addr+uint(u)]; }
+#define NR_WINDOW_LOAD_A NR_WINDOW_LOAD_B
+#else
+#define NR_WINDOW_STORE NR_STORE_ACC_COL
+#define NR_WINDOW_LOAD_B NR_LOAD_B
+#define NR_WINDOW_LOAD_A NR_LOAD_A
+#endif
 #endif
 #include "nr_prof.glsl"
 #if NR_WSHARE > 1
@@ -2738,7 +3253,15 @@ void main() {
 #endif
 #endif
 #ifdef NR_FUSED_IMAGE_INPUT
+#if NR_SILVER && !(NR_SILVER_PRE)
     nr_prepare_features();
+#elif NR_SILVER_PRE
+    NR_FRAG_B16 b0_input[4];
+    nr_prepare_features(b0_input);
+#else
+    NR_FRAG_B16 image_features[NR_MF];
+    nr_prepare_features(image_features);
+#endif
 #endif
 #if NR_PBATCH > 1
     const uint nr_lslot = subgroupBroadcastFirst(gl_LocalInvocationID.x / uint(NR_THREADS));
@@ -3066,11 +3589,27 @@ void main() {
                 } else it |= it << 16u;
             }
 #endif
+#if NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+#if !NR_PERSIST_DF || NR_PBATCH!=1 || !NR_HWAVES || NR_WSHARE>1 || NR_ACTIVATION_LUT || NR_SWI4 || defined(NR_DIAG_SKIP_EDGE)
+#error Expected the head-split single-window dataflow path
+#endif
+#endif
 #if NR_CLAIM_LDS
+#if NR_SILVER
             // the claim reaches the other waves through LDS (every array is
             // free between items), not an L2 slot written and read back.
+#else
+            // The second half of lds_y is free through the input staging barrier.
+            // Upsampling may already own its first 32 * C bytes.
+#endif
             { const fe4m3vec4 nr_cb = uintBitsToFloate4m3EXT(unpack8(it));
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
               lds_x[0] = nr_cb.x; lds_x[1] = nr_cb.y; lds_x[2] = nr_cb.z; lds_x[3] = nr_cb.w; }
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+              lds_y[NR_C*32+0] = nr_cb.x; lds_y[NR_C*32+1] = nr_cb.y; lds_y[NR_C*32+2] = nr_cb.z; lds_y[NR_C*32+3] = nr_cb.w; }
+#else
+              lds_y[NR_C * 32 + 0] = nr_cb.x; lds_y[NR_C * 32 + 1] = nr_cb.y; lds_y[NR_C * 32 + 2] = nr_cb.z; lds_y[NR_C * 32 + 3] = nr_cb.w; }
+#endif
 #else
             atomicExchange(nr_sync[nr_slot], it);
 #endif
@@ -3086,7 +3625,13 @@ void main() {
         // across two items.
 #if NR_CLAIM_LDS
         barrier();
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
         const uint nr_claim = pack32(floate4m3BitsToUintEXT(fe4m3vec4(lds_x[0], lds_x[1], lds_x[2], lds_x[3])));
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+        const uint nr_claim = pack32(floate4m3BitsToUintEXT(fe4m3vec4(lds_y[NR_C*32+0], lds_y[NR_C*32+1], lds_y[NR_C*32+2], lds_y[NR_C*32+3])));
+#else
+        const uint nr_claim = pack32(floate4m3BitsToUintEXT(fe4m3vec4(lds_y[NR_C * 32 + 0], lds_y[NR_C * 32 + 1], lds_y[NR_C * 32 + 2], lds_y[NR_C * 32 + 3])));
+#endif
 #else
         memoryBarrierBuffer();
         barrier();
@@ -3101,17 +3646,106 @@ void main() {
         const bool nr_shadow = nr_lslot != 0u && nr_item == (nr_pair & 0xFFFFu);
 #else
         const uint nr_item = subgroupBroadcastFirst(nr_claim);
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
         barrier();                  // nobody writes the slot again until here
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+#else
+#if !NR_CLAIM_LDS
+        barrier();                  // nobody writes the slot again until here
+#endif
+#endif
         if (nr_item >= pcp.total_windows) break;
 #endif
         NR_PROF_ITEM_START()
 #if NR_PERSIST_DF
         nr_layer = 0u;          // queue order is not layer order
 #endif
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
         while (nr_layer + 1u < pcp.n_layers &&
                wgt_u32[pcp.layers_off + (nr_layer + 1u) * NR_PARAM_WORDS + 23u]
                    <= nr_item)
             ++nr_layer;
+#elif NR_SILVER_DS128 || NR_SILVER_UP128
+#if !NR_PERSIST_DF || NR_PBATCH!=1
+#error Single claim required
+#endif
+#if NR_SMALL_STACK
+        if (pcp.n_layers == 2u) {
+            nr_layer = uint(wgt_u32[pcp.layers_off + NR_PARAM_WORDS + 23u] <= nr_item);
+        } else
+#endif
+        if (pcp.n_layers==6u) {
+        nr_layer=uint(wgt_u32[pcp.layers_off+47u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+71u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+95u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+119u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+143u]<=nr_item);
+        } else {
+        while (nr_layer + 1u < pcp.n_layers &&
+               wgt_u32[pcp.layers_off + (nr_layer + 1u) * NR_PARAM_WORDS + 23u]
+                   <= nr_item)
+            ++nr_layer;
+        }
+#elif NR_SILVER_DS256 || NR_SILVER_UP256
+#if !NR_PERSIST_DF || NR_PBATCH!=1
+#error Single claim required
+#endif
+#if NR_SMALL_STACK
+        if (pcp.n_layers == 2u) {
+            nr_layer = uint(wgt_u32[pcp.layers_off + NR_PARAM_WORDS + 23u] <= nr_item);
+        } else
+#endif
+        if (pcp.n_layers==8u) {
+        nr_layer=uint(wgt_u32[pcp.layers_off+47u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+71u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+95u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+119u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+143u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+167u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+191u]<=nr_item);
+        } else {
+        while (nr_layer + 1u < pcp.n_layers &&
+               wgt_u32[pcp.layers_off + (nr_layer + 1u) * NR_PARAM_WORDS + 23u]
+                   <= nr_item)
+            ++nr_layer;
+        }
+#elif NR_SILVER_DS64 || NR_SILVER_UP64
+#if !NR_PERSIST_DF || NR_PBATCH!=1
+#error Single claim required
+#endif
+#if NR_SMALL_STACK
+        if (pcp.n_layers == 2u) {
+            nr_layer = uint(wgt_u32[pcp.layers_off + NR_PARAM_WORDS + 23u] <= nr_item);
+        } else
+#endif
+        if (pcp.n_layers==4u) {
+        nr_layer=uint(wgt_u32[pcp.layers_off+47u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+71u]<=nr_item)+
+            uint(wgt_u32[pcp.layers_off+95u]<=nr_item);
+        } else {
+        while (nr_layer + 1u < pcp.n_layers &&
+               wgt_u32[pcp.layers_off + (nr_layer + 1u) * NR_PARAM_WORDS + 23u]
+                   <= nr_item)
+            ++nr_layer;
+        }
+#else
+#if NR_PERSIST_DF && NR_PBATCH == 1
+        // Compare layer starts independently. Two-layer stacks need only one comparison.
+        const uint depth = NR_C == 64 ? 4u : NR_C == 128 ? 6u : 8u;
+        if (pcp.n_layers == 2u) {
+            nr_layer = uint(wgt_u32[pcp.layers_off + NR_PARAM_WORDS + 23u] <= nr_item);
+        } else if (pcp.n_layers == depth) {
+            [[unroll]] for (uint i = 1u; i < depth; ++i)
+                nr_layer += uint(wgt_u32[pcp.layers_off + i * NR_PARAM_WORDS + 23u] <= nr_item);
+        } else
+#endif
+        {
+            while (nr_layer + 1u < pcp.n_layers &&
+                   wgt_u32[pcp.layers_off + (nr_layer + 1u) * NR_PARAM_WORDS + 23u]
+                       <= nr_item)
+                ++nr_layer;
+        }
+#endif
         const uint pb = pcp.layers_off + nr_layer * NR_PARAM_WORDS;
         pc.x_off   = wgt_u32[pb +  0u]; pc.o_off   = wgt_u32[pb +  1u];
         pc.e_off   = wgt_u32[pb +  2u]; pc.ct_off  = wgt_u32[pb +  3u];
@@ -3275,6 +3909,7 @@ void main() {
 #define NR_LIVE 15
 #include "fswin_body.glsl"
 #undef NR_LIVE
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
     } else [[dont_flatten]] if (nr_body == 12u) {
 #define NR_LIVE 12
 #include "fswin_body.glsl"
@@ -3291,6 +3926,59 @@ void main() {
 #define NR_LIVE 5
 #include "fswin_body.glsl"
 #undef NR_LIVE
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+    } else {
+        const bool rc_transpose=nr_body==5u||nr_body==10u;
+        const uint rc_first=nr_body==12u ? 2u : (nr_body==10u ? 1u : 0u);
+#define NR_LIVE 3
+#include "fswin_body.glsl"
+#undef NR_LIVE
+#if 0
+    } else [[dont_flatten]] if (nr_body == 12u) {
+#define NR_LIVE 12
+#include "fswin_body.glsl"
+#undef NR_LIVE
+    } else [[dont_flatten]] if (nr_body == 3u) {
+
+    } else [[dont_flatten]] if (nr_body == 10u) {
+#define NR_LIVE 10
+#include "fswin_body.glsl"
+#undef NR_LIVE
+    } else {
+#define NR_LIVE 5
+#include "fswin_body.glsl"
+#undef NR_LIVE
+#endif
+#else
+#if NR_COMPACT_EDGE
+    } else {
+        // Canonical tiles 0,1 are the live row, or the live column transposed.
+        const bool vertical = nr_body == 5u || nr_body == 10u;
+        const uint firstTile = nr_body == 12u ? 2u : nr_body == 10u ? 1u : 0u;
+#define NR_LIVE 3
+#define NR_EDGE_TILE(i) (firstTile ^ (vertical ? ((((i) & 1u) << 1u) | ((i) >> 1u)) : (i)))
+#include "fswin_body.glsl"
+#undef NR_EDGE_TILE
+#undef NR_LIVE
+#else
+    } else [[dont_flatten]] if (nr_body == 12u) {
+#define NR_LIVE 12
+#include "fswin_body.glsl"
+#undef NR_LIVE
+    } else [[dont_flatten]] if (nr_body == 3u) {
+#define NR_LIVE 3
+#include "fswin_body.glsl"
+#undef NR_LIVE
+    } else [[dont_flatten]] if (nr_body == 10u) {
+#define NR_LIVE 10
+#include "fswin_body.glsl"
+#undef NR_LIVE
+    } else {
+#define NR_LIVE 5
+#include "fswin_body.glsl"
+#undef NR_LIVE
+#endif
+#endif
     }
     }
 #else
@@ -3409,6 +4097,23 @@ void main() {
     // one token it owns per fragment pair. `tok0 + 2p*16 + lane` is the low
     // half's even fragment and the high half's odd one at the same time, so the
     // pair covers 32 tokens a wave and the wave count covers all 64.
+#if NR_SILVER_POST
+#if NR_IO_WMMA && !NR_B70_HEAD
+    // Row r of the projection at lane l < 16 is token l of the fragment; the high
+    // half-wave takes the odd fragment's token l-16 from lane l^16.
+    for (int p = 0; p < NR_MF / 2; ++p) {
+        const vec3 nr_ev = vec3(nr_io_rgb[2 * p][0], nr_io_rgb[2 * p][1], nr_io_rgb[2 * p][2]);
+        const vec3 nr_od = vec3(subgroupShuffleXor(nr_io_rgb[2 * p + 1][0], 16u),
+                                subgroupShuffleXor(nr_io_rgb[2 * p + 1][1], 16u),
+                                subgroupShuffleXor(nr_io_rgb[2 * p + 1][2], 16u));
+        nr_io_o[p] = nr_io_lo ? nr_ev : nr_od;
+#ifdef NR_TEMPORAL_HISTORY
+        const float nr_ow1 = subgroupShuffleXor(nr_io_rgb[2 * p + 1][3], 16u);
+        nr_io_ow[p] = nr_io_lo ? nr_io_rgb[2 * p][3] : nr_ow1;
+#endif
+    }
+#endif
+#else
 #if NR_IO_WMMA
     // Row r of the projection at lane l < 16 is token l of the fragment; the high
     // half-wave takes the odd fragment's token l-16 from lane l^16.
@@ -3423,6 +4128,7 @@ void main() {
         nr_io_ow[p] = nr_io_lo ? nr_io_rgb[2 * p][3] : nr_ow1;
 #endif
     }
+#endif
 #endif
     for(int nr_io_p=0;nr_io_p<NR_MF/2;++nr_io_p) {
     const uint token=tok0+uint(nr_io_p)*32u+lane;

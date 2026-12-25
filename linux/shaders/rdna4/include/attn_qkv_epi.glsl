@@ -1,3 +1,6 @@
+#ifndef NR_ATTN_QKCOL
+#define NR_ATTN_QKCOL 0
+#endif
 // attn.comp's shipping QKV epilogue (fused QK norm, QKSWAP), moved here
 // so the per-tile-mask copies of the projection (NR_ATTN_EDGE) can each carry
 // their own: the accumulators then die inside the branch that made them.
@@ -23,10 +26,18 @@
                         vfr0[cc] = zv.x; vfr1[cc] = zv.y;
                     }
                 } else {
+#if NR_ATTN_QKCOL
+                    for (int cc = 0; cc < 8; cc += 2) {
+                        const fe4m3vec2 v0 = nr_attn_quant(f16vec2(qacc[i][4][cc], qacc[i][4][cc + 1]));
+                        const fe4m3vec2 v1 = nr_attn_quant(f16vec2(qacc[i][5][cc], qacc[i][5][cc + 1]));
+                        vfr0[cc] = v0.x; vfr0[cc + 1] = v0.y; vfr1[cc] = v1.x; vfr1[cc + 1] = v1.y;
+                    }
+#else
                     for (int cc = 0; cc < 8; ++cc) {
                         const fe4m3vec2 v = nr_attn_quant(f16vec2(qacc[i][4][cc], qacc[i][5][cc]));
                         vfr0[cc] = v.x; vfr1[cc] = v.y;
                     }
+#endif
                     f16vec2 qk0[8], qk1[8];
                     precise f16vec2 t[8];
                     for (int c = 0; c < 8; ++c) {
@@ -43,19 +54,31 @@
                         NR_F16(inversesqrt(float(max(w.x, NR_F16(0.000062))))),
                         NR_F16(inversesqrt(float(max(w.y, NR_F16(0.000062))))));
                     const f16vec2 scale = f16vec2(NR_F16(wgt_f32[pc.s_off + h]), NR_F16(1.0));
+#if NR_ATTN_QKCOL
+                    for (int c = 0; c < 8; c += 2) {
+                        precise f16vec2 n0 = qk0[c] * norm, n1 = qk1[c] * norm;
+                        precise f16vec2 m0 = qk0[c + 1] * norm, m1 = qk1[c + 1] * norm;
+                        precise f16vec2 s0 = n0 * scale, s1 = n1 * scale, r0 = m0 * scale, r1 = m1 * scale;
+                        const fe4m3vec2 q0 = fe4m3vec2(vec2(s0.x, r0.x)), k0 = fe4m3vec2(vec2(s0.y, r0.y));
+                        const fe4m3vec2 q1 = fe4m3vec2(vec2(s1.x, r1.x)), k1 = fe4m3vec2(vec2(s1.y, r1.y));
+                        qf0[c] = q0.x; qf0[c + 1] = q0.y; kf0[c] = k0.x; kf0[c + 1] = k0.y;
+                        qf1[c] = q1.x; qf1[c + 1] = q1.y; kf1[c] = k1.x; kf1[c + 1] = k1.y;
+                    }
+#else
                     for (int c = 0; c < 8; ++c) {
                         precise f16vec2 n0 = qk0[c] * norm, n1 = qk1[c] * norm;
                         precise f16vec2 scaled0 = n0 * scale, scaled1 = n1 * scale;
                         const fe4m3vec2 q0 = nr_attn_quant(scaled0), q1 = nr_attn_quant(scaled1);
                         qf0[c] = q0.x; kf0[c] = q0.y; qf1[c] = q1.x; kf1[c] = q1.y;
                     }
+#endif
                 }
                 // Q/K: element (dim row, token column) at token*NR_QS + dim.
                 const uint tb = mtok0 + uint(i) * 16u;
-                NR_STORE_ACC_COL(qf0, lds_q, qb + tb * uint(NR_QS), uint(NR_QS));
-                NR_STORE_ACC_COL(qf1, lds_q, qb + tb * uint(NR_QS) + 16u, uint(NR_QS));
-                NR_STORE_ACC_COL(kf0, lds_k, qb + tb * uint(NR_QS), uint(NR_QS));
-                NR_STORE_ACC_COL(kf1, lds_k, qb + tb * uint(NR_QS) + 16u, uint(NR_QS));
-                NR_STORE_ACC_COL(vfr0, lds_v, vb + NR_VINDEX(tb, 0u), uint(NR_VS));
-                NR_STORE_ACC_COL(vfr1, lds_v, vb + NR_VINDEX(tb, 16u), uint(NR_VS));
+                for(int u=0;u<8;++u) pl_query[i][0][u]=qf0[u];
+                for(int u=0;u<8;++u) pl_query[i][1][u]=qf1[u];
+                for(int u=0;u<8;++u) lds_k[((tb/16u)*512u+lane*16u+(0u)*8u)+uint(u)]=kf0[u];
+                for(int u=0;u<8;++u) lds_k[((tb/16u)*512u+lane*16u+(1u)*8u)+uint(u)]=kf1[u];
+                for(int u=0;u<8;++u) lds_v[((tb/16u)*512u+lane*16u+(0u)*8u)+uint(u)]=vfr0[u];
+                for(int u=0;u<8;++u) lds_v[((tb/16u)*512u+lane*16u+(1u)*8u)+uint(u)]=vfr1[u];
             }

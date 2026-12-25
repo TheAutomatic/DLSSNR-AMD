@@ -16,6 +16,6 @@
                     }
                 }
                 const uint tb = mtok0 + uint(i) * 16u;
-                NR_STORE_ACC_COL(vfr0, lds_v, vb + NR_VINDEX(tb, 0u), uint(NR_VS));
-                NR_STORE_ACC_COL(vfr1, lds_v, vb + NR_VINDEX(tb, 16u), uint(NR_VS));
+                for(int u=0;u<8;++u) lds_v[((tb/16u)*512u+lane*16u+(0u)*8u)+uint(u)]=vfr0[u];
+                for(int u=0;u<8;++u) lds_v[((tb/16u)*512u+lane*16u+(1u)*8u)+uint(u)]=vfr1[u];
             }

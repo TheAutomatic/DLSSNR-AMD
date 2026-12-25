@@ -281,7 +281,6 @@ class NetworkSwitch {
     void write_key(const char* section_name, const char* key, const std::string& value);
     int listed(int c) const;
     int next_available(int from) const;
-    int fallback(int n) const;
     std::string ini_;
     int want_ = -1;
     NetworkConfig file_{};

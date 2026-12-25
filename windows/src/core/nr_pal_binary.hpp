@@ -153,7 +153,14 @@ struct Record {
         for(auto [reg,dw]:r.inlines) {take(reg);require(dw>=0 && uint32_t(dw)*4<r.push_bytes,"push index outside block");}
         if(r.grid>=0) for(int j=0;j<3;++j)take(r.grid+j);
         require(std::all_of(used.begin(),used.end(),[](bool x){return x;}),"unhandled adapter argument");
-        for(size_t p=r.exec;p<r.code.size();p+=4)require(read<uint32_t>(r.code,p)==0xbf9f0000,"constant data unsupported");
+        // Keep the CC_SMALL_FP8_OPTIMIZED post kernel's PC-relative bias table after the five
+        // code-end words. The entry symbol still covers only the instructions.
+        size_t end = r.code.size();
+        if (v1 && end - r.exec == 20 + 2048) {
+            end -= 2048;
+            require(hash(r.code.data() + end, 2048) == 0x75ce172c39876f6full, "unexpected post bias table");
+        }
+        for(size_t p=r.exec;p<end;p+=4)require(read<uint32_t>(r.code,p)==0xbf9f0000,"constant data unsupported");
         return r;
     }
 };

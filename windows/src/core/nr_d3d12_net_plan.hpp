@@ -74,11 +74,11 @@ struct D3d12NetControls {
 
 // nr_runtime.cpp. The network for a `width` x `height` frame of the installation at `root` (the folder with
 // dlssnr-amd\ in it), the model as the Vulkan runtime picks it (DLSSNR_MODEL over dlssnr-amd.ini [Network] Model) unless
-// `model` (nr::kSmallFp8 ...) is given; `small_fp8_optimized` false: CC_SMALL_FP8_OPTIMIZED is planned as CC_SMALL_FP8.
+// an explicit model is given. The selected model must be available for the requested architecture.
 // False, and `why`: no network.
 // `arch`: the GPU's architecture (nr_gpu_arch.hpp), whose network is planned: RDNA4 the bundle's own, RDNA3 the
 // bundle's dlssnr-amd\aco\rdna3 stand-ins and records with RDNA3's lowering; any other is refused.
-bool plan_d3d12_network(const std::string& root, uint32_t width, uint32_t height, bool small_fp8_optimized, D3d12NetPlan* out,
+bool plan_d3d12_network(const std::string& root, uint32_t width, uint32_t height, D3d12NetPlan* out,
                         std::string* why, int model, nr::arch::GpuArch arch);
 // The frame's controls into one dispatch's push block (Runtime::Impl::patch_push, the same code).
 void d3d12_net_controls(D3d12NetPlan::Dispatch& d, const D3d12NetControls& c, bool grade);

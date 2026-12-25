@@ -2,11 +2,8 @@
 # Build the Windows package (64-bit games on the AMD Windows driver):
 #   dlssnr-amd/     the network: Windows shaders (windows/build/assemble_product_data.sh), and in aco/ the
 #                   same network as ACO's machine code (ACO Mode, always tried first), one folder per architecture:
-#                   RDNA4's in rdna4/ (the int4 layers' in rdna4/int4/), RDNA3's and RDNA3.5's in rdna3/; each
-#                   optimized network's SPIR-V and data in a folder of its codename and level
-#                   (CC_SMALL_FP8_OPTIMIZED, CC_SMALL_FP8_OPTIMIZED-performance, CC_SMALL_FP8_OPTIMIZED-ultra,
-#                   CC_SILVER_AARDWOLD_OPTIMIZED, CC_SILVER_AARDWOLD_OPTIMIZED-balanced,
-#                   CC_SILVER_AARDWOLD_OPTIMIZED-performance, CC_SILVER_AARDWOLD_OPTIMIZED-ultra)
+#                   rdna4/ for RDNA 4 and rdna3/ for RDNA 3 and 3.5. The latter has separate
+#                   directories for the optimized network levels.
 #   model-tools/    dlssnr_extract_model.exe: install.ps1 makes the model from the user's nvngx_dlssnr.dll;
 #                   dlssnr-int4-weights.exe: and the int4 layers' weights from the optimized networks'
 #   CC_SMALL_FP8_OPTIMIZED/        its weights as a difference from CC_SMALL_FP8's (install.ps1 applies it)
@@ -23,10 +20,9 @@
 # install. NR_MODEL_SILVER_AARDWOLD puts a CC_SILVER_AARDWOLD.bin you made yourself into the package (for your own use
 # only), and with it NR_MODEL_SMALL_FP8 a CC_SMALL_FP8.bin (from the 310.9.16 DLL).
 #
-# NR_INT4 (default 1): the programs built with CC_SILVER_AARDWOLD_OPTIMIZED's int4 layers and their data in the
-# package; install.ps1 installs all four networks (CC_SMALL_FP8, CC_SMALL_FP8_OPTIMIZED, CC_SILVER_AARDWOLD,
-# CC_SILVER_AARDWOLD_OPTIMIZED; the two optimized ones run with ACO Mode only) and asks only which one a game starts
-# with. NR_INT4=0: no int4 layers.
+# NR_INT4 (default 1) includes the RDNA 3 and 3.5 levels that use int4.
+# install.ps1 selects the optimized weights by GPU family. The available networks depend
+# on the models extracted from the user's DLL. Both optimized networks require ACO Mode.
 #
 # D3D10/11/12 games keep the system's own D3D: the network runs on a Vulkan device of its own and the
 # frame crosses over through shared textures and a shared fence (windows/src/pe/nr_pe_bridge.hpp).
@@ -62,7 +58,7 @@ for dir in "$minhook" "$reshade_inc" artifacts/ref/reshade-shaders artifacts/ref
            "$dxvk/x86_64-windows"; do
     [[ -d "$dir" ]] || { echo "missing: $dir" >&2; exit 1; }
 done
-for f in "$opti_7z" "$opti_license" artifacts/ref/reshade-6.8.0/ReShade64.dll; do
+for f in "$opti_7z" "$opti_license" artifacts/ref/reshade-6.9.1/ReShade64.dll; do
     [[ -f "$f" ]] || { echo "missing: $f" >&2; exit 1; }
 done
 source windows/build/arch/rdna4.sh
@@ -102,15 +98,9 @@ par "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hde/hde64.c
 # the compiler runs
 rm -rf -- "$out"/aco-shaders "$out"/aco-shaders-*
 par python3 linux/build/build_network.py rdna4 --out "$out/aco-shaders" > /dev/null
-for n in CC_SMALL_FP8_OPTIMIZED CC_SMALL_FP8_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED; do
+for n in CC_SMALL_FP8_OPTIMIZED CC_SILVER_AARDWOLD_OPTIMIZED; do
     par python3 linux/build/build_network.py rdna4 --network "$n" --out "$out/aco-shaders-$n" > /dev/null
 done
-if [[ "${NR_INT4:-1}" == 1 ]]; then
-    for n in CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra \
-             CC_SMALL_FP8_OPTIMIZED-ultra; do
-        par python3 linux/build/build_network.py rdna4 --network "$n" --out "$out/aco-shaders-$n" > /dev/null
-    done
-fi
 par_wait
 ldflags=(-ld3d12 -ld3d11 -ldxgi -ldwmapi -lgdi32 -lole32 -static -static-libgcc -static-libstdc++)
 
@@ -152,13 +142,8 @@ cp -r -- "$out/aco-shaders" "$aco/rdna4/shaders"
 cp -- windows/data/aco/rdna4/records/*.nrp "$aco/rdna4/records/"
 cp -- windows/data/aco/rdna4/d3d12_outer.nra "$aco/rdna4/"
 cp -- windows/data/aco/rdna4/shell-aliases.txt "$aco/rdna4/"
-# CC_SMALL_FP8_OPTIMIZED (ACO Mode only): the Linux network built with its changes (linux/build/build_network.py
-# --network CC_SMALL_FP8_OPTIMIZED: Quality; CC_SMALL_FP8_OPTIMIZED-performance: Performance); its records are with the
-# others in aco/rdna4/records (found by the SPIR-V's hash), its SPIR-V in dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/shaders and
-# dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/shaders where the runtime looks for it. CC_SILVER_AARDWOLD_OPTIMIZED
-# (ACO Mode only) the same way: --network CC_SILVER_AARDWOLD_OPTIMIZED, its records in aco/rdna4/records, its SPIR-V in
-# dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/shaders.
-for n in CC_SMALL_FP8_OPTIMIZED CC_SMALL_FP8_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED; do
+# Both optimized networks use RDNA 4 records alongside the default network.
+for n in CC_SMALL_FP8_OPTIMIZED CC_SILVER_AARDWOLD_OPTIMIZED; do
     mkdir -p -- "$pkg/dlssnr-amd/$n"
     cp -r -- "$out/aco-shaders-$n" "$pkg/dlssnr-amd/$n/shaders"
 done
@@ -178,48 +163,15 @@ cp -- windows/data/aco/rdna3/d3d12_outer.nra "$aco/rdna3/"
 cp -r -- windows/data/aco/rdna3/shells "$aco/rdna3/shells"
 cp -- windows/data/aco/rdna3/shell-aliases.txt "$aco/rdna3/"
 if [[ "${NR_INT4:-1}" == 1 ]]; then
-    # The int4 layers as ACO's machine code (windows/data/aco/rdna4/int4/records: the records of
-    # CC_SILVER_AARDWOLD_OPTIMIZED's three int4 levels, Balanced, Performance and Ultra Performance, and of
-    # CC_SMALL_FP8_OPTIMIZED's Ultra Performance - one folder, the records are named by their SPIR-V) and the Linux
-    # networks the records were made from
-    # (linux/build/build_network.py --network <name>; the optimized builds read their SPIR-V from their own dlssnr-amd
-    # folder, --spv-dir-aco)
-    mkdir -p -- "$aco/rdna4/int4/records"
-    cp -r -- "$out/aco-shaders-CC_SILVER_AARDWOLD_OPTIMIZED-balanced" "$aco/rdna4/int4/shaders"
-    cp -- windows/data/aco/rdna4/int4/records/*.nrp "$aco/rdna4/int4/records/"
-    cp -- windows/data/aco/rdna4/int4/shell-aliases.txt "$aco/rdna4/int4/"
-    # INT4 adds kernels whose PAL template is one of the native default shaders.
-    python3 - "$aco/rdna4" <<'PY'
-import sys
-from pathlib import Path
-root = Path(sys.argv[1]); aliases = {}
-for file in [root / 'shell-aliases.txt', root / 'int4/shell-aliases.txt']:
-    for line in file.read_text().splitlines():
-        if not line.strip(): continue
-        name, shell = line.split()
-        if name in aliases and aliases[name] != shell:
-            raise SystemExit('conflicting ACO template alias: ' + name)
-        aliases[name] = shell
-(root / 'shell-aliases.txt').write_text(''.join(f'{a} {b}\n' for a, b in sorted(aliases.items())))
-PY
-    # dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED-balanced/: the int4 data (one copy for both platforms,
-    # linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-balanced/rdna4) and the SPIR-V the ACO records belong to;
-    # CC_SILVER_AARDWOLD_OPTIMIZED-performance/ (Balanced's tables, its network) and CC_SILVER_AARDWOLD_OPTIMIZED-ultra/
-    # (Balanced's tables with linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-ultra/rdna4 added, its settings.txt, its network);
-    # install.ps1 makes the int4 weights of all three from the -ultra tables
+    # The RDNA 3 levels use the original tables and the gfx11 shaders below.
     for n in CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra; do
         mkdir -p -- "$pkg/dlssnr-amd/$n"
         cp -r -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-balanced/rdna4/{vit,swin,settings.txt} "$pkg/dlssnr-amd/$n/"
         [[ $n == *-ultra ]] && cp -r -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-ultra/rdna4/. "$pkg/dlssnr-amd/$n/"
-        cp -r -- "$out/aco-shaders-$n" "$pkg/dlssnr-amd/$n/shaders"
     done
-    # CC_SMALL_FP8_OPTIMIZED at Ultra Performance (RDNA4): dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra - its ViT int4 tables
-    # (vit/; vit-sink/ for the 1440p-class frames), settings.txt and the Linux network its records (aco/rdna4/int4/records)
-    # belong to (linux/build/build_network.py --network CC_SMALL_FP8_OPTIMIZED-ultra); install.ps1 makes its int4 weights
-    # (dlssnr-int4-weights.exe --network CC_SMALL_FP8_OPTIMIZED [--sink]) and checks them against the SHA-256 files
+    # gfx11 uses both sets of CC_SMALL_FP8_OPTIMIZED INT4 tables, including the 1440p padding case.
     mkdir -p -- "$pkg/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra"
     cp -r -- linux/data/CC_SMALL_FP8_OPTIMIZED-ultra/rdna4/{vit,vit-sink,settings.txt} "$pkg/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/"
-    cp -r -- "$out/aco-shaders-CC_SMALL_FP8_OPTIMIZED-ultra" "$pkg/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/shaders"
     # RDNA3's int4 levels (the same tables as above): their gfx11 records (aco/rdna3/int4/records, the iu4 rewrite of
     # the NR_I4_MMA2 pairs made with them) and the stand-ins naming them, one folder a level as dlssnr-amd's
     mkdir -p -- "$aco/rdna3/int4"
@@ -244,7 +196,7 @@ fi
 # Every network kernel ACO Mode gets with cooperative matrices has its template among the native shaders (its own name or
 # its line in shell-aliases.txt, as nr_pipeline_binary.hpp create_aco looks for it): without one the driver compiles the
 # Linux SPIR-V for the container, and AMD's Windows driver fails on its cooperative-matrix loops (the Windows build
-# unrolls them in its own copies). A kernel without cooperative matrices may go without one (the small model's g_poolvkv).
+# unrolls them in its own copies). A kernel without cooperative matrices can omit the template.
 python3 - "$pkg/dlssnr-amd" <<'PY'
 import struct, sys
 from pathlib import Path
@@ -265,7 +217,7 @@ def cooperative_matrix(data):   # OpCapability CooperativeMatrixKHR in the modul
         p += w[p] >> 16
     return False
 missing = []
-for root in [aco / 'shaders', aco / 'int4' / 'shaders'] + sorted(p / 'shaders' for p in d.glob('CC_*')):
+for root in [aco / 'shaders'] + sorted(p / 'shaders' for p in d.glob('CC_*')):
     for f in sorted(root.rglob('*.spv')):
         if not f.name.startswith(('g_', 'temporal_pre_fp32', 'temporal_post_fp32')): continue   # network_path
         data = f.read_bytes()
@@ -299,13 +251,13 @@ cp -- artifacts/windows/vulkan-loader/i686/vulkan-1.dll "$pkg/vulkan/x86/"
 cp -- artifacts/windows/vulkan-loader/i686/LICENSE.txt "$pkg/vulkan/x86/Vulkan-Loader-LICENSE.txt"
 cp -- artifacts/windows/vulkan-loader/i686/PATCHES.diff "$pkg/vulkan/x86/Vulkan-Loader-PATCHES.diff"
 
-# reshade/: ReShade 6.8 (add-on build): installed as dxgi.dll in DX10/11/12 games, and as a Vulkan layer
+# reshade/: ReShade 6.9.1 (add-on build): installed as dxgi.dll in DX10/11/12 games, and as a Vulkan layer
 # (vk-override/, found through that loader) for DX9 and Vulkan games.
 rs="$pkg/reshade"
 mkdir -p -- "$rs/reshade-shaders/Shaders" "$rs/reshade-shaders/Textures" "$rs/vk-override/implicit_layer"
-cp -- "$out/dlssnr_amd.addon64" artifacts/ref/reshade-6.8.0/ReShade64.dll "$rs/"
-cp -- "$out/x86/dlssnr_amd.addon32" artifacts/ref/reshade-6.8.0/ReShade32.dll "$rs/"
-cp -- artifacts/ref/reshade-6.8.0/ReShade-LICENSE.md "$rs/ReShade-LICENSE.md"
+cp -- "$out/dlssnr_amd.addon64" artifacts/ref/reshade-6.9.1/ReShade64.dll "$rs/"
+cp -- "$out/x86/dlssnr_amd.addon32" artifacts/ref/reshade-6.9.1/ReShade32.dll "$rs/"
+cp -- artifacts/ref/reshade-6.9.1/ReShade-LICENSE.md "$rs/ReShade-LICENSE.md"
 cat > "$rs/vk-override/implicit_layer/ReShade64.json" <<'JSON'
 {
   "file_format_version": "1.0.0",
@@ -389,16 +341,15 @@ cp -- "${NR_IMGUI_ROOT:-toolchain/imgui-nr}/LICENSE.txt" "$op/asi/DearImGui-LICE
 cmp -s <(cd artifacts/windows/asi/shaders/wilsjo2 && sha256sum -- *.spv) <(cd "$pkg/dlssnr-amd/shaders/wilsjo2" && sha256sum -- *.spv) ||
     { echo "the plugin's wilsjo2 shaders are not dlssnr-amd/shaders/wilsjo2's" >&2; exit 1; }
 
-# CC_SMALL_FP8_OPTIMIZED/: what install.ps1 makes CC_SMALL_FP8_OPTIMIZED's weights with - the difference of its fitted
-# weights from CC_SMALL_FP8's (linux/data/CC_SMALL_FP8_OPTIMIZED: each changed entry XOR CC_SMALL_FP8's, so it holds none
-# of NVIDIA's weights; Performance's own entries added as "performance/<name>") and the SHA-256 of the result.
-# CC_SILVER_AARDWOLD_OPTIMIZED/: the same for CC_SILVER_AARDWOLD_OPTIMIZED, from CC_SILVER_AARDWOLD's weights
-# (linux/data/CC_SILVER_AARDWOLD_OPTIMIZED); the int4 layers' weights are made from the result
-# (model-tools/dlssnr-int4-weights.exe).
+# One delta and checksum per network and GPU family.
 for n in CC_SMALL_FP8_OPTIMIZED CC_SILVER_AARDWOLD_OPTIMIZED; do
     mkdir -p -- "$pkg/$n"
     cp -- "linux/data/$n/$n.delta" "linux/data/$n/$n.bin.sha256" "$pkg/$n/"
+    mkdir -p -- "$pkg/$n/rdna3"
+    cp -- "windows/data/aco/rdna3/$n/$n.delta" "windows/data/aco/rdna3/$n/$n.bin.sha256" "$pkg/$n/rdna3/"
 done
+# Use the runtime PCI table for Win32_VideoController device IDs.
+grep -oE "\{0x[0-9a-f]{4}, GpuArch::rdna[1-4]\}" windows/src/core/nr_gpu_arch_ids.hpp | sed -E "s/\{0x(....), GpuArch::(rdna.)\}/\1 \2/" > "$pkg/model-tools/gpu-ids.txt"
 
 # dlssnr-amd.ini, put in place at install: the text the programs write themselves (windows/package/make_ini.py),
 # with the line ends a Windows program writes.

@@ -10,6 +10,7 @@ record(dump_dir, key, name, tmp, mcpu) -> (info, code)
           word into m0.
 bindings(spv) -> [(binding, kind, offset, stride)]: where RADV's descriptor set layout puts each set-0 binding.
 """
+import hashlib
 import re
 import struct
 import subprocess
@@ -124,14 +125,34 @@ def check_m0(name, asm, sites, gfx11):
                 raise RecordError(f'{name}: branch at {o:#x} back before the m0 reads')
 
 
-def record(dump, key, name, tmp, mcpu):
+def small_post_table(name, code, size, sites):
+    """The FP8 post kernel loads four rows of window biases relative to the next PC.
+    The bridge and Direct prepend their prologues to the entire image, so the
+    displacement and table must stay together. No other getpc is supported.
+    """
+    if not name.startswith(('g_fswinimagepost32', 'temporal_post_fp32')) or len(sites) != 1:
+        return False
+    pc, pair = sites[0]
+    table = size + 5 * 4
+    if pair != 's[12:13]' or pc + 36 > size or len(code) != table + 2048:
+        return False
+    # getpc, 2048-byte descriptor, sign extension, add relative offset and clause.
+    expected = (0xbe8c4700, 0xb00e0800, 0xbe8f00ff, 0x30016fac, 0xbf88fffe,
+                0xbe8d0f0d, 0x800cff0c, table - (pc + 4), 0xbf850003)
+    return (struct.unpack_from('<9I', code, pc) == expected and
+            code[size:table] == struct.pack('<I', S_CODE_END) * 5 and
+            hashlib.sha256(code[table:]).hexdigest() ==
+            'ae8fdf0538e4d4ce0d42e0f3c522751c30d0e19ee4ddecdfd484eac60fd87d71')
+
+
+def record(dump, key, name, tmp, mcpu, *, network=False):
     gfx11 = mcpu.startswith('gfx11')
     blob = (dump / f'{key}.blob').read_bytes()
     exec_size = int(re.search(r'\bexec (\d+)', (dump / f'{key}.info').read_text()).group(1))
     code = bytearray((dump / f'{key}.code').read_bytes())
     tail = code[exec_size:]
-    if len(tail) % 4 or any(struct.unpack_from('<I', tail, i)[0] != S_CODE_END for i in range(0, len(tail), 4)):
-        raise RecordError(f'{name}: data after the code')
+    if not 0 < exec_size <= len(code) or exec_size % 4 or len(tail) % 4:
+        raise RecordError(f'{name}: invalid code length')
 
     loc = blob.find(UNUSED_SETS) - 2
     if loc < 48:
@@ -160,7 +181,10 @@ def record(dump, key, name, tmp, mcpu):
 
     asm = disassemble(bytes(code[:exec_size]), tmp, mcpu)
     s = scan(asm)
-    if s['hi_bad'] or s['getpc'] or [o for o in s['odd'] if not allowed(o, gfx11)]:
+    table = network and mcpu == 'gfx1201' and small_post_table(name, code, exec_size, s['getpc'])
+    if not table and any(word != S_CODE_END for word, in struct.iter_unpack('<I', tail)):
+        raise RecordError(f'{name}: data after the code')
+    if s['hi_bad'] or (s['getpc'] and not table) or [o for o in s['odd'] if not allowed(o, gfx11)]:
         raise RecordError(f'{name}: unchecked sites {s["hi_bad"]} {s["getpc"]} {s["odd"]}')
     check_m0(name, asm, s['hi_sites'], gfx11)
     if scratch and not gfx11:

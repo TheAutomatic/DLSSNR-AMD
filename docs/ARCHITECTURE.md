@@ -5,19 +5,24 @@ code is. For installing and using it, see the [README](../README.md).
 
 ## The network
 
-The NR network of DLSS 5 (`nvngx_dlssnr.dll`: `CC_SMALL_FP8`, 310.9.16's default, and `CC_SILVER_AARDWOLD`, the
-model of 310.8.0, which 310.9.16 also contains) is reimplemented as Vulkan compute shaders in GLSL. Both models
-use the same layer types and the same shaders; they differ in the layer table and the weights. The
+The two standard DLSS 5 NR models are reimplemented as Vulkan compute shaders in GLSL.
+`CC_SMALL_FP8` is the default in 310.9.16. Both 310.8.0 and 310.9.16 include `CC_SILVER_AARDWOLD`.
+On RDNA 4 the standard models share a shader set and have different layer tables and weights. The
 shaders do FP8 matrix multiplication through `VK_KHR_cooperative_matrix` and `VK_EXT_shader_float8`,
 which compile to the RDNA4 WMMA instructions. Precision follows the original operation by operation: FP8
 where NVIDIA's kernels use FP8, FP16/FP32 everywhere else. The output is close to NVIDIA's but not
-bit-identical. The weights are read from the user's own DLL at install time
-(`linux/package/model-tools/`); nothing from NVIDIA is in this repository.
+bit-identical. The installer reads the weights from the user's own DLL.
+
+Each OPTIMIZED network has its own fitted weights and shader configuration. The installer
+applies the matching difference file to the base model. On Windows it selects the files for
+the GPU family. See the RDNA 4 block diagrams for
+[`CC_SMALL_FP8_OPTIMIZED`](../README.md#cc_small_fp8_optimized-optional) and
+[`CC_SILVER_AARDWOLD_OPTIMIZED`](../README.md#cc_silver_aardwold_optimized-optional).
 
 ## Routes into a game
 
-The network is Vulkan compute, so it has to run on a Vulkan device. On Linux it runs on the **game's own**
-one: its passes are recorded into the game's command stream, between the game's work and the frame's
+On Linux the network runs on the **game's own Vulkan device**. Its passes are recorded into the
+game's command stream, between the game's work and the frame's
 presentation, with no second device, no copy between APIs and no cross-API synchronisation. Every
 route below is a way of getting from a game's graphics API to that Vulkan device and to the frame's
 colour, depth and motion vectors.
@@ -25,8 +30,9 @@ colour, depth and motion vectors.
 
 **D3D12 and D3D11 on Linux.** Under Proton these games already run on Vulkan: vkd3d-proton translates
 D3D12 and DXVK translates D3D10/11. Both expose interop interfaces that hand over the underlying
-`VkDevice`, queue, command buffers and images. The network's shaders are recorded straight into the
-game's own command buffer, at the point where the frame is processed.
+`VkDevice`, queue, command buffers and images. On D3D12, NR keeps interop open through
+the last write to each command list and ends it before the list closes. On D3D11, NR records
+its own command buffer and submits it on the game's Vulkan queue.
 
 **`optiscaler` route (Linux since 0.0.8, Windows since 0.0.8.1).** The original [OptiScaler](https://github.com/optiscaler/OptiScaler)
 (shipped unchanged) hooks the game's DLSS/FSR/XeSS upscaler and does the upscaling and frame
@@ -110,8 +116,8 @@ held, the unsplit network goes to the GPU in parts and the held present is shown
 route in `nr_reshade_addon.cpp`). On Windows the D3D12 passthrough has its own frame reuse host
 (`windows/src/pe/nr_frame_reuse_d3d12.cpp`), running the same shaders as ACO machine code.
 
-**Windows.** A native D3D game on Windows has no Vulkan device underneath it. DirectX 10/11/12 games
-keep the system's D3D, and the network runs on a Vulkan device of its own, created on the adapter the
+**Windows Vulkan bridge.** DirectX 10/11/12 games using the bridge keep the system's D3D.
+The network runs on a Vulkan device of its own, created on the adapter the
 game renders with (matched by LUID; `windows/src/pe/nr_pe_bridge.hpp`). The frame crosses over in D3D
 textures created as shared and imported into Vulkan, and the two sides are ordered on the GPU by a
 shared D3D fence imported as a Vulkan timeline semaphore:
@@ -119,7 +125,8 @@ shared D3D fence imported as a Vulkan timeline semaphore:
 - D3D12, OptiScaler route: the evaluate call sits in the middle of the game's command list. The list
   is cut there (`nr_pe_d3d12split.cpp`): ExecuteCommandLists submits the part before it, the copies into
   the shared textures and a fence signal; the network runs on the Vulkan queue after that value and
-  signals the next; the rest of the list runs after it, with the state it had at the cut replayed.
+  signals the next. The rest of the list runs after it, with the state it had at the cut replayed.
+  NR waits for the hand-over to finish before reusing the split command lists.
   A list the cut cannot follow (open queries or render passes, predication, bundles it has not seen)
   runs whole, without NR, for that frame.
 - D3D12 and D3D11 in the ReShade route, D3D11 in the OptiScaler route: the work is ordered on the
@@ -148,17 +155,18 @@ the same process, settings go through `dlssnr-amd.ini`, and keyboard and mouse c
 code as on the Vulkan bridge, made into pipelines by AMD's driver through its D3D12 extension
 (`windows/src/pe/nr_d3d12_passthrough*.cpp`, the RenoDX stage in `nr_renodx_d3d12.cpp`, the kernels around the
 network in `windows/data/aco/rdna4/d3d12_outer.nra` and `rdna3/`, made by `windows/build/build_d3d12_outer_aco.py`). NR's
-work never changes the game's descriptor heap bindings; what the passthrough cannot serve (a game-folder
-`d3d12.dll`, wrapped or compute command lists) goes through the Vulkan bridge.
+work never changes the game's descriptor heap bindings. Each activation arena owns its dispatch
+table so a split layer can finish after another layer starts. Command lists that Direct cannot
+track, such as those wrapped by a proxy, go through the Vulkan bridge.
 
 **32-bit games (Windows).** The ReShade routes have a 32-bit add-on (`dlssnr_amd.addon32`, built by
 `windows/build/x86/build32.sh`) with the same networks and ACO machine code, in a package of its own.
 
-The Windows version runs the same network through AMD's Windows shader compiler, which produces slower
-code for the largest kernels than Mesa's ACO does on Linux. It imports machine code made by ACO for the Linux
-shaders instead, always first (`windows/data/aco/rdna4/records`; the int4 levels' in `windows/data/aco/rdna4/int4`;
-RDNA3 and RDNA3.5 run a network of their own, `windows/shaders/rdna3`, from `windows/data/aco/rdna3` only), through
-`VK_KHR_pipeline_binary`: the driver compiles a shader with the same interface to get its pipeline
+**Windows ACO Mode.** RDNA 4 uses the Linux network shaders with records from
+`windows/data/aco/rdna4/records`. RDNA 3 and 3.5 use `windows/shaders/rdna3` and the
+records under `windows/data/aco/rdna3`. Both OPTIMIZED networks require ACO Mode.
+On the Vulkan path, NR imports ACO machine code through `VK_KHR_pipeline_binary`.
+The driver compiles a shader with the same interface to get its pipeline
 container, ACO's code is put into that container (`windows/src/core/nr_pal_binary.hpp`,
 `nr_pipeline_binary.hpp`), and the imported binaries are kept in `dlssnr-amd\aco-cache`. Whether AMD's
 driver runs the GPU is asked of AMD's driver itself, by the adapter's LUID
@@ -191,9 +199,8 @@ what the loader reports.
 linux/                 the Linux version (the reference implementation)
   src/core/              network runtime: graph, Vulkan helpers, planner
   src/pe/                the Windows DLLs as run under Proton: the OptiScaler plugin with NR Control, ReShade add-on
-  src/layer/             the int4 levels' Vulkan layer (ReShade routes)
   src/ui/                menu contents shared by NR Control and the ReShade add-on
-  shaders/rdna4/         the network (pipelines.json lists every pipeline and its defines)
+  shaders/rdna4/         pipelines.json and one pipelines-<network>.json per OPTIMIZED network
   shaders/passes/        the passes around it (motion estimation, depth, alpha)
   shaders/renodx/        RenoDX's shaders for the RenoDX style (MIT, with its licence)
   shaders/renodx-fast/   Passes (fast); shaders/renodx-prep/: Preprocess
@@ -206,15 +213,14 @@ windows/               a separate copy for the AMD Windows driver, changed on it
   src/pe/nr_pe_menu.cpp  NR Control on Windows (DXGI Present hook, D3D11/D3D12 drawing)
   shaders/rdna3/         RDNA3's network sources (build/build_aco_network.py builds the SPIR-V its ACO records were
                          made from; build/check_aco_network.py checks a build against them)
-  data/aco/              ACO machine code, one folder per architecture: rdna4/ (the Linux network's records/, int4/: the
-                         int4 levels' records) and rdna3/, each with the D3D12 passthrough's kernels (d3d12_outer.nra);
-                         build/build_aco_records.py makes the records, build/build_d3d12_outer_aco.py the kernels
+  data/aco/              rdna4/ and rdna3/ each contain network records and d3d12_outer.nra
+                         build/build_aco_records.py makes the records, build/build_d3d12_outer_aco.py the outer kernels
   build/x86/             the 32-bit ReShade add-on
 fetch_deps.sh          pinned third-party downloads
 ```
 
-`linux/` and `windows/` share no files on purpose: workarounds for the Windows driver never
-touch the Linux version.
+The two platforms maintain separate runtime sources. The Windows build also uses the Linux
+RDNA 4 shader build and model data. Windows driver workarounds stay in `windows/`.
 
 The host code and the shaders must be built with the same defines (`*/build/arch/rdna4.sh`); the
 runtime refuses a shader folder that disagrees.

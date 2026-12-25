@@ -222,6 +222,16 @@ ID3D12Resource* buffer(ID3D12Device* device, D3D12_HEAP_TYPE type, uint64_t byte
     if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&r)))) return nullptr;
     return r;
 }
+// A split dispatch can read its parameters after another arena has started.
+// Each arena owns its descriptors for as long as it owns its activations.
+// Begin and end every upload in UAV state, including a retry after a discarded list.
+ID3D12Resource* make_dispatch_table(ID3D12Device* device, int net, uint64_t bytes) {
+    nr::vram::Scope scope(nr::vram::kUnset, net);
+    auto* table = buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+    if (table) nr::vram::track_d3d12(device, table, nr::vram::kUnset);
+    return table;
+}
+
 void uav_barrier(ID3D12GraphicsCommandList* cmd) {
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -333,9 +343,8 @@ struct Built {
     // Further activation arenas (AcoNetwork::arena(k), k >= 1: a layer's own - unidirectional frame reuse split, its network
     // in parts: a stack's pass 1, or its one pass beside another layer on this network), each with its RDNA3 twin, made at its
     // first use (zero: fresh committed resources), and what split_runs_abandoned was when it last ran there
-    struct Arena { ID3D12Resource *act = nullptr, *act_e = nullptr; uint64_t abandoned_seen = 0; };
+    struct Arena { ID3D12Resource *act = nullptr, *act_e = nullptr, *table = nullptr; uint64_t abandoned_seen = 0; };
     std::map<uint32_t, Arena> arenas;
-    bool table_uav = false;                       // the table buffer's state: UNORDERED_ACCESS (else COPY_DEST)
     uint64_t used = 0;
     int net = -1;
     std::map<uint64_t, std::shared_ptr<FeatureState>> features;
@@ -353,7 +362,7 @@ struct Built {
         release(done);
         release(act); release(wgt); release(wgt_upload); release(stand); release(noise); release(sink); release(table);
         release(act_e); release(wgt_e); release(wgt_e_upload);
-        for (auto& [k, a] : arenas) { release(a.act); release(a.act_e); }
+        for (auto& [k, a] : arenas) { release(a.act); release(a.act_e); release(a.table); }
     }
 };
 
@@ -500,15 +509,8 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
     const KernElf *c_pre = nullptr, *c_post = nullptr, *c_grade = nullptr, *c_post16 = nullptr, *c_grade16 = nullptr;
     const KernElf *c_grade_a = nullptr, *c_grade16_a = nullptr;
     std::string missing;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        // CC_SMALL_FP8_OPTIMIZED (its level as asked) first, as the runtime picks it; a kernel without a record:
-        // CC_SMALL_FP8 (the runtime's own "anything missing: CC_SMALL_FP8").
-        const bool try_small_fp8_optimized = (nr::network_small_fp8_optimized(want_net) && attempt == 0);
-        const int plan_model = (nr::network_small_fp8_optimized(want_net) && attempt == 1) ? nr::kSmallFp8 : want_net;
-        if (!planner(w, h, plan_model, try_small_fp8_optimized, &b->plan, why)) return nullptr;
-        found.clear(); missing.clear();
-        c_pre = c_post = c_grade = c_post16 = c_grade16 = nullptr;
-        c_grade_a = c_grade16_a = nullptr;
+    {
+        if (!planner(w, h, want_net, &b->plan, why)) return nullptr;
         const auto& t = b->plan.temporal;
         for (size_t i = 0; i < b->plan.disp.size(); ++i) {
             const auto& d = b->plan.disp[i];
@@ -536,10 +538,6 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
                 (t.post16_grade_accel_spv.empty() || !resolve_file(t.post16_grade_accel_spv, &c_grade16_a)))
                 c_grade_a = c_grade16_a = nullptr;
         }
-        if (missing.empty()) break;
-        if (b->plan.model.rfind("CC_SMALL_FP8_OPTIMIZED", 0) != 0) break;
-        nr::pe::log("[d3d12] the %s network: kernel %s has no ACO record; CC_SMALL_FP8 instead", b->plan.model.c_str(),
-                    missing.c_str());
     }
     if (!missing.empty()) { *why = "kernel " + missing + " has no ACO record (" + b->plan.model + ")"; return nullptr; }
     if (b->plan.temporal.pre < 0 || b->plan.temporal.post < 0) { *why = "the plan has no temporal pre / post block"; return nullptr; }
@@ -550,7 +548,8 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
     b->net = nr::network_choice(b->plan.model.substr(0, b->plan.model.find(' ')));
     if (b->net < 0) b->net = want_net >= 0 ? want_net : nr::kSmallFp8;
     else if (nr::network_silver_aardwold_optimized(b->net)) {
-        if (b->plan.model.find("(layers: quality)") != std::string::npos) b->net = nr::kSilverAardwoldOptimizedFp8;
+        if (b->plan.model == "CC_SILVER_AARDWOLD_OPTIMIZED" || b->plan.model.find("(layers: quality)") != std::string::npos)
+            b->net = nr::kSilverAardwoldOptimizedFp8;
         else if (b->plan.model.find("(layers: performance)") != std::string::npos) b->net = nr::kSilverAardwoldOptimizedPerformance;
         else if (b->plan.model.find("(layers: ultra performance)") != std::string::npos) b->net = nr::kSilverAardwoldOptimizedUltra;
         else if (nr::network_silver_aardwold_optimized(want_net)) b->net = want_net;
@@ -625,11 +624,7 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
     b->sink = buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
     b->tables = uint32_t(b->plan.noise.size() + b->plan.disp.size());
     b->slot_bytes = uint64_t(b->tables) * kTableBytes + kParamsBytes;
-    {
-        nr::vram::Scope s_buf(nr::vram::kUnset, b->net);
-        b->table = buffer(device, D3D12_HEAP_TYPE_DEFAULT, b->slot_bytes, D3D12_RESOURCE_STATE_COPY_DEST, true);
-        nr::vram::track_d3d12(device, b->table, nr::vram::kUnset);
-    }
+    b->table = make_dispatch_table(device, b->net, b->slot_bytes);
     if (!b->act || !b->wgt || !b->stand || !b->noise || !b->sink || !b->table) {
         *why = "the network memory could not be made"; return nullptr;
     }
@@ -911,10 +906,8 @@ public:
         std::lock_guard<std::mutex> lock(shared_->m);
         if (shared_->done) {
             auto done = std::move(shared_->done);
-            // The build may have fallen back (CC_SMALL_FP8_OPTIMIZED -> CC_SMALL_FP8 when a kernel has no
-            // ACO record). The result is registered under what it IS and under what was ASKED (shared_->bw/bh/
-            // bnet, still the request this build answered), so the next ask of either finds it instead of
-            // starting the same build again every frame.
+            // A legacy level can name the same RDNA 4 preset. Cache that request
+            // alongside the canonical key so it does not start another build.
             const auto done_key = std::make_tuple(done->w, done->h, done->net);
             const auto ask_key = std::make_tuple(shared_->bw, shared_->bh, shared_->bnet);
             // (four networks - an alias, a second name of one, not counted apart - and every name of the one let go; never the
@@ -1194,15 +1187,17 @@ public:
                     if (extra->act_e) nr::vram::track_d3d12(device_, extra->act_e, nr::vram::kActivations);
                 }
             }
-            if (!extra->act || (b->rdna3 && !extra->act_e) || (extra->act->GetGPUVirtualAddress() >> 48) != 0 ||
+            extra->table = make_dispatch_table(device_, b->net, b->slot_bytes);
+            if (!extra->act || (b->rdna3 && !extra->act_e) || !extra->table ||
+                (extra->table->GetGPUVirtualAddress() >> 48) != 0 || (extra->act->GetGPUVirtualAddress() >> 48) != 0 ||
                 (extra->act_e && (extra->act_e->GetGPUVirtualAddress() >> 48) != 0)) {
-                release(extra->act); release(extra->act_e);
+                release(extra->act); release(extra->act_e); release(extra->table);
                 *why = "a layer's own working memory (unidirectional frame reuse, split) could not be made";
                 return false;
             }
             extra->abandoned_seen = nr::gpu::split_runs_abandoned.load(std::memory_order_acquire);
             nr::pe::log("[d3d12] unidirectional frame reuse, split (a stack's pass 1, or one pass beside another layer): the %ux%u network's own working "
-                        "memory (%.0f MiB)", b->w, b->h, double(b->plan.act_total * (b->rdna3 ? 3 : 1)) / double(1 << 20));
+                        "memory (%.0f MiB)", b->w, b->h, double(b->plan.act_total * (b->rdna3 ? 3 : 1) + b->slot_bytes) / double(1 << 20));
         }
         ID3D12Resource* const arena_act = extra ? extra->act : b->act;
         ID3D12Resource* const arena_act_e = extra ? extra->act_e : b->act_e;
@@ -1212,7 +1207,8 @@ public:
         const uint64_t wgt_e_va = b->wgt_e ? b->wgt_e->GetGPUVirtualAddress() : 0;
         const uint64_t stand_va = b->stand->GetGPUVirtualAddress();
         const uint64_t sink_va = b->sink->GetGPUVirtualAddress();
-        const uint64_t table_va = b->table->GetGPUVirtualAddress();
+        ID3D12Resource* const dispatch_table = extra ? extra->table : b->table;
+        const uint64_t table_va = dispatch_table->GetGPUVirtualAddress();
         const uint64_t params_va = table_va + uint64_t(b->tables) * kTableBytes;
         // (Passes (fast) Interleaved: the pass's history as it made it, read in place of the feature's; with external
         // history, HIST_STORE binds the 1x1 sink: the post block's stores outside it are dropped, its pixel (0, 0) lands
@@ -1499,11 +1495,10 @@ public:
             std::memcpy(ring + uint64_t(b->tables) * kTableBytes + kPreParamsAt, params, sizeof params);
         }
         const uint32_t lo = n_noise ? 0 : base;
-        if (b->table_uav) transition(cmd, b->table, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        cmd->CopyBufferRegion(b->table, uint64_t(lo) * kTableBytes, slot_buf->buf, slot_off + uint64_t(lo) * kTableBytes,
+        transition(cmd, dispatch_table, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyBufferRegion(dispatch_table, uint64_t(lo) * kTableBytes, slot_buf->buf, slot_off + uint64_t(lo) * kTableBytes,
                               b->slot_bytes - uint64_t(lo) * kTableBytes);
-        transition(cmd, b->table, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        b->table_uav = true;
+        transition(cmd, dispatch_table, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         // The slot's frame number back where the CPU can see it: once it lands, this record's copy has run.
         cmd->CopyBufferRegion(b->done, uint64_t(frame % kDoneSlots) * 8, slot_buf->buf, slot_off + b->slot_bytes, 8);
 

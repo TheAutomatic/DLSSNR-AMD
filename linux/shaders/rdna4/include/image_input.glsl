@@ -62,7 +62,7 @@ layout(set=0,binding=11,rgba32f) uniform writeonly image2D nr_hpass;
 #else
 layout(set=0,binding=6) uniform sampler2D nr_tex;
 #endif
-shared NR_F16 input_features[4*256];
+
 #if NR_NOISE_FIELD
 // The precomputed noise is a buffer of its own at binding 5 - the activation's vector view, which this block never
 // reads - so the runtime makes it only when frames keep seed 0 (NoiseEveryFrame off, a control mask) and binds a
@@ -71,14 +71,19 @@ layout(set=0,binding=5,std430) readonly buffer NrNoiseU32 { uint nr_noise_u32[];
 #endif
 
 #include "image_noise.glsl"
-void nr_prepare_features() {
+#if NR_FWAVES != 1 || NR_THREADS != 32 || NR_MF != 4 || NR_PBATCH > 1 || NR_WSHARE > 1
+#error Expected a single 32-lane input wave
+#endif
+void nr_prepare_features(out NR_FRAG_B16 response[4]) {
+    const uint b0_lane=gl_LocalInvocationIndex;
+    const bool b0_lo=b0_lane<16u;
     // One pass a pixel of the 8x8 group, whatever the wave count. The trip
     // count is a *compile-time* 64/NR_THREADS and not a `< 64u` test, so at two
     // waves this unrolls back to the single straight-line pass it has always
     // been - written as a dynamic loop it rolled, and the two-wave build went
     // 6650 -> 7008 instructions a window for nothing.
     for(uint nr_i=0u;nr_i<64u/uint(NR_THREADS);++nr_i) {
-    const uint nr_pf=gl_LocalInvocationIndex+nr_i*uint(NR_THREADS);
+    const uint nr_pf=(b0_lane&3u)+(b0_lane>>4u)*4u+(b0_lane&12u)*2u+nr_i*32u;
     const uint x=gl_WorkGroupID.x*8u+nr_pf%8u;
     const uint y=gl_WorkGroupID.y*8u+nr_pf/8u;
     const uint sw=pc.image_source_W!=0u?pc.image_source_W:pc.tiles_x*4u;
@@ -171,10 +176,18 @@ void nr_prepare_features() {
     f[11]=pc.image_tone*mask.g;f[12]=pc.image_structure*mask.b;
     f[13]=-1.0;f[14]=-1.0;
 #endif
-    // One feature calculation per pixel. Only the 16 input features need LDS;
-    // the 32 projected features pass directly into the Swin B fragments.
-    const uint token=((y%8u)/4u*2u+(x%8u)/4u)*16u+(y%4u)*4u+x%4u;
-    for(uint j=0u;j<16u;++j)input_features[token*16u+j]=NR_F16(f[j]);
+    // Each lane keeps its own half and exchanges the other half with lane XOR 16.
+    for (uint j=0u;j<8u;j+=2u) {
+        uint a=packFloat2x16(f16vec2(f[j],f[j+1u]));
+        uint b=packFloat2x16(f16vec2(f[j+8u],f[j+9u]));
+        uint cross_pair=subgroupShuffleXor(b0_lo?b:a,16u);
+        f16vec2 lhs=unpackFloat2x16(b0_lo?a:cross_pair);
+        f16vec2 rhs=unpackFloat2x16(b0_lo?cross_pair:b);
+        response[2u*nr_i][j]=lhs.x;
+        response[2u*nr_i][j+1u]=lhs.y;
+        response[2u*nr_i+1u][j]=rhs.x;
+        response[2u*nr_i+1u][j+1u]=rhs.y;
     }
-    barrier();
+    }
+
 }

@@ -26,6 +26,16 @@
                 }
 #elif NR_VADDR && NR_VT_GUARD == 0
                 NR_LOAD_A(kfr[d], act_e4m3, kcb + kb * NR_VT_KS + d * 256u, NR_VT_LS);
+#elif NR_VTAIL_RAW && NR_VT_GUARD == 1 && !NR_VT_PAD
+                {
+                    const uint nrl4 = ((sl & 15u) * 16u + (sl >> 4u) * 8u) >> 2;
+                    const uint nrk = (nr_at16(NR_KX, min(j0 + kb, jlast), kbase, X3) >> 2) + nrl4 + d * 64u;
+                    const bool nrlive = j0 + kb < NR_KTOK;
+                    const uint u0 = nrlive ? pack32(floate4m3BitsToUintEXT(act_x4[nrk])) : 0u;
+                    const uint u1 = nrlive ? pack32(floate4m3BitsToUintEXT(act_x4[nrk + 1u])) : 0u;
+                    const fe4m3vec4 r0 = uintBitsToFloate4m3EXT(unpack8(u0)), r1 = uintBitsToFloate4m3EXT(unpack8(u1));
+                    for (int v = 0; v < 4; ++v) { kfr[d][v] = r0[v]; kfr[d][v + 4] = r1[v]; }
+                }
 #else
                 if (NR_VT_GUARD == 0 || j0 + kb < NR_KTOK)
 #if NR_VT_PAD
@@ -55,7 +65,11 @@
 #endif
 #endif
             for (uint b = 0u; b < uint(NR_QB); ++b) {
+#if NR_SILVER
+                NR_FRAG_ACC lg = NR_FRAG_ACC(0.86572265625);
+#else
                 NR_FRAG_ACC lg = NR_ACC_ZERO;
+#endif
                 for (uint d = 0u; d < 2u; ++d) NR_MMA(lg, kfr[d], qfr[b][d]);
 #if NR_VPB16
                 // The probabilities go straight into an f16 **B** fragment
@@ -104,8 +118,12 @@
                 }
                 if (kb + 16u == uint(NR_KC)) {
                     f16vec2 s = ((part[b][0] + part[b][1]) + part[b][2]) + part[b][3];
+#if NR_SILVER
+                    den[b] += float(s.x) + float(s.y);
+#else
                     s = s + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(s), 16u));
                     den[b] = float(NR_F16(NR_F16(den[b]) + NR_F16(s.x + s.y)));
+#endif
                 }
 #elif NR_VKPERM && NR_VT_GUARD == 0
                 // NR_VKPERM: K rows 4-7 and 8-11 of each 16-key tile are loaded

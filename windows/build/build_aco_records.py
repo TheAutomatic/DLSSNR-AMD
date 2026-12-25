@@ -26,8 +26,8 @@ Per pipeline:
   v_wmma_i32_16x16x16_iu8 becomes the iu4 form; gfx11 the same, the clamp-marked one of each NR_I4_MMA2 pair pointed
   at its operands' last two registers. The marker's count (0: any) is checked.
 
-Needs: a Mesa with RADV and the amdgpu noop drm-shim (NR_ACO_MESA, as build_d3d12_outer_aco.py; Mesa 26.2.8 makes the
-records in windows/data byte for byte), g++ and toolchain/Vulkan-Headers for the two capture tools (built into a
+Needs: a Mesa with RADV and the amdgpu noop drm-shim (NR_ACO_MESA, as build_d3d12_outer_aco.py),
+g++ and toolchain/Vulkan-Headers for the two capture tools (built into a
 temporary folder), llvm-objdump-21.
 """
 import argparse
@@ -65,6 +65,10 @@ def capture(target, spvs, dump, tools):
     env = dict(os.environ, VK_ICD_FILENAMES=icd, VK_DRIVER_FILES=icd, LD_LIBRARY_PATH=lib,
                LD_PRELOAD=f'{shim}:{tools[1]}', AMDGPU_GPU_ID=target, CAPTURE_DUMP=str(dump),
                MESA_SHADER_CACHE_DISABLE='true')
+    # Match the outer kernel capture. RADV's extra compute-queue sampler
+    # state is not part of the PAL or Direct argument layout.
+    if target == 'gfx1201':
+        env['radv_enable_custom_border_on_compute_queue'] = 'true'
     res = subprocess.run([str(tools[0])] + [str(p) for p in spvs], env=env, text=True, capture_output=True)
     if res.returncode != 0:
         raise RuntimeError(f'capture failed ({res.returncode}):\n{res.stdout}{res.stderr}')
@@ -253,6 +257,14 @@ def iu4_gfx11(code, exec_bytes):
 
 def pack(name, info, code, spv_key, magic, mach, windows_layout):
     inline = info['inline']
+    if mach is None:
+        slots = [info['set0']] + [reg for reg, _ in inline]
+        if info['push'] >= 0:
+            slots.append(info['push'])
+        if info['grid'] >= 0:
+            slots.extend(range(info['grid'], info['grid'] + 3))
+        if sorted(slots) != list(range(info['user_sgprs'])):
+            raise ValueError(f'{name}: unsupported user SGPR layout {slots}')
     push_bytes = info['push_bytes']
     threshold = 20 if name.startswith('g_gemm') else 5 if name == 'g_vitattn.spv' else None
     if windows_layout and threshold is not None:
@@ -298,7 +310,7 @@ def main():
             name, hexkey = spv.name, f'{key:016x}'
             if not (dump / f'{hexkey}.blob').is_file():
                 raise RuntimeError(f'{name}: not captured')
-            info, code = aco_record.record(dump, hexkey, name, tmp / 'scan.o', mcpu)
+            info, code = aco_record.record(dump, hexkey, name, tmp / 'scan.o', mcpu, network=True)
             code = bytearray(code)
             spv_bytes = spv.read_bytes()
             decoded = decode(bytes(code), info['exec_bytes'], tmp / 'scan.o', mcpu)

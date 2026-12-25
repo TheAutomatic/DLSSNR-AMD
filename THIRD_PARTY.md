@@ -9,7 +9,7 @@ its licence file.
 | [DLSS5-Feeder](https://github.com/jlrouzies-fr/DLSS5-Feeder) | MIT | The ReShade add-on (`*/src/pe/nr_reshade_addon.cpp`) follows its design; `DLSS5_Feed.fx` is shipped. Its bundled MinHook, ReShade add-on headers and Dear ImGui headers are compiled in. |
 | [MinHook](https://github.com/TsudaKageyu/minhook) | BSD-2-Clause | Compiled into the DLLs (from DLSS5-Feeder's copy). |
 | [Dear ImGui](https://github.com/ocornut/imgui) | MIT | Headers, for the ReShade add-on's settings page; compiled into NR Control (the OptiScaler route's NR menu: the plugin's `linux/src/pe/nr_pe_menu.cpp` and `windows/src/pe/nr_pe_menu.cpp` with the D3D11, D3D12 and Vulkan backends) from the copy in OptiScaler-NR's source tree; its licence ships beside the plugin. |
-| [ReShade](https://github.com/crosire/reshade) 6.8.0 | BSD-3-Clause | Add-on headers; `ReShade32/64.dll` shipped in the ReShade routes. |
+| [ReShade](https://github.com/crosire/reshade) 6.9.1 | BSD-3-Clause | `ReShade32.dll` and `ReShade64.dll` with full add-on support. The add-on still uses the API 20 headers from DLSS5-Feeder. |
 | [reshade-shaders](https://github.com/crosire/reshade-shaders) | BSD-3-Clause | `ReShade.fxh`, `ReShadeUI.fxh` shipped. |
 | [vort_Shaders](https://github.com/vortigern11/vort_Shaders) | MIT | Motion vectors for the ReShade routes, shipped. |
 | [OptiScaler](https://github.com/optiscaler/OptiScaler) | GPL-3.0 | The OptiScaler route's host (Linux and Windows), the original, shipped unchanged with its licence; this project's NR is a separate plugin it loads (`dlssnr-amd.asi`). |
@@ -18,7 +18,7 @@ its licence file.
 | [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) (`ffx_a.h`, `ffx_fsr1.h`) | MIT | Stored in `linux/shaders/passes/include/fsr1/` and `windows/shaders/passes/include/fsr1/` with its licence; compiled into `wilsjo2_classic.spv` on Linux and `runtime_upscale.spv` on Windows (the Classic enlargement's FSR 1 choice), which ship with the licence beside them. |
 | [RenoDX DLSS5 add-on](https://github.com/PEQHUB/RenoDX-DLSS5-Generic) v8.5.0-rc10 | MIT | The RenoDX-style option: its codec and look shaders are stored in `linux/shaders/renodx/` and `windows/shaders/renodx/` (unchanged apart from the speed changes listed in the README there) and one header in `*/src/core/renodx/`, each with the licence; the compiled shaders ship with `RenoDX-LICENSE.txt` beside them. |
 | [Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) 1.4.357 | Apache-2.0 | Built with the patches in `*/vulkan-loader/` and shipped; the changes are stated in `PATCHES.diff`. |
-| [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) 1.4.357 | Apache-2.0 / MIT | Build only. |
+| [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) 1.4.363 | Apache-2.0 / MIT | Build only. |
 | [glslang](https://github.com/KhronosGroup/glslang) 16.5.0 | BSD-3-Clause and others | Build only (GLSL -> SPIR-V). |
 | [Slang](https://github.com/shader-slang/slang) 2026.19 | Apache-2.0 with LLVM exception | Build only (RenoDX's HLSL -> SPIR-V). |
 | [DXVK](https://github.com/doitsujin/dxvk) from the latest [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) release at build time (the version is in the package's `dxvk/version.txt`) | zlib | Windows packages only (the DX9 route; 64-bit and 32-bit), shipped unmodified. |
@@ -27,14 +27,18 @@ NVIDIA's `nvngx_dlssnr.dll` and the weights in it are NVIDIA's property. This pr
 of them; `linux/package/model-tools/` and `windows/package/model-tools/` read them from a copy the user
 supplies. The layer tables in `*/src/core/nr_native_plan_data_cc_silver_aardwold.hpp` and `*/src/core/nr_native_plan_data_cc_small_fp8.hpp` and
 `linux/package/model-tools/descriptor-CC_SILVER_AARDWOLD.json` and `descriptor-CC_SMALL_FP8.json` describe the networks' structure
-(layer types, shapes, offsets), not their weights. `linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-balanced/` and `linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-ultra/` hold the
-tables of CC_SILVER_AARDWOLD_OPTIMIZED's int4 levels, `linux/data/CC_SMALL_FP8_OPTIMIZED-ultra/` those of CC_SMALL_FP8_OPTIMIZED's
-Ultra Performance: per matrix the clip step index of each row, the correction of each weight against
-plain rounding, and calibration means of the inputs; no weight values. The int4 weights are made at
-install from the user's own model. `linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/` and `linux/data/CC_SMALL_FP8_OPTIMIZED/` hold the difference of
-CC_SILVER_AARDWOLD_OPTIMIZED's and CC_SMALL_FP8_OPTIMIZED's fitted weights from CC_SILVER_AARDWOLD's and CC_SMALL_FP8's
-(each changed entry XOR the original entry), from which the installer makes their weights out of the user's own model; they hold none of
-NVIDIA's weights.
+(layer types, shapes, offsets), not their weights.
+Only Windows RDNA 3 and 3.5 use the following tables. The `CC_SILVER_AARDWOLD_OPTIMIZED` tables are in
+`linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-balanced/` and `linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-ultra/`.
+The Ultra Performance tables for `CC_SMALL_FP8_OPTIMIZED` are in `linux/data/CC_SMALL_FP8_OPTIMIZED-ultra/`.
+They hold the clip step index for each row, corrections to plain rounding and calibration
+means for the inputs. The installer makes the int4 weights from the user's own model.
+
+Both fitted models use separate difference files for each GPU family. The
+`CC_SILVER_AARDWOLD_OPTIMIZED/` and `CC_SMALL_FP8_OPTIMIZED/` directories are under
+`linux/data/` for RDNA 4 and `windows/data/aco/rdna3/` for RDNA 3 and 3.5.
+Each changed entry is XORed with the original entry. The installer applies these
+differences to the user's own model.
 
 ## DLSS5-Feeder licence notice
 

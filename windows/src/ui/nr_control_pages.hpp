@@ -1314,7 +1314,7 @@ inline void draw_network_options(nr::ini_edit::Ini& ini, const nr::control::Shar
     // is its Quality level's (the other levels have reasons of their own, under the Optimized layers combo)
     auto listed = [](int n) { return nr::network_listed(n); };
     auto why_of = [&](int n) {
-        return s && s->net_known ? tr_text(s->net_why[nr::network_levelled(n) ? nr::network_with_layers(n, nr::kLayersQuality) : n]) : "";
+        return s && s->net_known ? tr_text(s->net_why[nr::network_with_layers(n, nr::kLayersQuality)]) : "";
     };
     // The box is [Network] Model, the setting; the networks running are named beside it. A layer with a network of its
     // own ([LayerN] Network) is not reached by [Network] Model: the box showed the network running, the layer's, and
@@ -1353,16 +1353,16 @@ inline void draw_network_options(nr::ini_edit::Ini& ini, const nr::control::Shar
          "serves until it is ready.");
     for (int n : nr::kNetworkList)
         if (why_of(n)[0]) text_dim_wrapped("%s: %s", net_choice_name(n), why_of(n));
-    {   // Layers in the section of the shown optimized network's codename: its own level
+    if (nr::network_levelled(shown)) {
         const OptimizedLevel lv = optimized_level(ini, shown);
         const bool opt = lv.opt;
         const int base = lv.base, level = lv.level, shown_level = lv.shown_level;
         draw_optimized_layers_combo(ini, s, shown, tr("Optimized layers"));
-        help("Layers in [CC_SILVER_AARDWOLD_OPTIMIZED] / [CC_SMALL_FP8_OPTIMIZED] (each optimized network keeps its own): how many of an "
-             "optimized network's layers run in a faster form. It changes only how the network computes, not the "
-             "resolution. CC_SILVER_AARDWOLD_OPTIMIZED, every level's picture very close to CC_SILVER_AARDWOLD's: Quality: "
-             "none of them in int4. Balanced: some of them in int4. Performance: also fixed attention on the first "
-             "full-resolution layers. Ultra Performance (default): also more int4 layers, the fastest. "
+        if (!lv.small_fp8) help(
+             "CC_SILVER_AARDWOLD_OPTIMIZED: Quality: none of its layers in int4. Balanced: some of them in int4. "
+             "Performance: also fixed attention on the first full-resolution layers. "
+             "Ultra Performance (default): also more int4 layers, the fastest.");
+        else help(
              "CC_SMALL_FP8_OPTIMIZED has three levels: Quality (default; also for Balanced). Performance: fixed attention "
              "on the first full-resolution layer and, at 4K-class resolutions, fewer keys in some attention heads. Ultra "
              "Performance: also int4 layers in the middle of the network, the fastest. Switching builds the network again "

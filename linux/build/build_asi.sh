@@ -5,8 +5,6 @@
 # NGX exports and the OptiScaler-NR fixes (nr_ngx_core.cpp, nr_pe_optifix.cpp).
 #
 #   build_asi.sh [build dir]     (default artifacts/optiscaler/asi; the objects are built there first)
-# NR_INT4=1 (the default, as the package's OptiScaler route core: CC_SILVER_AARDWOLD_OPTIMIZED's and CC_SMALL_FP8_OPTIMIZED's int4 layers built in)
-# or 0.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 
@@ -14,17 +12,14 @@ out=$(realpath -m -- "${1:-artifacts/optiscaler/asi}")
 case "$out" in "$(pwd)"/*) ;; *) echo 'build directory must be in the project' >&2; exit 2;; esac
 mkdir -p -- "$out"
 
-int4=${NR_INT4:-1}
 source linux/build/parallel.sh
 
 cxx=${NR_MINGW:-x86_64-w64-mingw32-g++}
 objdump=${NR_OBJDUMP:-x86_64-w64-mingw32-objdump}
 minhook=artifacts/ref/DLSS5-Feeder/external/minhook
 stamp=${NR_STAMP:-$(git rev-parse --short HEAD 2>/dev/null || cat .git-commit 2>/dev/null || echo unknown)}
-python3 linux/build/generate_device_chain.py toolchain/Vulkan-Headers "$out/nr_device_chain_sizes.hpp" > /dev/null
 common=(-std=c++17 -O2 -DNDEBUG -DNR_BUILD_STAMP="\"$stamp\"" -Itoolchain/Vulkan-Headers/include -Ilinux/src -Ilinux/src/core
         -Ilinux/src/layer -Ilinux/src/pe -I"$out")
-[[ "$int4" == 1 ]] && common+=(-DNR_INT4=1)
 par "$cxx" "${common[@]}" -I"$minhook/include" -c linux/src/pe/nr_asi_main.cpp -o "$out/asi_main.o"
 # Where a game died: exceptions with their stack in the log, one minidump (nr_pe_crash.hpp)
 par "$cxx" "${common[@]}" -c linux/src/pe/nr_pe_crash.cpp -o "$out/crash.o"
@@ -57,7 +52,7 @@ par "$cxx" -std=c++17 -O2 -DNDEBUG -municode linux/src/pe/nr_present_probe.cpp -
     -ldxgi -static -static-libgcc -static-libstdc++
 
 # Include the menu/backend in the Vulkan symbol probe: their graphics calls are not in the compute runtime.
-NR_ARCH=x86_64 NR_INT4=$int4 NR_ASI_VK_OBJECTS=1 bash linux/build/build_optiscaler_nr.sh "$out" > "$out/build_optiscaler_nr.log"
+NR_ARCH=x86_64 NR_ASI_VK_OBJECTS=1 bash linux/build/build_optiscaler_nr.sh "$out" > "$out/build_optiscaler_nr.log"
 
 par_wait
 shared_objs=("$out/model.o" "$out/session.o" "$out/config.o" "$out/interop.o" "$out/vram_ledger.o" "$out/log.o" "$out/vkdevice.o"

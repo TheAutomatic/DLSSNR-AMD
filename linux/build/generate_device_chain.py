@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Generate pNext sizes from the pinned Vulkan registry, not guessed ABI sizes.
 
-Only core-header declarations are included. Unknown/platform structures cause
-the layer to leave device creation untouched and report NR unavailable.
+Only nodes in a prefix that needs editing require known sizes.
 """
 import argparse
 import hashlib
@@ -37,5 +36,7 @@ for t in root.findall('types/type'):
         raise ValueError('duplicate sType ' + st)
     seen.add(st)
     lines.append(f'    case {st}: return sizeof({name});')
+if 'VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT' not in seen:
+    raise SystemExit('Update toolchain/Vulkan-Headers with fetch_deps.sh (missing cooperative matrix maintenance1)')
 lines += ['    default: return 0;', '    }', '}', '']
 a.output.write_text('\n'.join(lines))

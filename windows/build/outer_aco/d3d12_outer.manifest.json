@@ -4,20 +4,20 @@
       "kernels": 144,
       "mach": "0x44",
       "path": "windows/data/aco/rdna3/d3d12_outer.nra",
-      "sha256": "f8e6528c257acab359ce399beee5fb84b1fe7c24d33f5fa09ca066668cd2d5ef",
-      "size": 1155989
+      "sha256": "3b2b0192929f15148b59346b9efd8e94c88e23e1f3819372c7625f6560971f19",
+      "size": 1159617
     },
     "rdna4": {
       "kernels": 144,
       "mach": "0x4E",
       "path": "windows/data/aco/rdna4/d3d12_outer.nra",
-      "sha256": "49df65455c46328dc501d9ef702da9563c6f0b2059971e0da1322760ab1b9051",
-      "size": 1191565
+      "sha256": "48a0e687491a3125c4d900e7ef237be804e704b058612002e563a3f580b5a84e",
+      "size": 1194197
     }
   },
   "inputs": {
     "windows/build/build_d3d12_outer_aco.py": "6cdaf678b30ea0e80d1e733be764e0f5111fe83578ec645cc1abd720232152e4",
-    "windows/build/outer_aco/aco_record.py": "69aab3686457a715df511d60d1f520a42378b6f319b535c72565528f944e728a",
+    "windows/build/outer_aco/aco_record.py": "dfab0ccab6520fc723666774e7b9fa42c322ede50098eca7481c4737535016f7",
     "windows/build/outer_aco/capture_dump.cpp": "dac8418c395f9bdd003ad23e794def12fc96ad7d20bbad1f48e43e73f6080123",
     "windows/build/outer_aco_capture.cpp": "163782636d056835855ae1a8731c7cdd739a82311fd9b33c9a7e30f7a47ab2b4",
     "windows/shaders/frame-reuse/compose.comp": "8b9cef9b26d47cc1ecc70529319b63aab931053117f6707c2fadc0ec6fb0a1b5",
@@ -68,7 +68,7 @@
     "windows/shaders/renodx-prep/renodx_prep.comp": "ec294ac231d456cef1c0fa8886ec06381dbcbdb904a95dade0caebec36d22f2a",
     "windows/shaders/renodx-prep/renodx_prep_encode.comp": "cdda60414d61af71924881686cd70f8671bd7da3e3dde767e67d29259fe8d126",
     "windows/shaders/renodx/LICENSE": "e9e2da3991a48d9c09b710c9ddbf5673275b6d569c976bcffab3111d0c509d51",
-    "windows/shaders/renodx/README.txt": "ddc3f518ad6a2d2acb2eb2a0199f1d5299f9ac8f12af410585d812c945e9fd93",
+    "windows/shaders/renodx/README.txt": "0b047e92dc682f337d21bfad4342c8cd5243141c96845359b36fc5862d3ed9be",
     "windows/shaders/renodx/codec_math.hlsli": "69eddf0a29a142491c5ff850ebc40d9ba23e973463b4a990aa851881c27adf50",
     "windows/shaders/renodx/fov_frame.hlsli": "b9a90109958b091027237bde5ec9544930403da74cb0a71f3eb99fbe4170fe69",
     "windows/shaders/renodx/fov_map.hlsli": "e1b4873cf66f1ca2d678e1943f6b6184ae041880431e157bdbb823b506296a23",
@@ -80,7 +80,7 @@
     "windows/shaders/renodx/legacy_encode.cs_5_1.hlsl": "7cb87380bf81728b5095f43e1d097e93842b574c684f31df260d245178b88b67",
     "windows/shaders/renodx/legacy_reduce.cs_5_1.hlsl": "df72a2bd36c0568dcbe177f924dceeb379835e1bc11c67af16b20928c700ac85",
     "windows/shaders/renodx/legacy_reduce_unshaped.cs_5_1.hlsl": "f9453f5180fde65291adf38f176e480e101997ad5e8d01133b7a708218a5a3a1",
-    "windows/shaders/renodx/look_band.cs_5_1.hlsl": "7450d83dfe4aaf40c9718aeaf39beee625cef4a9424fc07cb169f1e0ed9fb4b8",
+    "windows/shaders/renodx/look_band.cs_5_1.hlsl": "d0bb686a0e6e3260ddc5ee2fa2c72d031123d2ab7d1363348c91e008da365021",
     "windows/shaders/renodx/look_common.hlsli": "2ef80fcd71903a979ac2d1ea0ad0a28ae909d662da0f9d7512fda39d5c2e174e",
     "windows/shaders/renodx/look_compose.cs_5_1.hlsl": "601c3356986b3b0894d14f706343c64bb6c1181e756da9461bf9f94522adf76c",
     "windows/shaders/renodx/look_upsample.cs_5_1.hlsl": "266a619de58db9127eb7a81b6960abefe003a78077997fd01a7a21fae7f7b851",

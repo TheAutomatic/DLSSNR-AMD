@@ -22,19 +22,16 @@
 //          (nr_asi_wilsjo2.hpp); its settings in [wilsjo2], placement by
 //          [wilsjo2] RunBeforeSR.
 //     Each style keeps its own model features (a switch starts the history again).
-//   - The network's Vulkan commands keep the command list's D3D12 state (Session::set_keep_caller_state): this
+//   - The network's Vulkan commands keep the command list's D3D12 state: this
 //     module records outside OptiScaler's own state restore.
 //   - NR Control (End) is drawn by this module over the game's swap chain (nr_pe_menu.cpp), the Vulkan layer's menu
 //     stepping aside while it does.
-//   - With the int4 network allowed (DLSSNR_INT4 not 0), VK_KHR_pipeline_binary and VK_KHR_maintenance5 are added to
-//     the game's Vulkan device as the int4 Vulkan layer adds them (nr_int4_layer.cpp): this module is loaded before
-//     the game makes its D3D12 device, so vkd3d-proton's vkCreateDevice can be wrapped where it gets it.
 // Every file stays where the OptiScaler route keeps it: the module folder is OptiScaler's (dlssnr-amd.ini,
 // dlssnr-amd\, dlssnr-amd.log, control.bin for NR Control).
 #include "nr_path_win.hpp"
 #include "MinHook.h"
 #include "nr_asi_wilsjo2.hpp"
-#include "nr_device_features.hpp"
+#include <optional>
 #include "nr_dlssnr_model.hpp"
 #include "nr_pe_session.hpp"
 #include "nr_pe_stats.hpp"
@@ -1849,16 +1846,22 @@ void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* co
         }
     }
     const uint64_t value = ++tracker.second;
-    const bool signalled = SUCCEEDED(queue->Signal(tracker.first, value));
-    tracker.first->AddRef();
-    const auto fence = std::shared_ptr<ID3D12Fence>(tracker.first, [](ID3D12Fence* f) { f->Release(); });
-    for (const auto& t : tickets) {
-        if (signalled) t->submitted([fence, value] { const auto done=fence->GetCompletedValue(); return done!=UINT64_MAX && done>=value; });
-        else t->submitted({});
+    if (FAILED(queue->Signal(tracker.first, value))) {
+        for (const auto& t : tickets) t->submitted({});
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) log("[nr] a game queue's completion fence could not be signalled: NR's recordings it ran then are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)");
+        return;   // A later successful signal on this queue can cover these guides.
     }
-    if (!signalled) { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a game queue's completion fence could not be signalled: NR's recordings it ran then are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
+    if (!tickets.empty()) {
+        tracker.first->AddRef();
+        const auto fence = std::shared_ptr<ID3D12Fence>(tracker.first, [](ID3D12Fence* f) { f->Release(); });
+        for (const auto& t : tickets) t->submitted([fence, value] {
+            const auto done = fence->GetCompletedValue();
+            return done != UINT64_MAX && done >= value;
+        });
+    }
     for (GuideSet& s : g_present.sets)
-        if (s.queue == queue && !s.fence) { s.fence = tracker.first; s.value = tracker.second; }
+        if (s.queue == queue && !s.fence) { s.fence = tracker.first; s.value = value; }
 }
 
 // The Windows SDR content level of the display the swap chain is on, in nits, only while it runs HDR (1000 = 80 nits;
@@ -2374,8 +2377,13 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         std::lock_guard<std::mutex> cg(g_capture_lock);
         for (uint32_t k = 0; k < kD12GuideSets; ++k) {
             const GuideSet& gs = g_present.sets[k];
-            ordered[k] = gs.serial && !gs.list && gs.queue &&
-                         (gs.queue == queue || (gs.fence && gs.fence->GetCompletedValue() >= gs.value));
+            if (gs.serial && !gs.list && gs.queue) {
+                if (gs.queue == queue) ordered[k] = true;
+                else if (gs.fence) {
+                    const auto done = gs.fence->GetCompletedValue();
+                    ordered[k] = done != UINT64_MAX && done >= gs.value;
+                }
+            }
         }
     }
     // RenoDX's guides: the newest fresh one of the back buffer's aspect
@@ -6091,10 +6099,7 @@ after_layers:
     return r;
 }
 
-// ---- the game's Vulkan devices: the int4 network's extensions, and what a Vulkan game's NR needs to know -----------
-// winevulkan's vkGetInstanceProcAddr wrapped: the game's (or vkd3d-proton's / DXVK's) vkCreateDevice goes through
-// hk_create_device, which adds VK_KHR_pipeline_binary and VK_KHR_maintenance5 for the int4 network (DLSSNR_INT4 not 0)
-// and records every device made (its instance, physical device and queue families) for the Vulkan route below.
+// Track devices and queue families for native Vulkan games and D3D translators.
 struct SeenDevice {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -6270,13 +6275,6 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_init_project(const char* project, int engine
 std::atomic<VkInstance> g_create_instance{VK_NULL_HANDLE};   // the instance vkCreateDevice was last asked of
 PFN_vkGetInstanceProcAddr real_gipa = nullptr;
 std::atomic<PFN_vkCreateDevice> g_next_create_device{nullptr};
-PFN_vkEnumerateDeviceExtensionProperties g_enumerate = nullptr;
-PFN_vkGetPhysicalDeviceFeatures2 g_features2 = nullptr;
-
-bool int4_wanted() {
-    const char* e = std::getenv("DLSSNR_INT4");
-    return !(e && e[0] == '0' && !e[1]);
-}
 
 // A native Vulkan game calls winevulkan.dll's exported vkCreateDevice (through vulkan-1.dll) rather than asking
 // vkGetInstanceProcAddr: that export is detoured too, its instance found from the physical device
@@ -6289,7 +6287,7 @@ thread_local int t_in_create = 0;
 
 VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
                        const VkAllocationCallbacks* a, VkDevice* out, void* caller) {
-    nr::pe::watchdog::Phase phase("the game's vkCreateDevice (int4 extensions)");
+    nr::pe::watchdog::Phase phase("the game's vkCreateDevice");
     struct Inside { Inside() { ++t_in_create; } ~Inside() { --t_in_create; } } inside;
     if (g_internal_any.load(std::memory_order_acquire)) {   // OpenRR's own device: passed straight through, kept apart
         bool internal = false;
@@ -6309,57 +6307,7 @@ VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysica
             return r;
         }
     }
-    VkDeviceCreateInfo patched = *ci;
-    std::unique_ptr<nr::DeviceFeatures> features;
-    std::vector<const char*> ext;
-    bool added = false;
-    if (int4_wanted() && g_enumerate && g_features2) try {
-        uint32_t n = 0;
-        g_enumerate(phys, nullptr, &n, nullptr);
-        std::vector<VkExtensionProperties> have(n);
-        g_enumerate(phys, nullptr, &n, have.data());
-        auto offered = [&](const char* e) {
-            for (auto& x : have) if (!std::strcmp(x.extensionName, e)) return true;
-            return false;
-        };
-        VkPhysicalDeviceMaintenance5FeaturesKHR m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-        VkPhysicalDevicePipelineBinaryFeaturesKHR pb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR, &m5};
-        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &pb};
-        if (offered(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) && offered(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
-            g_features2(phys, &f2);
-            if (pb.pipelineBinaries && m5.maintenance5) {
-                features = std::make_unique<nr::DeviceFeatures>(ci->pNext);
-                features->get<VkPhysicalDevicePipelineBinaryFeaturesKHR>(
-                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR)->pipelineBinaries = VK_TRUE;
-                if (auto* v14 = features->find<VkPhysicalDeviceVulkan14Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES))
-                    v14->maintenance5 = VK_TRUE;
-                else
-                    features->get<VkPhysicalDeviceMaintenance5FeaturesKHR>(
-                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR)->maintenance5 = VK_TRUE;
-                for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) ext.push_back(ci->ppEnabledExtensionNames[i]);
-                for (const char* e : {VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, VK_KHR_MAINTENANCE_5_EXTENSION_NAME}) {
-                    bool on = false;
-                    for (auto x : ext) on |= !std::strcmp(x, e);
-                    if (!on) ext.push_back(e);
-                }
-                patched.pNext = features->head;
-                patched.enabledExtensionCount = uint32_t(ext.size());
-                patched.ppEnabledExtensionNames = ext.data();
-                added = true;
-            }
-        }
-    } catch (...) {
-        patched = *ci;
-        added = false;
-    }
-    log("[nr] the game's vkCreateDevice: %s (asking)", added ? "VK_KHR_pipeline_binary and VK_KHR_maintenance5 added for the "
-                                                                "int4 network" : "left as it is (the int4 network's extensions not offered)");
-    VkResult r = create(phys, &patched, a, out);
-    if (r != VK_SUCCESS && added) {   // the device as the game asked for it, rather than no device at all
-        log("[nr] the game's vkCreateDevice with the int4 extensions returned %d; made again without them", int(r));
-        patched = *ci;
-        r = create(phys, ci, a, out);
-    }
+    const VkResult r = create(phys, ci, a, out);
     log("[nr] the game's vkCreateDevice returned %d", int(r));
     if (r == VK_SUCCESS && out && *out) {
         SeenDevice d;
@@ -6369,10 +6317,10 @@ VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysica
         log("[nr] the game's vkCreateDevice: %s", d.translator ? "a D3D translator's device (vkd3d-proton / DXVK)"
                                                                : "a device of the game's own");
         bool maintenance = false;
-        for (uint32_t i = 0; i < patched.enabledExtensionCount; ++i)
-            maintenance |= !std::strcmp(patched.ppEnabledExtensionNames[i], VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) ||
-                           !std::strcmp(patched.ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
-        for (auto* p = static_cast<const VkBaseInStructure*>(patched.pNext); p; p = p->pNext)
+        for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i)
+            maintenance |= !std::strcmp(ci->ppEnabledExtensionNames[i], VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) ||
+                           !std::strcmp(ci->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+        for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT)
                 d.present_fences = maintenance && reinterpret_cast<const VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT*>(p)->swapchainMaintenance1;
 
@@ -6426,7 +6374,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_internal_create_device(VkPhysicalDevice phys, 
     return r;
 }
 // winevulkan's vkCreateInstance / vkDestroyInstance (exports, detoured beside vkCreateDevice): passed straight through;
-// only OpenRR's instances (by their name) are noted, and dropped when they go - nothing else is recorded.
+// identify OpenRR at creation and retire physical-device associations at destruction.
 PFN_vkCreateInstance real_export_create_instance = nullptr;
 PFN_vkDestroyInstance real_export_destroy_instance = nullptr;
 VKAPI_ATTR VkResult VKAPI_CALL hk_export_create_instance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a,
@@ -6449,8 +6397,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_export_create_instance(const VkInstanceCreateI
     return r;
 }
 VKAPI_ATTR void VKAPI_CALL hk_export_destroy_instance(VkInstance instance, const VkAllocationCallbacks* a) {
-    if (instance && g_internal_any.load(std::memory_order_acquire)) {
+    if (instance) {
+        VkInstance current = instance;
+        g_create_instance.compare_exchange_strong(current, VK_NULL_HANDLE);
         std::lock_guard<std::mutex> guard(g_devices_lock);
+        for (auto it = g_physical_instance.begin(); it != g_physical_instance.end();) {
+            if (it->second == instance) it = g_physical_instance.erase(it);
+            else ++it;
+        }
         if (g_internal_instances.erase(instance)) {
             g_internal_create_device_procs.erase(instance);
             for (auto it = g_internal_physical_instance.begin(); it != g_internal_physical_instance.end();)
@@ -6572,22 +6526,16 @@ VKAPI_ATTR void VKAPI_CALL hk_get_queue2(VkDevice device, const VkDeviceQueueInf
 }
 
 void hook_device_creation() {
-    if (!int4_wanted()) log("[nr] DLSSNR_INT4=0: the game's Vulkan device is left as it is (no int4 extensions)");
     HMODULE m = GetModuleHandleW(L"winevulkan.dll");
     if (!m) m = LoadLibraryW(L"winevulkan.dll");
     if (!m) {
-        log("[nr] no winevulkan.dll: the int4 network's device extensions are not added");
+        log("[nr] no winevulkan.dll");
         return;
     }
-    g_enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
-        reinterpret_cast<void*>(GetProcAddress(m, "vkEnumerateDeviceExtensionProperties")));
-    g_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
-        reinterpret_cast<void*>(GetProcAddress(m, "vkGetPhysicalDeviceFeatures2")));
     void* gipa = reinterpret_cast<void*>(GetProcAddress(m, "vkGetInstanceProcAddr"));
     if (!gipa || MH_CreateHook(gipa, reinterpret_cast<void*>(&hk_gipa), reinterpret_cast<void**>(&real_gipa)) != MH_OK ||
         MH_EnableHook(gipa) != MH_OK)
-        log("[nr] winevulkan.dll's vkGetInstanceProcAddr could not be hooked: the int4 network's device extensions are "
-            "not added");
+        log("[nr] winevulkan.dll's vkGetInstanceProcAddr could not be hooked");
     // OpenRR's own instances (by name; passed straight through)
     for (auto [name, detour, real] : {std::tuple{"vkCreateInstance", reinterpret_cast<void*>(&hk_export_create_instance), reinterpret_cast<void**>(&real_export_create_instance)},
                                       std::tuple{"vkDestroyInstance", reinterpret_cast<void*>(&hk_export_destroy_instance), reinterpret_cast<void**>(&real_export_destroy_instance)}}) {
@@ -6611,7 +6559,7 @@ void hook_device_creation() {
         MH_CreateHook(create, reinterpret_cast<void*>(&hk_export_create_device), reinterpret_cast<void**>(&real_export_create)) != MH_OK ||
         MH_EnableHook(create) != MH_OK)
         log("[nr] winevulkan.dll's exported vkCreateDevice could not be hooked: a Vulkan game calling it directly gets no "
-            "int4 extensions and no NR");
+            "NR");
     // the game's queues (optional: without them a present queue the device's creation did not show is looked up
     // as before)
     for (auto [name, detour, real] : {std::tuple{"vkGetDeviceQueue", reinterpret_cast<void*>(&hk_get_queue), reinterpret_cast<void**>(&real_get_queue)},
@@ -10677,23 +10625,23 @@ bool d11_route_ready(ID3D11Device* device) {
     g_route_queue.store(g_d11.queue);
     g_route_family.store(g_d11.family);
     g_route_device.store(hd.device);
-    // the builds' uploads under DXVK's own submission-queue lock, as the ReShade route's D3D11 path takes it (DXVK's
-    // submissions: its lock, then the per-queue one inside our detour of vkQueueSubmit - the same order)
-    if (rc == int(NVSDK_NGX_Result_Success))
-        nr::dlssnr::vk_queue_lock([interop] { interop->LockSubmissionQueue(); }, [interop] { interop->ReleaseSubmissionQueue(); });
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = g_d11.family;
+    VkCommandPool pool{};
     bool made = rc == int(NVSDK_NGX_Result_Success) && !test_fault("d11_pool") &&
-                vkCreateCommandPool(hd.device, &pci, nullptr, &g_d11.pool) == VK_SUCCESS;
+                vkCreateCommandPool(hd.device, &pci, nullptr, &pool) == VK_SUCCESS;
     if (made) {
+        g_d11.pool = pool;
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = g_d11.pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = D11Route::kRing;
         made = vkAllocateCommandBuffers(hd.device, &ai, g_d11.cmd) == VK_SUCCESS;
         for (int i = 0; made && i < D11Route::kRing; ++i) {
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
             fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-            made = vkCreateFence(hd.device, &fi, nullptr, &g_d11.fence[i]) == VK_SUCCESS;
+            VkFence fence{};
+            made = vkCreateFence(hd.device, &fi, nullptr, &fence) == VK_SUCCESS;
+            if (made) g_d11.fence[i] = fence;
         }
     }
     if (!made) {
@@ -10706,6 +10654,9 @@ bool d11_route_ready(ID3D11Device* device) {
     device->AddRef();
     g_d11.device = device;
     g_d11.interop = interop;
+    // the builds' uploads under DXVK's own submission-queue lock, as the ReShade route's D3D11 path takes it (DXVK's
+    // submissions: its lock, then the per-queue one inside our detour of vkQueueSubmit - the same order)
+    nr::dlssnr::vk_queue_lock([interop] { interop->LockSubmissionQueue(); }, [interop] { interop->ReleaseSubmissionQueue(); });
     g_d11.ready = true;
     log("[nr] D3D11 route: NR runs in OptiScaler's D3D11 evaluate (DXVK device %p, queue family %u)",
         static_cast<void*>(hd.device), g_d11.family);
@@ -11478,7 +11429,6 @@ extern "C" __declspec(dllexport) void InitializeASI() {
     nr::pe::watchdog::start();   // its thread runs once OptiScaler's DllMain has returned
     judge_executable();
     read_ini_barriers();
-    nr::dlssnr::keep_caller_state();   // the RenoDX style is said per evaluate (renodx_route::CallStyle), not set here
     const MH_STATUS init = MH_Initialize();
     if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) {
         log("[nr] MinHook could not start (%s): NR does not run", MH_StatusToString(init));

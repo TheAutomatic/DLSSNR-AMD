@@ -31,8 +31,8 @@ experimental support for RDNA3 and RDNA3.5.
   SSIM 0.997-0.998, and the output changes from frame to frame by about as much as NVIDIA's. Method,
   pictures and data: [docs/ngx-verification/310.8.0](docs/ngx-verification/310.8.0/NGX-VERIFICATION.md).
 - **Tested only on an RX 9070 XT.**
-- **RDNA3 and RDNA3.5, Windows only, experimental:** `CC_SMALL_FP8`, `CC_SMALL_FP8_OPTIMIZED` (all three Optimized layers levels),
-  `CC_SILVER_AARDWOLD` and `CC_SILVER_AARDWOLD_OPTIMIZED` (all four Optimized layers levels), thanks to
+- **RDNA3 and RDNA3.5, Windows only, experimental:** `CC_SMALL_FP8`, `CC_SMALL_FP8_OPTIMIZED`,
+  `CC_SILVER_AARDWOLD` and `CC_SILVER_AARDWOLD_OPTIMIZED`, thanks to
   [TheAutomatic](https://github.com/TheAutomatic) and
   to [mauri870](https://github.com/mauri870), whose
   [DLSSNR-RDNA3](https://github.com/mauri870/DLSSNR-RDNA3) port it builds on. Tried on few machines; expect more
@@ -94,33 +94,25 @@ DXVK. The network ships as machine code made in advance with Mesa's ACO compiler
 ## Performance
 
 `CC_SMALL_FP8` and `CC_SMALL_FP8_OPTIMIZED` (310.9.16), GPU time of the network per frame on an RX 9070 XT
-(network only). Linux **measured in game**: `CC_SMALL_FP8` with v0.0.6-linux-preview; `CC_SMALL_FP8_OPTIMIZED`'s
-Quality with 0.0.8 as `CC_SMALL_FP8_EXPERIMENTAL`, which it replaces at the same speed, its
-Performance and Ultra Performance with 0.1.0. Windows with the driver's own compiler from
+(network only). Linux **measured in game** with 0.1.2. Windows with the driver's own compiler from
 an earlier pull request; Windows with ACO's machine code not measured (it runs the
 same machine code as Linux):
 
 | | 1080p | 1440p | 4K |
 | --- | --- | --- | --- |
-| Linux, `CC_SMALL_FP8` | 3.27 ms | 5.53 ms | 12.67 ms |
-| Linux, [`CC_SMALL_FP8_OPTIMIZED`](#cc_small_fp8_optimized-optional), Quality (the default) | 2.90 ms | 4.84 ms | 11.09 ms |
-| Linux, [`CC_SMALL_FP8_OPTIMIZED`](#cc_small_fp8_optimized-optional), Performance | 2.70 ms | 4.47 ms | 9.78 ms |
-| Linux, [`CC_SMALL_FP8_OPTIMIZED`](#cc_small_fp8_optimized-optional), Ultra Performance | 2.46 ms | 4.31 ms | 9.24 ms |
+| Linux, `CC_SMALL_FP8` | 3.17 ms | 5.33 ms | 12.21 ms |
+| Linux, [`CC_SMALL_FP8_OPTIMIZED`](#cc_small_fp8_optimized-optional) | 2.48 ms | 4.17 ms | 9.40 ms |
 | Windows, `CC_SMALL_FP8`, the driver's own compiler | 4.673 ms | 7.982 ms | 16.940 ms |
 | Windows, `CC_SMALL_FP8`, [ACO's machine code](#windows) (the default) | about the same as Linux | about the same as Linux | about the same as Linux |
 | Windows, [`CC_SMALL_FP8_OPTIMIZED`](#cc_small_fp8_optimized-optional), [ACO's machine code](#windows) | about the same as Linux | about the same as Linux | about the same as Linux |
 
 `CC_SILVER_AARDWOLD` (310.8.0), GPU time of the network per frame on an RX 9070 XT (network only), **measured in
-game** as the log shows it: Linux `CC_SILVER_AARDWOLD` with v0.0.3, [`CC_SILVER_AARDWOLD_OPTIMIZED`](#cc_silver_aardwold_optimized-optional) with 0.0.8.3 (its Optimized
-layers levels); Windows with v0.0.4-win-preview on AMD Software 26.9.2:
+game** as the log shows it. Linux with 0.1.2, Windows with v0.0.4-win-preview on AMD Software 26.9.2:
 
 | | 1080p | 1440p | 4K |
 | --- | --- | --- | --- |
-| Linux | 5.60 ms | 9.70 ms | 21.89 ms |
-| Linux, [`CC_SILVER_AARDWOLD_OPTIMIZED`](#cc_silver_aardwold_optimized-optional), Quality | 4.89 ms | 8.44 ms | 18.77 ms |
-| Linux, [`CC_SILVER_AARDWOLD_OPTIMIZED`](#cc_silver_aardwold_optimized-optional), Balanced | 4.55 ms | 8.08 ms | 18.21 ms |
-| Linux, [`CC_SILVER_AARDWOLD_OPTIMIZED`](#cc_silver_aardwold_optimized-optional), Performance | 4.40 ms | 7.70 ms | 17.32 ms |
-| Linux, [`CC_SILVER_AARDWOLD_OPTIMIZED`](#cc_silver_aardwold_optimized-optional), Ultra Performance (the default) | 4.20 ms | 7.55 ms | 16.90 ms |
+| Linux, `CC_SILVER_AARDWOLD` | 5.25 ms | 9.05 ms | 20.27 ms |
+| Linux, [`CC_SILVER_AARDWOLD_OPTIMIZED`](#cc_silver_aardwold_optimized-optional) | 4.48 ms | 7.61 ms | 16.81 ms |
 | Windows, the driver's own compiler | 7.21 ms | 12.59 ms | 27.32 ms |
 | Windows, [ACO's machine code](#windows) (the default) | about the same as Linux | about the same as Linux | about the same as Linux |
 | Windows, [ACO's machine code](#windows), [`CC_SILVER_AARDWOLD_OPTIMIZED`](#cc_silver_aardwold_optimized-optional) | about the same as Linux | about the same as Linux | about the same as Linux |
@@ -159,7 +151,7 @@ generation. The ReShade routes have the same pages on ReShade's Add-ons page (pl
 - **NR settings**: the processing ([RenoDX style](#renodx-style) or [wilsjo2 style](#wilsjo2-style)), the network,
   [Frame reuse](#frame-reuse-optional), the place (at Present, the default, or before or after the upscaler; on the
   ReShade routes always Present) and its settings, and Engine data (what the game hands NR).
-- **Network**: the networks and their options (model, Optimized layers, Style grade acceleration, hotkey, residency,
+- **Network**: the networks and their options (model, Style grade acceleration, hotkey, residency,
   Memory Guard, OSD). At its foot the
   **Layers** switch, off by default: on, NR can be several layers, each a complete NR run with its own processing,
   network, place and settings (the NR chain page). For ordinary stacking use Passes, not layers.
@@ -300,67 +292,93 @@ The file itself explains every setting.
 
 ## CC_SILVER_AARDWOLD_OPTIMIZED (optional)
 
-`CC_SILVER_AARDWOLD` made faster by this project. Since 0.0.8.3 it replaces `CC_SILVER_AARDWOLD_INT4_MIXED`; its
-picture is very close to `CC_SILVER_AARDWOLD`'s - much closer than `CC_SILVER_AARDWOLD_INT4_MIXED`'s was - and it is
-faster. On Windows it runs as
-[ACO's machine code](#windows) only: all four levels are available on RDNA4 and on RDNA3 and RDNA3.5 (experimental).
+**RDNA 4** uses a new `CC_SILVER_AARDWOLD_OPTIMIZED` network. Select it at install or in NR Control.
+On Windows it requires [ACO Mode](#windows).
 
-How it is made faster, at every level:
-- the Swin blocks' MLPs (all but the first block) use ReLU, their weights fitted to `CC_SILVER_AARDWOLD`'s outputs;
-- three window-attention layers of the decoder use one fixed attention table each (no QK^T, no softmax), and in
-  those and two more one-head decoder layers the V and output projections are merged into one matrix;
-- C=512 attention heads whose attention is the same for every input skip their Q/K work (the same result bit for bit).
+`+` marks blocks with changed weights relative to `CC_SILVER_AARDWOLD`. Unmarked blocks can still
+use different arithmetic. Scales are per axis before padding. `↓` downsamples after the last block
+in a row. `↑bN` upsamples and adds the skip from block N at the start of a row.
 
-**Optimized layers** (under the network in NR Control and on the Add-ons page, `[CC_SILVER_AARDWOLD_OPTIMIZED] Layers`) adds
-more on top. It changes only how the network computes, not the resolution, and every level's picture stays very close
-to `CC_SILVER_AARDWOLD`'s; switching in game builds the network again in the background.
-- Quality: only the optimizations above; every layer keeps `CC_SILVER_AARDWOLD`'s original precision (FP8 and higher).
-- Balanced: int4 on the C=256 Swin encoder's expansions (their input Hadamard-rotated), the C=512 attention's QKV
-  projections and part of the ViT's feed-forward layers.
-- Performance: also a fitted fixed attention table in the first full-resolution layers (the pre block and three of
-  the four encoder blocks before the first downsample).
-- Ultra Performance (the default, the fastest): also int4 on the C=256 encoder's QKV projections, the C=256 decoder's
-  expansions and more of the ViT's feed-forward layers.
+```diff
+  Input    RGB, noise, controls and reprojected history when available (16 input slots)
+  71 blocks    Scale  Width  Path  Attention   Feed-forward / projection
+  ├─ Encoder (23 blocks)
++ │  ├─ b0     Full   C32    ↓     1× QK16     32 lifted + 16 clipped squares + FP16 direct
++ │  ├─ b1–2   1/2    C32          1× QK16     48 cubic + 16 clipped products + 32 direct
++ │  ├─ b3–4   1/2    C32    ↓     1× QK16     80 cubic + 16 absolute values + 32 direct
++ │  ├─ b5–8   1/4    C64    ↓     2× QK16     cubic
+  │  ├─ b9–14  1/8    C128   ↓     4× window   cubic
+  │  └─ b15–22 1/16   C256   ↓     8× window   cubic
+  ├─ Bottleneck (25 blocks)
+  │  ├─ b23–30 1/32   C512   ↓     16× window  cubic
+  │  ├─ b31–38 1/64   C1024        32× global  cubic (ViT)
+  │  ├─ b39    1/32   C512   ↑b30  —           projection only
+  │  └─ b40–47 1/32   C512         16× window  cubic
+  └─ Decoder (23 blocks)
+     ├─ b48–55 1/16   C256   ↑b22  8× window   cubic
++    ├─ b56–61 1/8    C128   ↑b14  4× window   Hard-Swish
++    ├─ b62–65 1/4    C64    ↑b8   2× QK16     Hard-Swish
++    ├─ b66–69 1/2    C32    ↑b4   1× QK16     Hard-Swish
++    └─ b70    Full   C32    ↑b0   —           64 signed + 32 even + FP16 direct
++          └─ 3×3 sum with coordinates clamped to the current 8×8 window
+  Output   RGB residual and a logit for blending with history
 
-- It is chosen like the others: as the network a game starts with at install (`--model
-  CC_SILVER_AARDWOLD_OPTIMIZED`), or in game (the drop-down in NR Control or on the Add-ons
-  page, or Ctrl+F11 to cycle the networks).
-- On the Linux ReShade routes the int4 layers need a Vulkan layer in the game folder: besides the main Steam launch
-  options the installer prints a second line with `VK_ADD_LAYER_PATH` and `VK_INSTANCE_LAYERS` for it; use that
-  line, and copy the whole line. Without it the network runs at Quality. The OptiScaler route needs no layer (the NR
-  plugin adds the device extensions they need), nor does Windows.
-- The first time a level is used the network takes longer to build; until then the picture goes without NR.
-- Its weights are made during installation from your `CC_SILVER_AARDWOLD` model and a difference file in the
-  package (each changed entry XOR `CC_SILVER_AARDWOLD`'s, so it holds none of NVIDIA's weights), and checked against a known
-  SHA-256; the int4 layers' weights are made the same way from this project's own calibration tables in the package.
+  C = channels     N× = N attention heads     cubic = cubic SiLU approximation
+  Window and QK16 blocks use 8×8 windows. Per head, Q/K/V dimensions are 32/32/32
+  for window and global attention and 16/16/32 for QK16. Single-head QK16 blocks
+  combine the value and output projections.
+  Output head activations for r = |x| and g(r) = r × (1 − max(1 − r/4, 0)²)
+  even = g(r)     signed = x + g(r)
+```
+
+**RDNA 3 and 3.5** (Windows only, experimental) retain Quality, Balanced, Performance and
+Ultra Performance (default). Select **Optimized layers** in NR Control or on the Add-ons page.
 
 <a id="cc_small_fp8_optimized-optional"></a>
 
 ## CC_SMALL_FP8_OPTIMIZED (optional)
 
-`CC_SMALL_FP8` made faster by this project (see [Performance](#performance)). Since 0.1.0 it replaces
-`CC_SMALL_FP8_EXPERIMENTAL`. On Windows it runs as [ACO's machine code](#windows) only: all three levels on RDNA4
-and on RDNA3 and RDNA3.5 (experimental).
+**RDNA 4** uses a new `CC_SMALL_FP8_OPTIMIZED` network. Select it at install or in NR Control.
+On Windows it requires [ACO Mode](#windows).
 
-How it is made faster, at every level: its Swin blocks (all but the first block and the decoder's C=256 layers) use
-ReLU as the MLP activation, and some window-attention layers in the decoder use one fixed attention table per layer
-(no QK^T, no softmax) with the V and output projections merged. The weights of the changed layers were fitted to
-`CC_SMALL_FP8`'s outputs.
+`+` marks blocks with changed weights relative to `CC_SMALL_FP8`. Unmarked blocks can still
+use different arithmetic. Scales are per axis before padding. `↓` downsamples after the last block
+in a row. `↑bN` upsamples and adds the skip from block N at the start of a row.
 
-**Optimized layers** (under the network in NR Control and on the Add-ons page, `[CC_SMALL_FP8_OPTIMIZED] Layers`) sets
-the level:
-- Quality (the default): only the optimizations above; as fast as `CC_SMALL_FP8_EXPERIMENTAL` was.
-- Performance: also a fixed attention table in the first full-resolution layer (the pre block), and at 4K-class
-  resolutions fewer keys and values in some of the ViT's attention heads.
-- Ultra Performance: also int4 layers in the ViT (its feed-forward and QKV layers).
+```diff
+  Input    RGB, noise, controls and reprojected history when available (16 input slots)
+  31 blocks    Scale  Width  Path  Attention   Feed-forward / projection
+  ├─ Encoder (9 blocks)
++ │  ├─ b0     Full   C32    ↓     1× QK16     32 lifted + 16 clipped squares + FP16 direct
++ │  ├─ b1     1/2    C32          1× QK16     48 cubic + 16 clipped products + 32 direct
++ │  ├─ b2     1/2    C32    ↓     1× QK16     80 cubic + 16 absolute values + 32 direct
++ │  ├─ b3–4   1/4    C64    ↓     2× QK16     cubic
+  │  ├─ b5–6   1/8    C128   ↓     4× window   cubic
+  │  └─ b7–8   1/16   C256   ↓     8× window   cubic
+  ├─ Bottleneck (13 blocks)
+  │  ├─ b9–10  1/32   C512   ↓     16× window  cubic
+  │  ├─ b11–18 1/64   C1024        32× global  cubic (ViT)
+  │  ├─ b19    1/32   C512   ↑b10  —           projection only
+  │  └─ b20–21 1/32   C512         16× window  cubic
+  └─ Decoder (9 blocks)
+     ├─ b22–23 1/16   C256   ↑b8   8× window   cubic
+     ├─ b24–25 1/8    C128   ↑b6   4× window   cubic
++    ├─ b26–27 1/4    C64    ↑b4   2× QK16     Hard-Swish
++    ├─ b28–29 1/2    C32    ↑b2   1× QK16     Hard-Swish
++    └─ b30    Full   C32    ↑b0   pooled K/V  63 signed + 1 even + FP16 direct
++          └─ 64 queries attend to 16 pooled key/value pairs per 8×8 window (4D Q and K)
+  Output   RGB residual and a logit for blending with history
 
-- It is chosen like the others (`--model CC_SMALL_FP8_OPTIMIZED`, the drop-downs, Ctrl+F11).
-- On the Linux ReShade routes Ultra Performance needs the same Vulkan layer line as `CC_SILVER_AARDWOLD_OPTIMIZED`'s
-  int4 levels (see above).
-- Its weights are made during installation from your `CC_SMALL_FP8` model and a difference file in the package
-  (`linux/data/CC_SMALL_FP8_OPTIMIZED/`, each changed entry XOR `CC_SMALL_FP8`'s, so it holds none of NVIDIA's weights), and checked
-  against a known SHA-256; so it needs the 310.9.16 DLL. Ultra Performance's int4 weights are made the same way from
-  this project's own tables in the package.
+  C = channels     N× = N attention heads     cubic = cubic SiLU approximation
+  Window and QK16 blocks use 8×8 windows. Per head, Q/K/V dimensions are 32/32/32
+  for window and global attention and 16/16/32 for QK16. Single-head QK16 blocks
+  combine the value and output projections.
+  Output head activations for r = |x| and g(r) = r × (1 − max(1 − r/4, 0)²)
+  even = g(r)     signed = x + g(r)
+```
+
+**RDNA 3 and 3.5** (Windows only, experimental) retain Quality (default), Performance and
+Ultra Performance. Select **Optimized layers** in NR Control or on the Add-ons page.
 
 ## Why Vulkan
 
@@ -388,27 +406,37 @@ the releases, unpack it and run:
 bash install.sh "/path/to/steamapps/common/<game folder>" --dll /path/to/nvngx_dlssnr_2026_10_16.zip
 ```
 
-The folder is the one holding the game's exe. The installer lists the routes, asks which network a game
-starts with (Enter = `CC_SMALL_FP8`; all four are installed and can be switched
-in game), which processing NR uses (Enter = the [RenoDX style](#renodx-style); or the
-wilsjo2 style) and, on the ReShade routes,
-whether to use [LumeniteFX](https://github.com/umar-afzaal/LumeniteFX) Kernel (by Afzaal) for the motion
-vectors instead of VORT (downloaded from its author's GitHub and installed unchanged; it is not part of this
-project), extracts the model (below) and prints the Steam launch options to use. `--dll` is needed only for the first install:
-the extracted model is kept and reused for every later one. Needs `bash` and `python3`. See
-[linux/package/README.txt](linux/package/README.txt).
+The folder is the one holding the game's exe. Choose a route and a processing style
+([RenoDX](#renodx-style) by default, or wilsjo2). On the OptiScaler route, choose a DLL filename
+the game loads (default `dxgi.dll`). On the ReShade routes, you can use
+[LumeniteFX](https://github.com/umar-afzaal/LumeniteFX) Kernel (by Afzaal) for motion vectors
+instead of VORT. LumeniteFX is a separate project. The installer downloads it from its author's
+GitHub and installs it unchanged.
+
+Choose the network the game starts with. Version 310.9.16 provides all four networks
+(default `CC_SMALL_FP8`). With 310.8.0 alone, you can choose between
+`CC_SILVER_AARDWOLD` (default) and `CC_SILVER_AARDWOLD_OPTIMIZED`. You can switch networks in game.
+Copy the Steam launch options printed by the installer. For OptiScaler, they use the DLL name
+you chose. The installer keeps the extracted models for later installs from the same package,
+so you only need `--dll` the first time. Requires `bash` and `python3`.
+See [linux/package/README.txt](linux/package/README.txt).
 
 ## Install (Windows)
 
 Download `DLSSNR-AMD-Vulkan-Windows-*-x86_64.zip` (64-bit games) or `-i686.zip` (32-bit games, the
 ReShade routes) from the releases, unpack it and double-click `install.bat`. Pick the game's
-exe (the one that actually runs, not a launcher), then the route, the processing
-(Enter = the [RenoDX style](#renodx-style); or the wilsjo2 style), on the ReShade routes whether to use
-[LumeniteFX](https://github.com/umar-afzaal/LumeniteFX) Kernel (by Afzaal) for the motion vectors instead of
-VORT (downloaded from its author's GitHub and installed unchanged; it is not part of this project), and which
-network a game starts with (Enter = `CC_SMALL_FP8`; all four are installed and can be switched in game). The
-first install asks for `nvngx_dlssnr.dll` (310.9.16 or 310.8.0) or a zip that contains it and extracts the
-models (below); later installs from the same package do not ask again. Read
+exe (the one that actually runs, not a launcher), a route and a processing style
+([RenoDX](#renodx-style) by default, or wilsjo2). On the OptiScaler route, choose a DLL filename
+the game loads (default `dxgi.dll`). On the ReShade routes, you can use
+[LumeniteFX](https://github.com/umar-afzaal/LumeniteFX) Kernel (by Afzaal) for motion vectors
+instead of VORT. LumeniteFX is a separate project. The installer downloads it from its author's
+GitHub and installs it unchanged.
+
+The first install asks for `nvngx_dlssnr.dll` or a zip containing it. Version 310.9.16 provides
+all four networks (default `CC_SMALL_FP8`). With 310.8.0 alone, you can choose between
+`CC_SILVER_AARDWOLD` (default) and `CC_SILVER_AARDWOLD_OPTIMIZED`. Choose the network the game
+starts with. You can switch networks in game. Later installs from the same package reuse the
+extracted models. Read
 [windows/package/README.txt](windows/package/README.txt) and [Windows](#windows)
 first.
 

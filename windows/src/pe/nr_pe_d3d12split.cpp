@@ -1195,6 +1195,23 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
     QueueFence* f = completion_fence(q);
     const bool signalled = f && SUCCEEDED(q->Signal(f->fence, f->value + 1));
     if (signalled) ++f->value;
+    // What NR recorded under a cut list's ticket runs on our device in the hand-over. The ticket's proofs so far came
+    // as its first piece went (the .asi's ExecuteCommandLists observer is under this hook) - before the hand-over; this
+    // signal comes after the hand-overs' waits. (The fence shared: the wait is copied into every child recording.)
+    for (const auto& w : work) {
+        if (w.cut.segments.empty()) continue;
+        const nr::gpu::Ticket t = nr::gpu::find(lists[w.index]);
+        if (!t) continue;
+        if (!signalled) {
+            t->submitted({});
+            { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] D3D12 bridge: a queue's completion fence could not be signalled: NR's recordings handed over then are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
+            continue;
+        }
+        f->fence->AddRef();
+        const auto fence = std::shared_ptr<ID3D12Fence>(f->fence, [](ID3D12Fence* x) { x->Release(); });
+        const uint64_t value = f->value;
+        t->submitted([fence, value] { const uint64_t v = fence->GetCompletedValue(); return v != UINT64_MAX && v >= value; });
+    }
     if (!g_recordings.empty()) {
         for (UINT i = 0; i < n; ++i) {
             auto it = g_recordings.find(lists[i]);

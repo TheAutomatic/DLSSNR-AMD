@@ -9,7 +9,7 @@
 // tables of the 1440p-class frames, whose ViT padding is all the image's edge: a few ViT heads attend almost only to the
 // padding tokens there, an attention sink; nr_graph.cpp g_vit_sink).
 //   dlssnr-int4-weights --network CC_SILVER_AARDWOLD_OPTIMIZED | CC_SMALL_FP8_OPTIMIZED [--sink] <the network's .bin>
-//                       <int4 data: vit/, swin/, settings.txt, shaders/> <output file>
+//                       <level data directory> <output file>
 #define NR_NO_MAIN
 #include "../core/nr_graph.cpp"
 #include "nr_native_plan.hpp"
@@ -32,6 +32,8 @@ static int run(int argc, char** argv) try {
     if (argc != 4) { std::fprintf(stderr, usage, self); return 2; }
     const std::filesystem::path pack = std::filesystem::absolute(nr::u8::path(argv[1])),
                                 i4 = std::filesystem::absolute(nr::u8::path(argv[2]));
+    // INT4 is exclusive to RDNA 3. Read the same manifest as the runtime.
+    const auto network = i4.parent_path() / "aco" / "rdna3" / i4.filename();
     std::map<std::string, std::string> cfg;
     cfg["NR_I4_DIR"] = (i4 / (sink ? "vit-sink" : "vit")).string();   // built at 3840x2160, where NR_I4_DIR is read
     if (std::filesystem::is_directory(i4 / "swin")) cfg["NR_SWI4_DIR"] = (i4 / "swin").string();
@@ -52,13 +54,14 @@ static int run(int argc, char** argv) try {
     std::istringstream plan_stream(native.text);
     const auto plan = parse_plan(plan_stream);
     std::vector<std::string> a = {"dlssnr-int4-weights", "--plan", "compiled native descriptor",
-        "--unpacked", (pack.parent_path() / "model").string(), "--spv-dir", (i4 / "shaders").string(),
+        "--unpacked", (pack.parent_path() / "model").string(), "--spv-dir", (network / "shaders").string(),
         "--host-boundary", "--no-reuse", "--source-width", std::to_string(w), "--source-height", std::to_string(h), "--accumulation", "fp32",
         "--model-pack", pack.string(), "--int4-weights-out", argv[3]};
     std::vector<char*> av;
     for (auto& s : a) av.push_back(s.data());
     const nr::BuildCfgScope scope(&cfg);
     NrSession s;
+    s.ctx.rdna3 = true;
     const int rc = s.build(int(av.size()), av.data(), &plan);
     if (rc != 2) { std::fprintf(stderr, "dlssnr-int4-weights: the build did not reach the int4 weights (%d)\n", rc); return 1; }
     return 0;

@@ -1,6 +1,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -10,58 +11,127 @@
 #include "nr_device_chain_sizes.hpp"
 
 namespace nr {
-// Preserve app feature fields and all known extension structures. Never write
-// through the application's const pNext pointers or prepend duplicate features.
-class DeviceFeatures {
+// Own only the additions and the prefix that needs editing. The remainder, including
+// structures introduced after our headers, belongs to the caller until vkCreateDevice returns.
+class Int4Device {
+    using Binary = VkPhysicalDevicePipelineBinaryFeaturesKHR;
+    using Maintenance = VkPhysicalDeviceMaintenance5FeaturesKHR;
+    using Core14 = VkPhysicalDeviceVulkan14Features;
     using Node = std::unique_ptr<void, decltype(&std::free)>;
-    std::vector<Node> nodes;
+    static constexpr auto binary_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR;
+    static constexpr auto maintenance_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+    static constexpr auto core14_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
+    Binary binary{binary_type, nullptr, VK_TRUE};
+    Maintenance maintenance{maintenance_type, nullptr, VK_TRUE};
+    std::vector<Node> copies;
+    std::vector<const char*> names;
+
+    // Read only the common header until the type is known. Use byte copies for
+    // differently typed nodes even when the compiler inlines the entire walk.
+    static VkBaseInStructure header(const void* p) {
+        VkBaseInStructure h;
+        std::memcpy(&h, p, sizeof h);
+        return h;
+    }
+    static size_t field(VkStructureType t) {
+        switch (t) {
+        case binary_type: return offsetof(Binary, pipelineBinaries);
+        case maintenance_type: return offsetof(Maintenance, maintenance5);
+        case core14_type: return offsetof(Core14, maintenance5);
+        default: return 0;
+        }
+    }
+    void copy_through(const void* last) {
+        unsigned char* prev = nullptr;
+        for (auto p = info.pNext; p; ) {
+            const auto h = header(p);
+            const size_t size = nr_device_chain_size(h.sType);
+            if (!size) throw std::runtime_error("unknown device pNext sType " + std::to_string(h.sType));
+            Node node(std::malloc(size), std::free);
+            if (!node) throw std::bad_alloc();
+            auto* bytes = static_cast<unsigned char*>(node.get());
+            copies.push_back(std::move(node));
+            std::memcpy(bytes, p, size);
+            if (const size_t offset = field(h.sType)) {
+                const VkBool32 enabled = VK_TRUE;
+                std::memcpy(bytes + offset, &enabled, sizeof enabled);
+            }
+            if (prev) {
+                const void* link = bytes;
+                std::memcpy(prev + offsetof(VkBaseInStructure, pNext), &link, sizeof link);
+            } else info.pNext = bytes;
+            if (p == last) break;   // keep the original successor
+            prev = bytes;
+            p = h.pNext;
+        }
+    }
+    void enable_features() {
+        bool have_binary = false, have_maintenance = false;
+        const void* last = nullptr;
+        auto slow = info.pNext;
+        bool advance = false;
+        for (auto p = info.pNext; p; ) {
+            const auto h = header(p);
+            have_binary |= h.sType == binary_type;
+            have_maintenance |= h.sType == maintenance_type || h.sType == core14_type;
+            if (const size_t offset = field(h.sType)) {
+                VkBool32 enabled;
+                std::memcpy(&enabled, static_cast<const unsigned char*>(p) + offset, sizeof enabled);
+                if (!enabled) last = p;
+            }
+            p = h.pNext;
+            if (advance) slow = header(slow).pNext;
+            advance = !advance;
+            if (p && p == slow) throw std::runtime_error("cyclic device pNext");
+        }
+        if (last) copy_through(last);
+        // pNext on feature structs is void* even on the read-only device input chain.
+        if (!have_maintenance) {
+            maintenance.pNext = const_cast<void*>(info.pNext);
+            info.pNext = &maintenance;
+        }
+        if (!have_binary) {
+            binary.pNext = const_cast<void*>(info.pNext);
+            info.pNext = &binary;
+        }
+    }
+    void add_extension(const char* name) {
+        for (const char* n : names) if (!std::strcmp(n, name)) return;
+        names.push_back(name);
+    }
 public:
-    VkBaseOutStructure* head{};
-    explicit DeviceFeatures(const void* chain) {
-        VkBaseOutStructure** tail = &head;
-        for (auto p = static_cast<const VkBaseInStructure*>(chain); p; p = p->pNext) {
-            if (nodes.size() >= 512) throw std::runtime_error("cyclic or oversized device pNext");
-            const size_t bytes = nr_device_chain_size(p->sType);
-            if (!bytes) throw std::runtime_error("unknown device pNext sType " + std::to_string(p->sType));
-            auto* copy = static_cast<VkBaseOutStructure*>(std::malloc(bytes));
-            if (!copy) throw std::bad_alloc();
-            nodes.emplace_back(copy, std::free);
-            std::memcpy(copy, p, bytes); copy->pNext = nullptr;
-            *tail = copy; tail = &copy->pNext;
+    VkDeviceCreateInfo info;
+    Int4Device(const Int4Device&) = delete;
+    Int4Device& operator=(const Int4Device&) = delete;
+    Int4Device(VkPhysicalDevice phys, const VkDeviceCreateInfo& ci,
+               PFN_vkEnumerateDeviceExtensionProperties enumerate, PFN_vkGetPhysicalDeviceFeatures2 query) : info(ci) {
+        if (!enumerate || !query) throw std::runtime_error("Vulkan device feature queries unavailable");
+        uint32_t count = 0;
+        auto check = [](VkResult r) {
+            if (r != VK_SUCCESS) throw std::runtime_error("vkEnumerateDeviceExtensionProperties returned " + std::to_string(r));
+        };
+        check(enumerate(phys, nullptr, &count, nullptr));
+        std::vector<VkExtensionProperties> have(count);
+        if (count) check(enumerate(phys, nullptr, &count, have.data()));
+        for (const auto name : {VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, VK_KHR_MAINTENANCE_5_EXTENSION_NAME}) {
+            bool offered = false;
+            for (uint32_t i = 0; i < count; ++i) offered |= !std::strcmp(have[i].extensionName, name);
+            if (!offered) throw std::runtime_error(std::string(name) + " was not listed by Vulkan");
         }
-    }
-    template<class T> T* find(VkStructureType type) {
-        for (auto* p = head; p; p = p->pNext)
-            if (p->sType == type) return reinterpret_cast<T*>(p);
-        return nullptr;
-    }
-    template<class T> T* get(VkStructureType type) {
-        if (auto* p = find<T>(type)) return p;
-        auto* p = static_cast<T*>(std::calloc(1, sizeof(T)));
-        if (!p) throw std::bad_alloc();
-        nodes.emplace_back(p, std::free);
-        p->sType = type; p->pNext = head;
-        head = reinterpret_cast<VkBaseOutStructure*>(p);
-        return p;
-    }
-    void enable() {
-        if (auto* f = find<VkPhysicalDeviceVulkan11Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES))
-            f->storageBuffer16BitAccess = true;
-        else get<VkPhysicalDevice16BitStorageFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES)->storageBuffer16BitAccess = true;
-        if (auto* f = find<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)) {
-            f->storageBuffer8BitAccess = f->shaderFloat16 = f->shaderInt8 = f->vulkanMemoryModel = true;
-        } else {
-            get<VkPhysicalDevice8BitStorageFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES)->storageBuffer8BitAccess = true;
-            auto* half = get<VkPhysicalDeviceShaderFloat16Int8Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES);
-            half->shaderFloat16 = half->shaderInt8 = true;
-            get<VkPhysicalDeviceVulkanMemoryModelFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES)->vulkanMemoryModel = true;
+        Maintenance m5{maintenance_type};
+        Binary pb{binary_type, &m5};
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &pb};
+        query(phys, &f2);
+        if (!pb.pipelineBinaries) throw std::runtime_error("Vulkan reported pipelineBinaries = 0");
+        if (!m5.maintenance5) throw std::runtime_error("Vulkan reported maintenance5 = 0");
+        enable_features();
+        for (uint32_t i = 0; i < ci.enabledExtensionCount; ++i) names.push_back(ci.ppEnabledExtensionNames[i]);
+        add_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+        add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        if (names.size() != ci.enabledExtensionCount) {
+            info.enabledExtensionCount = uint32_t(names.size());
+            info.ppEnabledExtensionNames = names.data();
         }
-        if (auto* f = find<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES))
-            f->subgroupSizeControl = true;
-        else get<VkPhysicalDeviceSubgroupSizeControlFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES)->subgroupSizeControl = true;
-        get<VkPhysicalDeviceCooperativeMatrixFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR)->cooperativeMatrix = true;
-        auto* f = get<VkPhysicalDeviceShaderFloat8FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT);
-        f->shaderFloat8 = f->shaderFloat8CooperativeMatrix = true;
     }
 };
 } // namespace nr

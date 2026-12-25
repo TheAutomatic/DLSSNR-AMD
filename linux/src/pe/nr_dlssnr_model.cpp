@@ -103,7 +103,6 @@ nr::pe::DeviceHandles g_split_handles;
 VkQueue g_split_queue{};
 uint32_t g_split_family{};
 std::function<void()> g_split_lock,g_split_unlock;
-bool g_keep_caller_state = false;   // keep_caller_state()
 
 // The processing around the model (the RenoDX-style stage, the wilsjo2 flow) runs its own resolve, as OptiScaler does
 // after NVIDIA's DLL: the model's answer is the DLL's own picture and nothing more (the runtime runs the network only).
@@ -137,7 +136,6 @@ nr::pe::Session& d3d12_session() {
     if (!g_d3d12_session) {
         g_d3d12_session = std::make_unique<nr::pe::Session>(std::string());
         g_d3d12_session->set_motion_point(motion_point());
-        g_d3d12_session->set_keep_caller_state(g_keep_caller_state);
     }
     return *g_d3d12_session;
 }
@@ -161,7 +159,7 @@ nr::pe::Session& recording_session(bool vulkan) {
             private_session->set_vulkan_queue(g_split_queue,g_split_family);
             private_session->set_vulkan_handles(g_split_handles);
             private_session->set_queue_lock(g_split_lock,g_split_unlock);
-        } else private_session->set_keep_caller_state(g_keep_caller_state);
+        }
     }
     return *private_session;
 }
@@ -1584,12 +1582,6 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
     if (!ran && session.failed())
         return static_cast<int>(NVSDK_NGX_Result_FAIL_UnableToInitializeFeature);
     return static_cast<int>(NVSDK_NGX_Result_Success);
-}
-
-void keep_caller_state() {
-    std::lock_guard<std::mutex> guard(g_lock);
-    g_keep_caller_state = true;
-    if (g_d3d12_session) g_d3d12_session->set_keep_caller_state(true);
 }
 
 void with_d3d12_session(const std::function<void(nr::pe::Session&)>& fn) {

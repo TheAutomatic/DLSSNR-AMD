@@ -9,13 +9,10 @@
 #   dlssnr-amd/shaders/renodx/        the RenoDX-style option's shaders (RenoDX's own, MIT)
 #   dlssnr-amd/shaders/frame-reuse/   NRFrameReuse's shaders (ours)
 #   dlssnr-amd/shaders/wilsjo2/       the wilsjo2 stage's (HUD FIX on the ReShade routes too; the .asi brings its own)
-#   dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/shaders/  CC_SMALL_FP8_OPTIMIZED's network (Quality) and temporal variants (its
+#   dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/shaders/  CC_SMALL_FP8_OPTIMIZED's network and temporal variants (its
 #                                     weights are made at install, linux/build/delta_weights.py)
-#   dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/shaders/  CC_SMALL_FP8_OPTIMIZED at Performance (the same weights'
-#                                     "performance/" entries)
 #   dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/shaders/  CC_SILVER_AARDWOLD_OPTIMIZED's network and temporal variants (its
-#                                     weights are made at install the same way; its levels with int4 layers come with
-#                                     the package's int4/)
+#                                     weights are made at install the same way)
 #   dlssnr-amd/lang/                  the menus' texts: English.txt from the code (linux/build/make_lang.py) and
 #                                     README.txt, how to make another language
 #
@@ -31,7 +28,7 @@ rm -rf -- "$dst"; mkdir -p -- "$dst/shaders/runtime" "$dst/shaders/temporal"
 # Every network set and the outer shaders at once (linux/build/parallel.sh), then their files copied into place.
 source linux/build/parallel.sh
 par python3 linux/build/build_network.py "$NR_GPU_ARCH" --out "$NR_PRODUCT_SPV" > /dev/null
-for n in CC_SMALL_FP8_OPTIMIZED CC_SMALL_FP8_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED; do
+for n in CC_SMALL_FP8_OPTIMIZED CC_SILVER_AARDWOLD_OPTIMIZED; do
     par python3 linux/build/build_network.py "$NR_GPU_ARCH" --network "$n" --out "$NR_PRODUCT_SPV-$n" > /dev/null
 done
 par bash linux/build/build_renodx.sh "$dst/shaders/renodx" > /dev/null
@@ -39,31 +36,20 @@ par bash linux/build/build_frame_reuse.sh "$dst/shaders/frame-reuse" > /dev/null
 par bash linux/build/build_wilsjo2.sh "$dst/shaders/wilsjo2" > /dev/null
 par_wait
 cp -- "$NR_PRODUCT_SPV"/g_*.spv "$dst/shaders/"
-for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt; do
+common_markers=(accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt const-heads.txt vit-padding.txt)
+for f in "${common_markers[@]}"; do
     cp -- "$NR_PRODUCT_SPV/$f" "$dst/shaders/"
 done
 cp -- "$NR_PRODUCT_SPV"/runtime/* "$dst/shaders/runtime/"
 cp -- "$NR_PRODUCT_SPV"/temporal/* "$dst/shaders/temporal/"
 # wilsjo2_classic.spv carries AMD FidelityFX Super Resolution 1 (MIT): its notice goes with it
 cp -- linux/shaders/passes/include/fsr1/LICENSE.txt "$dst/shaders/wilsjo2/FidelityFX-FSR1-LICENSE.txt"
-# vit-tail.txt is the host's marker of CC_SMALL_FP8_OPTIMIZED's levels (nr_graph.cpp: the ViT padding tail, the rules at
-# edge-padded ViT rasters): every level's folder needs it, as build_network.py writes it
-xs="$dst/CC_SMALL_FP8_OPTIMIZED/shaders"; mkdir -p -- "$xs/temporal"
-cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED"/g_*.spv "$xs/"
-for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt fixed-attention.txt vit-tail.txt; do
-    cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED/$f" "$xs/"
-done
-cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED"/temporal/* "$xs/temporal/"
-ps="$dst/CC_SMALL_FP8_OPTIMIZED-performance/shaders"; mkdir -p -- "$ps/temporal"
-cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED-performance"/g_*.spv "$ps/"
-for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt fixed-attention.txt vit-kv-pool.txt vit-tail.txt; do
-    cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED-performance/$f" "$ps/"
-done
-cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED-performance"/temporal/* "$ps/temporal/"
+xs="$dst/CC_SMALL_FP8_OPTIMIZED/shaders"
+mkdir -p -- "$xs"
+cp -r -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED/." "$xs/"
 os="$dst/CC_SILVER_AARDWOLD_OPTIMIZED/shaders"; mkdir -p -- "$os/temporal"
 cp -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED"/g_*.spv "$os/"
-for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt fixed-attention.txt const-heads.txt \
-        block-routes.txt; do
+for f in "${common_markers[@]}" fixed-attention.txt block-routes.txt vit-tail.txt; do
     cp -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED/$f" "$os/"
 done
 cp -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED"/temporal/* "$os/temporal/"

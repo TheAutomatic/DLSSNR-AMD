@@ -103,10 +103,6 @@ bool frame_keys();
 // NR on / off as the last frame_keys left it (no keys read): for the .asi's Present layers.
 bool nr_on_now();
 
-// The .asi route (nr_asi_main.cpp, upstream OptiScaler): the D3D12 session keeps the caller's command-list state
-// across the network's recording (Session::set_keep_caller_state). Before the first create.
-void keep_caller_state();
-
 // The .asi's wilsjo2 style (nr_asi_wilsjo2.cpp): its own passes around the model's evaluate are recorded through the
 // D3D12 session (Session::record_raw), under the lock every evaluate holds.
 void with_d3d12_session(const std::function<void(nr::pe::Session&)>& fn);

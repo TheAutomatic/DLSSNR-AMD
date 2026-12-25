@@ -30,9 +30,12 @@ bool is_internal_vk_app(const VkInstanceCreateInfo* info) {
 
 std::mutex lock;
 DeviceHandles seen{};
+VkPhysicalDevice g_gpu = VK_NULL_HANDLE;   // note_gpu's (guarded by `lock`)
+std::unordered_map<VkPhysicalDevice, VkInstance> game_physicals;
 std::unordered_set<VkInstance> internal_instances;
 std::unordered_map<VkPhysicalDevice, VkInstance> internal_physicals;
 std::unordered_set<VkDevice> internal_devices;
+std::unordered_map<VkDevice, std::string> int4_errors;
 
 struct Queue { VkDevice device; uint32_t family; VkQueue queue; };
 std::vector<Queue> queues;
@@ -52,6 +55,7 @@ using PFN_GetDeviceQueue2 = void(VKAPI_PTR*)(VkDevice, const VkDeviceQueueInfo2*
 using PFN_EnumeratePhysicalDevices = VkResult(VKAPI_PTR*)(VkInstance, uint32_t*, VkPhysicalDevice*);
 
 PFN_CreateInstance real_create_instance = nullptr;
+PFN_vkDestroyInstance real_destroy_instance = nullptr;
 PFN_CreateDevice real_create_device = nullptr;
 PFN_GetDeviceQueue real_get_device_queue = nullptr;
 PFN_GetDeviceQueue2 real_get_device_queue2 = nullptr;
@@ -69,11 +73,28 @@ VkResult VKAPI_PTR hooked_create_instance(const VkInstanceCreateInfo* info,
         if (is_internal_vk_app(info)) {
             internal_instances.insert(*out);
         } else {
-            internal_instances.erase(*out);   // (a handle one of OpenRR's instances had: this tree does not see them go)
+            internal_instances.erase(*out);
             seen.instance = *out;
         }
     }
     return r;
+}
+
+void VKAPI_PTR hooked_destroy_instance(VkInstance instance, const VkAllocationCallbacks* allocator) {
+    if (instance) {
+        std::lock_guard<std::mutex> guard(lock);
+        internal_instances.erase(instance);
+        for (auto* devices : {&game_physicals, &internal_physicals}) {
+            for (auto it = devices->begin(); it != devices->end();) {
+                if (it->second != instance) { ++it; continue; }
+                if (g_gpu == it->first) g_gpu = VK_NULL_HANDLE;
+                if (seen.physical == it->first) seen.physical = VK_NULL_HANDLE;
+                it = devices->erase(it);
+            }
+        }
+        if (seen.instance == instance) seen.instance = VK_NULL_HANDLE;
+    }
+    real_destroy_instance(instance, allocator);
 }
 
 // A hook that is installed while the game's vkCreateInstance is still on the
@@ -83,16 +104,19 @@ VkResult VKAPI_PTR hooked_create_instance(const VkInstanceCreateInfo* info,
 VkResult VKAPI_PTR hooked_enumerate_physical_devices(VkInstance instance, uint32_t* count,
                                                      VkPhysicalDevice* out) {
     const VkResult r = real_enumerate_physical_devices(instance, count, out);
-    if (instance) {
+    if (instance && (r == VK_SUCCESS || r == VK_INCOMPLETE)) {
         std::lock_guard<std::mutex> guard(lock);
-        if (internal_instances.count(instance) != 0) {
-            if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && out && count) {
-                for (uint32_t i = 0; i < *count; ++i)
-                    if (out[i] != VK_NULL_HANDLE) internal_physicals[out[i]] = instance;
+        const bool internal = internal_instances.count(instance) != 0;
+        auto& owners = internal ? internal_physicals : game_physicals;
+        auto& other = internal ? game_physicals : internal_physicals;
+        if (out && count) {
+            for (uint32_t i = 0; i < *count; ++i) {
+                if (!out[i]) continue;
+                other.erase(out[i]);
+                owners[out[i]] = instance;
             }
-        } else {
-            if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && out && count && !internal_physicals.empty())
-                for (uint32_t i = 0; i < *count; ++i) internal_physicals.erase(out[i]);   // (handles OpenRR's had)
+        }
+        if (!internal) {
             if (!seen.instance) log("[nr] Vulkan instance learned from vkEnumeratePhysicalDevices");
             seen.instance = instance;
         }
@@ -170,6 +194,8 @@ bool install() {
     struct { const char* name; void* detour; void** original; } entries[] = {
         {"vkCreateInstance", reinterpret_cast<void*>(&hooked_create_instance),
          reinterpret_cast<void**>(&real_create_instance)},
+        {"vkDestroyInstance", reinterpret_cast<void*>(&hooked_destroy_instance),
+         reinterpret_cast<void**>(&real_destroy_instance)},
         {"vkCreateDevice", reinterpret_cast<void*>(&hooked_create_device),
          reinterpret_cast<void**>(&real_create_device)},
         {"vkGetDeviceQueue", reinterpret_cast<void*>(&hooked_get_device_queue),
@@ -205,7 +231,10 @@ void uninstall() {
 
 DeviceHandles handles() {
     std::lock_guard<std::mutex> guard(lock);
-    return seen;
+    DeviceHandles h = seen;
+    const auto owner = game_physicals.find(h.physical);
+    if (owner != game_physicals.end()) h.instance = owner->second;
+    return h;
 }
 
 void note_handles(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
@@ -223,9 +252,6 @@ void note_device(VkInstance instance, VkPhysicalDevice physical, VkDevice device
     requested_families = families;
 }
 
-namespace {
-VkPhysicalDevice g_gpu = VK_NULL_HANDLE;   // note_gpu's (guarded by `lock`)
-}
 void note_gpu(VkPhysicalDevice physical) {
     std::lock_guard<std::mutex> guard(lock);
     if (physical) g_gpu = physical;
@@ -258,10 +284,23 @@ std::string gpu_name() {
     return name;
 }
 
+void note_int4_error(VkDevice device, const std::string& reason) {
+    std::lock_guard<std::mutex> guard(lock);
+    if (reason.empty()) int4_errors.erase(device);
+    else int4_errors[device] = reason;
+}
+
+std::string int4_error(VkDevice device) {
+    std::lock_guard<std::mutex> guard(lock);
+    auto it = int4_errors.find(device);
+    return it == int4_errors.end() ? std::string{} : it->second;
+}
+
 void forget_device(VkDevice device) {
     if (!device) return;
     std::lock_guard<std::mutex> guard(lock);
     internal_devices.erase(device);
+    int4_errors.erase(device);
     queues.erase(std::remove_if(queues.begin(), queues.end(), [device](const Queue& q) { return q.device == device; }),
                  queues.end());
     if (seen.device == device) { seen.device = VK_NULL_HANDLE; requested_families.clear(); }

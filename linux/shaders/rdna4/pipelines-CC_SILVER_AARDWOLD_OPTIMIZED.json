@@ -1,228 +1,393 @@
 {
  "about": [
-  "CC_SILVER_AARDWOLD_OPTIMIZED, CC_SILVER_AARDWOLD made faster (build_network.py <arch> --network CC_SILVER_AARDWOLD_OPTIMIZED; its own",
-  "weights): every pipeline of pipelines.json, \"change\" adds defines to the pipeline of that name, \"new\" builds extra",
-  "pipelines from a base pipeline of pipelines.json. With its int4 layers on: pipelines-CC_SILVER_AARDWOLD_OPTIMIZED-balanced.json.",
-  "NR_SACT=1: ReLU as the Swin MLP activation (every fswin_t pipeline but the pre block's), with MLP weights fitted for",
-  "it. NR_FIXP: the window attention of the decoder's layers 66, 67 and 70 is one fixed 64x64 probability table a layer",
-  "(no QK^T, no softmax); NR_VOMERGE: the V and output projections of a one-head layer as one matrix (66, 67, 70 with",
-  "NR_FIXP, 68 and 69 with their own softmax). fswin32d / fswin32nhd and fswin32v / fswin32nhv: layer 67 and layers",
-  "68, 69 on their own pipelines (the encoder's layers of the same kernels keep the full attention); \"routes\" names",
-  "the blocks (block-routes.txt for the host). NR_CONSTH: the C=512 attention heads the host proves constant",
-  "(const-heads.txt). fixed-attention.txt lists the NR_FIXP pipelines (the host writes their tables). The weights:",
-  "CC_SILVER_AARDWOLD_OPTIMIZED.bin, made at install from the model (linux/data/CC_SILVER_AARDWOLD_OPTIMIZED). Temporal variants: pipelines.json."
+  "CC_SILVER_AARDWOLD_OPTIMIZED on RDNA 4. The first pair of encoder blocks and the last encoder block use separate C=32 projections."
  ],
  "change": {
   "attn": {
    "add": [
-    "NR_CONSTH=1"
+    "NR_SILVER=1"
+   ]
+  },
+  "ffwd3": {
+   "add": [
+    "NR_SILVER=1"
+   ]
+  },
+  "ffwd3w": {
+   "add": [
+    "NR_SILVER=1"
    ]
   },
   "fswin128": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswin256": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_LINE=1"
    ]
   },
   "fswin32": {
+   "remove": [
+    "NR_STREAM_MLP=1"
+   ],
    "add": [
-    "NR_SACT=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_DECODER=1"
    ]
   },
   "fswin32nh": {
+   "remove": [
+    "NR_STREAM_MLP=1"
+   ],
    "add": [
-    "NR_SACT=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_DECODER=1"
    ]
   },
   "fswin64": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswinds128": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswinds256": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_LINE=1"
    ]
   },
   "fswinds32": {
    "add": [
-    "NR_SACT=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswinds64": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswindsp128": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswindsp256": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_LINE=1"
    ]
   },
   "fswindsp32": {
    "add": [
-    "NR_SACT=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_END=1"
    ]
   },
   "fswindsp32nh": {
    "add": [
-    "NR_SACT=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_END=1"
    ]
   },
   "fswindsp64": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswinfusedup128": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswinfusedup256": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_LINE=1"
    ]
   },
   "fswinfusedup32": {
+   "remove": [
+    "NR_STREAM_MLP=1"
+   ],
    "add": [
-    "NR_SACT=1",
-    "NR_FIXP=1",
-    "NR_VOMERGE=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_DECODER=1"
    ]
   },
   "fswinfusedup32nh": {
+   "remove": [
+    "NR_STREAM_MLP=1"
+   ],
    "add": [
-    "NR_SACT=1",
-    "NR_FIXP=1",
-    "NR_VOMERGE=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_DECODER=1"
    ]
   },
   "fswinfusedup64": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswinimagepost32": {
    "add": [
-    "NR_SACT=1",
-    "NR_FIXP=1",
-    "NR_VOMERGE=1"
+    "NR_VOMERGE=1",
+    "NR_GCONV3X3=1",
+    "NR_GCONV_WIN=2",
+    "NR_GCONV_B1A=1",
+    "NR_IO_WMMA=1",
+    "NR_POST_GAINBC=1",
+    "NR_B70_HEAD=1",
+    "NR_SILVER=1",
+    "NR_SILVER_POST=1"
+   ]
+  },
+  "fswinimagepreds32": {
+   "add": [
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_MIXED_MLP=1",
+    "NR_SILVER=1",
+    "NR_SILVER_PRE=1"
+   ]
+  },
+  "fswinimagepreds32nh": {
+   "add": [
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_MIXED_MLP=1",
+    "NR_SILVER=1",
+    "NR_SILVER_PRE=1"
    ]
   },
   "fswinp128": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswinp256": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_LINE=1"
    ]
   },
   "fswinp64": {
    "add": [
-    "NR_SACT=1"
+    "NR_SILVER=1",
+    "NR_SILVER_ALT=1"
    ]
   },
   "fswinpds128": {
+   "remove": [
+    "NR_WAVE_UNIFORM=1"
+   ],
    "add": [
-    "NR_SACT=1"
+    "NR_WAVE_UNIFORM=0",
+    "NR_KEEP_ACT=1",
+    "NR_SILVER=1",
+    "NR_SILVER_DS128=1"
    ]
   },
   "fswinpds256": {
    "add": [
-    "NR_SACT=1"
+    "NR_KEEP_ACT=1",
+    "NR_SILVER=1",
+    "NR_SILVER_DS256=1"
    ]
   },
   "fswinpds64": {
    "add": [
-    "NR_SACT=1"
+    "NR_C32_QK16=1",
+    "NR_KEEP_ACT=1",
+    "NR_SILVER=1",
+    "NR_SILVER_DS64=1"
    ]
   },
   "fswinpup128": {
+   "remove": [
+    "NR_WAVE_UNIFORM=1"
+   ],
    "add": [
-    "NR_SACT=1"
+    "NR_WAVE_UNIFORM=0",
+    "NR_SILVER=1",
+    "NR_SILVER_UP128=1"
    ]
   },
   "fswinpup256": {
+   "remove": [
+    "NR_WAVE_UNIFORM=1"
+   ],
    "add": [
-    "NR_SACT=1"
+    "NR_WAVE_UNIFORM=0",
+    "NR_KEEP_ACT=1",
+    "NR_SILVER=1",
+    "NR_SILVER_UP256=1"
    ]
   },
   "fswinpup64": {
    "add": [
-    "NR_SACT=1"
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_UP64=1"
+   ]
+  },
+  "gemmproj": {
+   "add": [
+    "NR_SILVER=1"
+   ]
+  },
+  "gemmprojc": {
+   "add": [
+    "NR_SILVER=1"
+   ]
+  },
+  "gemmprojt": {
+   "add": [
+    "NR_SILVER=1"
+   ]
+  },
+  "gemmprojw": {
+   "add": [
+    "NR_SILVER=1"
+   ]
+  },
+  "gemmvact": {
+   "add": [
+    "NR_SILVER=1"
+   ]
+  },
+  "gemmvqkvnorm": {
+   "add": [
+    "NR_SILVER=1"
+   ]
+  },
+  "gemmvqkvnorms": {
+   "add": [
+    "NR_SILVER=1"
+   ]
+  },
+  "vitattn": {
+   "remove": [
+    "NR_VKPERM=1"
+   ],
+   "add": [
+    "NR_VLATE_SHUFFLE=1",
+    "NR_SILVER=1"
    ]
   }
  },
  "new": {
-  "fswin32d": {
-   "base": "fswin32",
-   "add": [
-    "NR_SACT=1",
-    "NR_FIXP=1",
-    "NR_VOMERGE=1"
-   ]
-  },
-  "fswin32nhd": {
+  "fswin32nhp": {
    "base": "fswin32nh",
+   "remove": [
+    "NR_K_REGS=1",
+    "NR_STREAM_MLP=1"
+   ],
    "add": [
-    "NR_SACT=1",
-    "NR_FIXP=1",
-    "NR_VOMERGE=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_MIXED_MLP=1",
+    "NR_SILVER=1",
+    "NR_SILVER_PAIR=1"
    ]
   },
-  "fswin32v": {
-   "base": "fswin32",
-   "add": [
-    "NR_SACT=1",
-    "NR_VOMERGE=1"
-   ]
-  },
-  "fswin32nhv": {
+  "fswin32nhrv": {
    "base": "fswin32nh",
+   "remove": [
+    "NR_K_REGS=1",
+    "NR_STREAM_MLP=1"
+   ],
    "add": [
-    "NR_SACT=1",
-    "NR_VOMERGE=1"
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_END=1"
+   ]
+  },
+  "fswin32p": {
+   "base": "fswin32",
+   "remove": [
+    "NR_K_REGS=1",
+    "NR_STREAM_MLP=1"
+   ],
+   "add": [
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_MIXED_MLP=1",
+    "NR_SILVER=1",
+    "NR_SILVER_PAIR=1"
+   ]
+  },
+  "fswin32rv": {
+   "base": "fswin32",
+   "remove": [
+    "NR_K_REGS=1",
+    "NR_STREAM_MLP=1"
+   ],
+   "add": [
+    "NR_VOMERGE=1",
+    "NR_C32_QK16=1",
+    "NR_SILVER=1",
+    "NR_SILVER_END=1"
    ]
   }
  },
  "routes": [
   {
-   "suffix": "d",
+   "suffix": "p",
    "kernels": [
     "fswin32",
     "fswin32nh"
    ],
    "blocks": [
-    67
+    1,
+    2
    ]
   },
   {
-   "suffix": "v",
+   "suffix": "rv",
    "kernels": [
     "fswin32",
     "fswin32nh"
    ],
    "blocks": [
-    68,
-    69
+    3
    ]
   }
- ]
+ ],
+ "markers": {
+  "vit-tail.txt": [
+   "1"
+  ]
+ }
 }

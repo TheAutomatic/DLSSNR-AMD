@@ -217,19 +217,16 @@ struct RuntimeConfig {
     // The network: CC_SILVER_AARDWOLD (310.8, CC_SILVER_AARDWOLD.bin) or CC_SMALL_FP8 (310.9, CC_SMALL_FP8.bin).
     // Same shaders; the plan and the weights differ.
     // -1 = as DLSSNR_MODEL / dlssnr-amd.ini [Network] Model say (neither: CC_SMALL_FP8), 0 = CC_SILVER_AARDWOLD,
-    // 1 = CC_SMALL_FP8, 2 = CC_SMALL_FP8_OPTIMIZED (its own weights and shaders, CC_SMALL_FP8_OPTIMIZED.bin and
-    // CC_SMALL_FP8_OPTIMIZED/, CC_SMALL_FP8_OPTIMIZED-performance/ or CC_SMALL_FP8_OPTIMIZED-ultra/; without them,
-    // CC_SMALL_FP8), 3 = CC_SILVER_AARDWOLD_OPTIMIZED (CC_SILVER_AARDWOLD_OPTIMIZED.bin and CC_SILVER_AARDWOLD_OPTIMIZED/;
-    // without them, CC_SILVER_AARDWOLD).
-    // CC_SMALL_FP8 needs an installed tree with CC_SMALL_FP8.bin; without it, CC_SILVER_AARDWOLD.
+    // 1 = CC_SMALL_FP8, 2 = CC_SMALL_FP8_OPTIMIZED, 3 = CC_SILVER_AARDWOLD_OPTIMIZED.
+    // An explicit selection requires its installed weights and shaders.
     int network = -1;
-    // The optimized networks' level of optimized layers (networks 2 and 3, nr_ini_network.hpp): -1 = as dlssnr-amd.ini's
+    // RDNA 4 ignores this setting. On RDNA 3 and 3.5, -1 reads the optimized network's
     // Layers in the section of the network's codename says (network 3: also DLSSNR_INT4; neither: Ultra Performance).
     // Network 3 (builds with the int4 layers only): 0 = Quality (no int4 layers), 1 = Balanced
     // (CC_SILVER_AARDWOLD_OPTIMIZED-balanced/), 2 = Performance (CC_SILVER_AARDWOLD_OPTIMIZED-performance/), 3 = Ultra
     // Performance (CC_SILVER_AARDWOLD_OPTIMIZED-ultra/); 1-3 when installed and the device has VK_KHR_pipeline_binary.
     // Network 2: 0 / 1 = Quality, 2 = Performance (CC_SMALL_FP8_OPTIMIZED-performance/), 3 = Ultra Performance
-    // (CC_SMALL_FP8_OPTIMIZED-ultra/: int4 layers, the same needs as network 3's; without them Performance).
+    // (CC_SMALL_FP8_OPTIMIZED-ultra/ with its INT4 layers).
     int layers = -1;
     // The game's motion vectors read with point sampling at the colour's coordinate, as NVIDIA's DLL binds them
     // (MIN_MAG_MIP_POINT, the colour's own sampler; launch capture 2026-10-18). Bilinear blends two surfaces'
@@ -591,12 +588,10 @@ public:
     std::shared_ptr<const RuntimeCore> with_slot_of(const std::shared_ptr<const RuntimeCore>& plan) const;
 
 #if NR_INT4
-    // Whether this runtime runs CC_SILVER_AARDWOLD_OPTIMIZED with int4 layers (asked for and everything they need
-    // present).
+    // Whether the current gfx11 network uses INT4 layers.
     bool int4() const;
 #endif
-    // The level an optimized network runs at (nr::kLayers*): CC_SILVER_AARDWOLD_OPTIMIZED's (Quality - also when its
-    // int4 layers could not run - in builds without them), CC_SMALL_FP8_OPTIMIZED's (Quality or Performance); 0 others.
+    // The selected gfx11 level (nr::kLayers*), zero on RDNA 4.
     int layers() const;
     // Change the post block's history strength (TemporalConfig::history_strength)
     // between frames. Takes effect on the next recording; no-op without a

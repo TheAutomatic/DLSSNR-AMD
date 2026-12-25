@@ -71,11 +71,10 @@ f16vec2 nr_swin_exp2(vec2 x) {
                           vec2(947912704.0),vec2(1092354048.0));
     return f16vec2(uintBitsToFloat(uvec2(bits)));
 #else
-    const f16vec2 y=clamp(fma(f16vec2(x),f16vec2(0.044921875hf),f16vec2(1.30078125hf)),
-                           f16vec2(1.03125hf),f16vec2(1.5693359375hf));
-    const uint h=packHalf2x16(vec2(y));
-    const uint bits=(h<<5u)+0x7FF88000u;  // == (h&0x03ff03ff)<<5, see nr_swin_exp_baked
-    return f16vec2(unpackHalf2x16(bits));
+    const f16vec2 y=min(clamp(fma(f16vec2(x),f16vec2(0.00000274181365966796875hf),
+                f16vec2(0.0000164508819580078125hf)), f16vec2(0.0hf),f16vec2(1.0hf)),
+                f16vec2(0.000032842159271240234375hf));
+    return unpackFloat2x16((packFloat2x16(y) << 5u) + 0x04000400u);
 #endif
 }
 

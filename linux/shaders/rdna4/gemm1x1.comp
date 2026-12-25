@@ -824,6 +824,9 @@ void nr_finish_tile(uint tok0, uint ch0, uint wave, uint lane) {   // NOLINT
 // sixteen fragments of LDS round trip is the larger number. Measured, not
 // assumed; see the round doc.
 // NR_SWAP_AB: multiply W x X^T instead of X x W^T (see nr_finish_fragment).
+#ifndef NR_EPI_PAIRQ
+#define NR_EPI_PAIRQ 0
+#endif
 #ifndef NR_SWAP_AB
 #define NR_SWAP_AB 0
 #endif
@@ -876,6 +879,12 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
     const fe4m3vec4 r0 = act_e4m3x4[rq], r1 = act_e4m3x4[rq + 1u];
 #endif
     NR_E4M3 qv[8];
+#if NR_EPI_PAIRQ
+#if NR_QUANT_MODE != 1
+#error "NR_EPI_PAIRQ spells quant mode 1's clamp"
+#endif
+    NR_F16 vq[8];
+#endif
 #if NR_I4_SIDE
     NR_F16 i4v[8];
 #endif
@@ -893,11 +902,21 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
         NR_F16 v = NR_F16(NR_ACT_APPLY(raw + float(g) * float(r)));
 #endif
 #endif
+#if NR_EPI_PAIRQ
+        vq[c] = v;
+#else
         qv[c] = nr_quant_e4m3(v);
+#endif
 #if NR_I4_SIDE
         i4v[c] = v;
 #endif
     }
+#if NR_EPI_PAIRQ
+    for (int c = 0; c < 8; c += 2) {
+        const fe4m3vec2 p = fe4m3vec2(clamp(f16vec2(vq[c], vq[c + 1]), f16vec2(NR_F16(-448.0)), f16vec2(NR_F16(448.0))));
+        qv[c] = p.x; qv[c + 1] = p.y;
+    }
+#endif
     const fe4m3vec4 q0 = fe4m3vec4(qv[0], qv[1], qv[2], qv[3]), q1 = fe4m3vec4(qv[4], qv[5], qv[6], qv[7]);
 #if NR_I4_SIDE
     // NR_I4_SIDE: the output also as the next GEMM's int4 A operand, after the M x N e4m3
@@ -1141,7 +1160,7 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
 #else
 #define NR_USE_FRAGMENT_EPI 0
 #endif
-#if NR_SWAP_AB && (!NR_USE_FRAGMENT_EPI || !defined(NR_OUT_E4M3) || !defined(NR_OUT_TILED) || NR_QKV_FUSED_NORM \
+#if NR_SWAP_AB && (!NR_USE_FRAGMENT_EPI || !defined(NR_OUT_E4M3) || !defined(NR_OUT_TILED) \
     || !defined(NR_PACKED_WEIGHT_N2) || !(NR_KOFF_SPLIT && defined(NR_TILED_A) && defined(NR_A_DIRECT)) \
     || defined(NR_OPERAND_F16) || NR_XPIPE || NR_KPAIR_ABL || NR_STAGED)
 #error "NR_SWAP_AB: element-filled A (tiled, direct) and packed B, tiled e4m3 fragment epilogue only"
@@ -1176,6 +1195,56 @@ layout(set=0, binding=3, std430) readonly buffer QkvScale { float qkv_scale[]; }
     sum = f16vec2(NR_F16(sum.x + other.x), NR_F16(sum.y + other.y)); }
 void nr_finish_qkv_pair(NR_FRAG_ACC a, NR_FRAG_ACC b, uint tok0, uint ch0, uint lane) {
     if (tok0 >= pc.M) return;
+#if NR_SWAP_AB
+#if !NR_SWAP_AB || !NR_QKV_NO_BCAST || NR_QKV_SOURCE_ORDER || NR_ACC_F16 || NR_QUANT_MODE!=1
+#error QKV configuration
+#endif
+    precise f16vec2 x[4],y[4];
+    for(int c=0;c<4;++c){
+        x[c]=f16vec2(a[c*2],a[c*2+1]);
+        y[c]=f16vec2(b[c*2],b[c*2+1]);
+    }
+    if(ch0<2048u){
+        precise f16vec2 s[4];
+        for(int c=0;c<4;++c){
+            precise f16vec2 sq=x[c]*x[c]+y[c]*y[c];
+            s[c]=sq+unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sq),16u));
+        }
+        precise f16vec2 t=(s[0]+s[2])+(s[1]+s[3]);
+        precise NR_F16 sum=t.x+t.y;
+        NR_F16 inv=NR_F16(inversesqrt(float(max(sum,NR_F16(0.000062)))));
+#if NR_SILVER
+        NR_F16 scale = NR_F16(0.358154296875);
+        if (ch0 < 1024u)
+            scale = NR_F16(NR_F16(sqrt(32.0) * 0.125) * NR_F16(qkv_scale[pc.r_off + ch0 / 32u]));
+        inv *= scale;
+        for (int c = 0; c < 4; ++c) { x[c] *= f16vec2(inv); y[c] *= f16vec2(inv); }
+#else
+        // Preserve the original half roundings: sqrt(32), norm, then Q scale.
+        for (int c = 0; c < 4; ++c) {
+            if (ch0 < 1024u) {
+                x[c] *= f16vec2(NR_F16(sqrt(32.0)));
+                y[c] *= f16vec2(NR_F16(sqrt(32.0)));
+            }
+            x[c] *= f16vec2(inv);
+            y[c] *= f16vec2(inv);
+            if (ch0 < 1024u) {
+                const NR_F16 scale = NR_F16(qkv_scale[pc.r_off + ch0 / 32u]);
+                x[c] *= f16vec2(scale);
+                y[c] *= f16vec2(scale);
+            }
+        }
+#endif
+    }
+    const uint tile=((tok0/16u)*(pc.N/16u)+ch0/16u)*256u;
+    const uint off=(pc.o_off+tile+(lane&15u)*16u+(lane>>4u)*8u)/4u;
+    for(int c=0;c<2;++c){
+        act_e4m3x4[off+c]=fe4m3vec4(nr_quant_e4m3(x[2*c].x),nr_quant_e4m3(x[2*c].y),
+                                     nr_quant_e4m3(x[2*c+1].x),nr_quant_e4m3(x[2*c+1].y));
+        act_e4m3x4[off+64u+c]=fe4m3vec4(nr_quant_e4m3(y[2*c].x),nr_quant_e4m3(y[2*c].y),
+                                         nr_quant_e4m3(y[2*c+1].x),nr_quant_e4m3(y[2*c+1].y));
+    }
+#else
     NR_FRAG_E4M3 out0, out1;
     for (int c=0;c<8;c+=2) {
 #if NR_QKV_SOURCE_ORDER
@@ -1221,6 +1290,7 @@ void nr_finish_qkv_pair(NR_FRAG_ACC a, NR_FRAG_ACC b, uint tok0, uint ch0, uint 
     uint tile=((tok0/16u)*(pc.N/16u)+ch0/16u)*256u;
     NR_STORE_ACC(out0,act_e4m3,pc.o_off+tile,16u);
     NR_STORE_ACC(out1,act_e4m3,pc.o_off+tile+256u,16u);
+#endif
 }
 #endif
 
@@ -1851,10 +1921,33 @@ void main() {
     // order. Which tile a workgroup computes changes, not how. The ViT FFN
     // contraction at 1080p ran 29 -> 25 us under G = 2 (nr_graph.cpp).
     uint nr_gm = gl_WorkGroupID.x, nr_gn = gl_WorkGroupID.y;
-    if (pc.remap != 0u) {
+#if NR_SILVER
+#if NR_QKV_FUSED_NORM && NR_SWAP_AB
+#define groupRows 4u
+#elif NR_TC_WG_SIGNAL && defined(NR_ACTIVATION)
+#define groupRows (pc.M >= 768u ? 4u : pc.remap)
+#elif NR_TC_WG_SIGNAL && NR_MFRAG == 4
+#define groupRows (pc.K == 1024u ? (256u / uint(NR_MTILE)) : pc.remap)
+#else
+#define groupRows pc.remap
+#endif
+#else
+    uint groupRows = pc.remap;
+#if NR_QKV_FUSED_NORM && NR_SWAP_AB
+    groupRows = 4u;
+#elif NR_TC_WG_SIGNAL
+    // Keep the contraction schedule and the short expansion on their host order.
+#ifdef NR_ACTIVATION
+    if (pc.M >= 768u) groupRows = 256u / uint(NR_MTILE);
+#elif NR_MFRAG == 4
+    if (pc.K == 1024u) groupRows = 256u / uint(NR_MTILE);
+#endif
+#endif
+#endif
+    if (groupRows != 0u) {
         const uint gx = gl_NumWorkGroups.x, gy = gl_NumWorkGroups.y;
         const uint lin = gl_WorkGroupID.x + gx * gl_WorkGroupID.y;
-        const uint G = pc.remap;
+        const uint G = groupRows;
         const uint grp = lin / (G * gy), bm = grp * G, gt = min(G, gx - bm);
         const uint r = lin - grp * G * gy;
         nr_gm = bm + r % gt; nr_gn = r / gt;
@@ -1865,12 +1958,7 @@ void main() {
     const uint mg0 = gl_WorkGroupID.x * uint(NR_MTILE);
     const uint ng0 = gl_WorkGroupID.y * uint(NR_NTILE);
 #endif
-#ifdef NR_KCONST
-    // K fixed at build for this pipeline (every dispatch alike): the chunk loop unrolls, no back-edge load waits.
-    const uint nchunk = uint(NR_KCONST) / uint(NR_KCHUNK);
-#else
     const uint nchunk = pc.K / uint(NR_KCHUNK);
-#endif
     nr_tchain_wait(mg0 / 16u, NR_MTILE / 16)   // NR_TCHAIN: the M tile's token tiles
     NR_PROF_ITEM_START()   // the wave's work starts here (after the tile-counter wait)
 
@@ -2068,14 +2156,12 @@ void main() {
     NR_OCC_USE(pc.K == 0u, act_f32[0] = 0.0)
     nr_chain_signal()
 #if NR_TC_WG_SIGNAL
-    // one increment a token tile a workgroup instead of one a wave - with
-    // NR_WM == 1 every wave finishes the same token span. The host then needs gy, not gy*WN
-    // (it keys on the SPV directory's tc_wgsig marker). Same release pattern as nr_tchain_signal.
+    // One release per token tile, counting all NR_WN waves as the host expects.
     if (nr_tc_sig != 0xFFFFFFFFu) {
         memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
         barrier();
         if (gl_LocalInvocationIndex < uint(NR_MFRAG))
-            atomicAdd(nr_tc_u[nr_tc_sig + mg0 / 16u + gl_LocalInvocationIndex], 1u, gl_ScopeDevice,
+            atomicAdd(nr_tc_u[nr_tc_sig + mg0 / 16u + gl_LocalInvocationIndex], uint(NR_WN), gl_ScopeDevice,
                       gl_StorageSemanticsBuffer, gl_SemanticsRelease);
     }
 #else

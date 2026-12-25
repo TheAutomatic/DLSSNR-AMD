@@ -36,6 +36,32 @@ namespace nr {
 // What Runtime::act_arena / RuntimeConfig::act_arena pass around (GraphAct).
 struct ActArenaRef { std::shared_ptr<GraphAct> act; };
 namespace {
+// The routed encoder blocks need their own kernels. Never run the base
+// kernels in their place on a partial or outdated install.
+bool silver_shaders_ready(const std::filesystem::path& root, bool rdna3) {
+    const auto dir = root / "shaders";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(dir / "fixed-attention.txt", ec) ||
+        !std::filesystem::is_directory(dir / "temporal", ec)) return false;
+    if (rdna3) return true;
+    for (const char* file : {"block-routes.txt", "g_fswin32p.spv", "g_fswin32nhp.spv",
+                             "g_fswin32rv.spv", "g_fswin32nhrv.spv"})
+        if (!std::filesystem::is_regular_file(dir / file, ec)) return false;
+    return true;
+}
+
+bool small_shaders_ready(const std::filesystem::path& root, bool rdna3) {
+    const auto dir = root / "shaders";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir / "temporal", ec)) return false;
+    if (rdna3) return std::filesystem::is_regular_file(dir / "fixed-attention.txt", ec);
+    for (const char* file : {"g_fswin32p.spv", "g_fswin32nhp.spv"})
+        if (!std::filesystem::is_regular_file(dir / file, ec)) return false;
+    std::ifstream routes(nr::u8::path(dir / "block-routes.txt"));
+    std::string line, extra;
+    return std::getline(routes, line) && line == "p fswin32 fswin32nh : 1" && !(routes >> extra);
+}
+
 std::mutex build_mutex;
 
 // The game's folder (data's parent) cannot be written (nr::u8::writable_folder): dlssnr-amd.ini and what NR writes
@@ -929,6 +955,8 @@ struct Runtime::Impl {
         t.vars.clear();
         for (auto& e : t.extra) { e.sampler = VK_NULL_HANDLE; retiring.emplace_back(e, recordings + kRetireAfter, gpu_uses); }
         t.extra.clear();
+        if (t.hcur >= t.hist_count()) t.hcur = 0;
+        slot_pairs.clear();
         for (auto& f : features) f.second.slot = -1;
     }
     // Released features, and the recording count at which their images may be
@@ -1556,50 +1584,34 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         const int v = config.network >= 0 ? config.network : ev >= 0 ? ev : iv;
         if (v == 0) network = NetworkModel::SilverAardwold;
         std::error_code ec;
-        // CC_SMALL_FP8_OPTIMIZED: CC_SMALL_FP8 with its own weights (CC_SMALL_FP8_OPTIMIZED.bin, made by install.ps1
-        // from CC_SMALL_FP8.bin) and shaders (CC_SMALL_FP8_OPTIMIZED/shaders: Quality; Performance below - the Linux
-        // network's, run as ACO's machine code, ACO Mode only; RDNA3: the bundle's own
-        // aco/rdna3/CC_SMALL_FP8_OPTIMIZED/shaders); anything missing: CC_SMALL_FP8.
         if (v == 2) {
             const char* missing = !installed ? "not an installed tree"
                 : aco.empty() ? "it needs ACO Mode (a driver with pipeline binaries)"
-                : !std::filesystem::is_regular_file(xroot / "shaders" / "fixed-attention.txt", ec) ||
-                          !std::filesystem::is_directory(xroot / "shaders" / "temporal", ec) ? x_incomplete.c_str()
-                : !std::filesystem::is_regular_file(data / "CC_SMALL_FP8_OPTIMIZED.bin", ec)
-                          ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin is missing (run install.ps1 with the 310.9.16 nvngx_dlssnr.dll)"
+                : !small_shaders_ready(xroot, aco_rdna3) ? x_incomplete.c_str()
+                : !std::filesystem::is_regular_file(data / nr::small_pack(aco_rdna3), ec)
+                          ? "CC_SMALL_FP8_OPTIMIZED weights for this GPU are missing (run install.bat again)"
                 : nullptr;
-            if (missing) {
-                nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (%s) but %s: CC_SMALL_FP8", from, missing);
-                impl_->network_note = missing;
-            } else {
-                small_fp8_optimized = true;
-            }
+            if (missing) throw std::runtime_error(std::string("CC_SMALL_FP8_OPTIMIZED: ") + missing);
+            small_fp8_optimized = true;
         }
-        // CC_SILVER_AARDWOLD_OPTIMIZED: CC_SILVER_AARDWOLD with its own weights (CC_SILVER_AARDWOLD_OPTIMIZED.bin, made by
-        // install.ps1 from CC_SILVER_AARDWOLD.bin) and shaders (CC_SILVER_AARDWOLD_OPTIMIZED/shaders: the Linux network's,
-        // run as ACO's machine code - ACO Mode only; with its int4 layers its level's folder, below; RDNA3: the bundle's
-        // own aco/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED/shaders); anything missing: CC_SILVER_AARDWOLD as it is.
+        // Check the architecture-specific pack before loading its shaders.
         if (v == 3) {
             network = NetworkModel::SilverAardwold;
             const char* missing = !installed ? "not an installed tree"
                 : aco.empty() ? "it needs ACO Mode (a driver with pipeline binaries)"
-                : !std::filesystem::is_regular_file(oroot / "shaders" / "fixed-attention.txt", ec) ||
-                          !std::filesystem::is_directory(oroot / "shaders" / "temporal", ec) ? o_incomplete.c_str()
-                : !std::filesystem::is_regular_file(data / "CC_SILVER_AARDWOLD_OPTIMIZED.bin", ec)
-                          ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin is missing (run install.ps1 again)"
+                : !silver_shaders_ready(oroot, aco_rdna3) ? o_incomplete.c_str()
+                : !std::filesystem::is_regular_file(data / nr::silver_pack(aco_rdna3), ec)
+                          ? "CC_SILVER_AARDWOLD_OPTIMIZED weights for this GPU are missing (run install.bat again)"
                 : nullptr;
-            if (missing) {
-                nr::logf("[nr] CC_SILVER_AARDWOLD_OPTIMIZED (%s) but %s: CC_SILVER_AARDWOLD", from, missing);
-                impl_->network_note = missing;
-            } else {
-                silver_aardwold_optimized = true;
-            }
+            if (missing) throw std::runtime_error(std::string("CC_SILVER_AARDWOLD_OPTIMIZED: ") + missing);
+            silver_aardwold_optimized = true;
         }
         const char* missing = network != NetworkModel::SmallFp8 || small_fp8_optimized ? nullptr
             : !installed ? "not an installed tree"
             : !std::filesystem::is_regular_file(data / "CC_SMALL_FP8.bin", ec) ? "dlssnr-amd/CC_SMALL_FP8.bin is missing (run install.ps1 with the 310.9.16 nvngx_dlssnr.dll)"
             : nullptr;
         if (missing) {
+            if (v == 1) throw std::runtime_error(std::string("CC_SMALL_FP8: ") + missing);
             nr::logf("[nr] CC_SMALL_FP8 (%s) but %s: CC_SILVER_AARDWOLD", from, missing);
             impl_->network_note = missing;
             network = NetworkModel::SilverAardwold;
@@ -1705,7 +1717,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // shaders, quantisers, settings.txt), the int4 weights the installer made (CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin, one file for the three:
     // their int4 layers' FP8 weights are the same; Ultra Performance's tables cover the others'), Performance and Ultra
     // Performance their own FP8 weights for some layers (the "performance/" entries of the optimized pack) and ACO Mode
-    // enabled on a device supporting VK_KHR_pipeline_binary; anything missing: Quality, and the log says why. RDNA3
+    // enabled on a device supporting VK_KHR_pipeline_binary. RDNA3
     // runs them as the bundle's gfx11 int4 records (the iu4 WMMA rewrite of NR_I4_MMA2 pairs made with the records).
     bool int4 = false;
     std::string int4_env;
@@ -1721,7 +1733,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         const int iv = nr::ini_layers(ini_of(data.parent_path()), "cc_silver_aardwold_optimized");
         level = iv >= 0 ? iv : installed ? nr::kLayersDefault : nr::kLayersQuality;
     }
-    if (level < 0) level = nr::kLayersQuality;   // DLSSNR_INT4 neither a level nor a level's word
+    if (!aco_rdna3 || level < 0) level = nr::kLayersQuality;
     // What the build reads for int4 (nr_build_cfg.hpp): installed, only this map - empty without int4 layers, so
     // nothing in the environment reaches it; a development tree keeps reading the environment.
     std::map<std::string, std::string> int4_cfg;
@@ -1743,11 +1755,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             : !std::filesystem::is_regular_file(i4weights, ec) ? no_weights.c_str()
             : nr::binary::directory().empty() || !nr::binary::enabled(host.device) ? "ACO Mode is off or pipeline binaries are unavailable"
             : nullptr;
-        if (missing) {
-            nr::logf("[nr] optimized layers %s requested (%s) but %s: CC_SILVER_AARDWOLD_OPTIMIZED at quality",
-                     nr::layers_word(level), int4_from, missing);
-            impl_->network_note = missing;
-        } else {
+        if (missing) throw std::runtime_error(std::string("CC_SILVER_AARDWOLD_OPTIMIZED: ") + missing);
+        {
             if (!std::filesystem::is_directory(std::filesystem::path(aco) / "int4/records", ec))
                 throw std::runtime_error("the ACO INT4 records are missing");
             int4 = true;
@@ -1765,76 +1774,52 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     impl_->int4 = int4;
     impl_->layers = int4 ? level : nr::kLayersQuality;
 #endif
-    // CC_SMALL_FP8_OPTIMIZED's level (the caller's choice - the in-game switch - over dlssnr-amd.ini
-    // [CC_SMALL_FP8_OPTIMIZED] Layers; none of them: Quality): Performance runs its own shaders
-    // (CC_SMALL_FP8_OPTIMIZED-performance/: the
-    // fixed-attention pre block, the ViT's pooled keys on 4K-class frames but 5120x1440) and the "performance/" entries of
-    // CC_SMALL_FP8_OPTIMIZED.bin; its shaders missing: Quality, and the log says why. Ultra Performance: Performance's
-    // weights with the ViT's int4 layers - their data directory CC_SMALL_FP8_OPTIMIZED-ultra/ (shaders, tables,
-    // settings.txt; vit-sink/
-    // for the 1440p-class frames), the int4 weights the installer made (CC_SMALL_FP8_OPTIMIZED_INT4.bin, _SINK.bin) and VK_KHR_pipeline_binary,
-    // as CC_SILVER_AARDWOLD_OPTIMIZED's int4 levels; anything missing: Performance, and the log says why.
-    // (RDNA3: the bundle's own gfx11 builds, aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance/shaders - stand-ins naming their
-    // records)
-    const std::filesystem::path sroot = aco_rdna3 ? std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-performance" : data / "CC_SMALL_FP8_OPTIMIZED-performance";
-    if (small_fp8_optimized) {
+    // Only the gfx11 network uses levels and the performance weight variant.
+    const auto sroot = std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-performance";
+    if (small_fp8_optimized && aco_rdna3) {
         int lv = config.layers;
         if (lv < 0) {
             const int iv = nr::ini_layers(ini_of(data.parent_path()), "cc_small_fp8_optimized");
             lv = iv >= 0 ? iv : nr::kSmallFp8LayersDefault;
         }
         const int want = nr::network_with_layers(nr::kSmallFp8Optimized, lv);
-        bool perf = want != nr::kSmallFp8Optimized, ultra = want == nr::kSmallFp8OptimizedUltra;
+        const bool perf = want != nr::kSmallFp8Optimized, ultra = want == nr::kSmallFp8OptimizedUltra;
         std::error_code ec;
         if (perf && (!std::filesystem::is_regular_file(sroot / "shaders" / "vit-kv-pool.txt", ec) ||
                      !std::filesystem::is_directory(sroot / "shaders" / "temporal", ec))) {
-            const char* s_inc = aco_rdna3 ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete"
-                                          : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete";
-            nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: performance) requested but %s: quality", s_inc);
-            impl_->network_note = s_inc;
-            perf = ultra = false;
+            throw std::runtime_error("dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete");
         }
 #if NR_INT4
         if (ultra) {
             const std::filesystem::path uroot = data / "CC_SMALL_FP8_OPTIMIZED-ultra", uweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4.bin";
-            const std::filesystem::path uspv = aco_rdna3 ? std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-ultra" / "shaders" : uroot / "shaders";
+            const auto uspv = std::filesystem::path(aco) / uroot.filename() / "shaders";
             const char* missing = !installed ? "not an installed tree"
                 : !std::filesystem::is_directory(uspv / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
                           !std::filesystem::is_regular_file(uroot / "settings.txt", ec)
-                          ? (aco_rdna3 ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
-                                       : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete")
+                          ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
                 : !std::filesystem::is_regular_file(uweights, ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin is missing (run install.ps1 again)"
                 : nr::binary::directory().empty() || !nr::binary::enabled(host.device) ? "ACO Mode is off or pipeline binaries are unavailable"
                 : !std::filesystem::is_directory(std::filesystem::path(aco) / "int4/records", ec) ? "the ACO INT4 records are missing"
                 : nullptr;
-            if (missing) {
-                nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: ultra performance) requested but %s: performance", missing);
-                impl_->network_note = missing;
-                ultra = false;
-            } else {
-                int4 = true; i4root = uroot; i4spv = uspv; i4weights = uweights;
-                int4_cfg.clear();
-                int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
-                int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
-                // at rasters padded only from the image's edge (1440p class) the later ViT blocks' own tables and weights
-                // (nr_graph.cpp g_vit_sink); without them the int4 layers stay off there and Performance runs
-                const std::filesystem::path sweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin";
-                if (std::filesystem::is_directory(i4root / "vit-sink", ec) && std::filesystem::is_regular_file(sweights, ec)) {
-                    int4_cfg["NR_I4_DIR_SINK"] = (i4root / "vit-sink").string();
-                    int4_cfg["NR_I4_WEIGHTS_SINK"] = sweights.string();
-                } else {
-                    nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED ultra performance: no int4 weights for 1440p-class frames "
-                             "(CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin; run install.ps1 again): Performance there");
-                }
-                std::filesystem::create_directories(writable_under(data, i4root / "pipeline-binaries"), ec);
-                if (!ec) int4_cfg["NR_I4_CACHE"] = writable_under(data, i4root / "pipeline-binaries").string();
-                const auto t = slurp((i4root / "settings.txt").string());
-                nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
-            }
+            if (missing) throw std::runtime_error(std::string("CC_SMALL_FP8_OPTIMIZED: ") + missing);
+            int4 = true; i4root = uroot; i4spv = uspv; i4weights = uweights;
+            int4_cfg.clear();
+            int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+            int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
+            // at rasters padded only from the image's edge (1440p class) the later ViT blocks' own tables and weights
+            const std::filesystem::path sweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin";
+            if (!std::filesystem::is_directory(i4root / "vit-sink", ec) || !std::filesystem::is_regular_file(sweights, ec))
+                throw std::runtime_error("CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin or vit-sink is missing (run install.bat again)");
+            int4_cfg["NR_I4_DIR_SINK"] = (i4root / "vit-sink").string();
+            int4_cfg["NR_I4_WEIGHTS_SINK"] = sweights.string();
+            std::filesystem::create_directories(writable_under(data, i4root / "pipeline-binaries"), ec);
+            if (!ec) int4_cfg["NR_I4_CACHE"] = writable_under(data, i4root / "pipeline-binaries").string();
+            const auto t = slurp((i4root / "settings.txt").string());
+            nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
         }
         impl_->int4 = int4;
 #else
-        ultra = false;
+        if (ultra) throw std::runtime_error("CC_SMALL_FP8_OPTIMIZED: INT4 is not in this build");
 #endif
         nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: %s)", ultra ? "ultra performance" : perf ? "performance" : "quality");
         impl_->small_fp8_performance = perf;
@@ -1893,8 +1878,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     const bool perf_pack = false;
 #endif
     if (installed) {
-        const auto pack = data / (small_fp8_optimized ? "CC_SMALL_FP8_OPTIMIZED.bin"
-                                  : silver_aardwold_optimized ? "CC_SILVER_AARDWOLD_OPTIMIZED.bin"
+        const auto pack = data / (small_fp8_optimized ? nr::small_pack(aco_rdna3)
+                                  : silver_aardwold_optimized ? nr::silver_pack(aco_rdna3)
                                   : network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8.bin" : "CC_SILVER_AARDWOLD.bin");
         if (!std::filesystem::is_regular_file(pack))
             throw std::runtime_error("missing " + pack.string() + " (run install.ps1 again)");
@@ -2622,6 +2607,7 @@ bool Runtime::history_slots(uint64_t feature, ColourFrame* read, ColourFrame* wr
     const auto it = impl_->slot_pairs.find(feature);
     if (it == impl_->slot_pairs.end()) return false;
     auto& t = impl_->temporal;
+    if (it->second.first >= t.hist_count() || it->second.second >= t.hist_count()) return false;
     const auto& r = t.hist(it->second.first);
     const auto& w = t.hist(it->second.second);
     *read = {}; read->image = r.handle; read->format = r.format; read->width = r.w; read->height = r.h;
@@ -2750,6 +2736,7 @@ void Runtime::release_feature(uint64_t feature) {
         if (o != impl_->owners->owner.end() && o->second == this) impl_->owners->owner.erase(o);
     }
     impl_->plain_seeds.erase(feature);
+    impl_->slot_pairs.erase(feature);
     auto it = impl_->features.find(feature);
     if (it == impl_->features.end()) return;
     if (it->second.history.handle)
@@ -3825,8 +3812,8 @@ void Runtime::discard_timing() { impl_->timings_recorded = 0; }
 // Runtime::Runtime's model choice and build arguments, and NrSession::build with plan_only (the lowering; no device, no
 // pipelines), for a caller that runs the dispatches itself. Divergences from the constructor, all of them about the
 // Vulkan host this has not got: no device checks or adopt, no pipeline binaries check (ACO Mode is the configured
-// directory alone), no --tex-in-format / --out0-format (the D3D12 side hands the network RGBA32F), no int4 network.
-bool plan_d3d12_network(const std::string& root_in, uint32_t mw, uint32_t mh, bool allow_small_fp8_optimized, D3d12NetPlan* out,
+// directory alone), no --tex-in-format / --out0-format (D3D12 supplies RGBA32F).
+bool plan_d3d12_network(const std::string& root_in, uint32_t mw, uint32_t mh, D3d12NetPlan* out,
                         std::string* why, int model_choice, nr::arch::GpuArch arch) {
     try {
         *out = D3d12NetPlan{};
@@ -3864,7 +3851,7 @@ bool plan_d3d12_network(const std::string& root_in, uint32_t mw, uint32_t mh, bo
                                               // (CC_SMALL_FP8_OPTIMIZED-performance/)
         int level = nr::kLayersQuality;
         const std::filesystem::path xroot = rdna3 ? std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED" : data / "CC_SMALL_FP8_OPTIMIZED";
-        const std::filesystem::path sroot = rdna3 ? std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-performance" : data / "CC_SMALL_FP8_OPTIMIZED-performance";
+        const auto sroot = std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-performance";
         const std::filesystem::path oroot = rdna3 ? std::filesystem::path(aco) / "CC_SILVER_AARDWOLD_OPTIMIZED" : data / "CC_SILVER_AARDWOLD_OPTIMIZED";
         std::filesystem::path i4root = data / "CC_SILVER_AARDWOLD_OPTIMIZED-balanced";
         // the int4 levels' SPIR-V: i4root's on RDNA4; RDNA3's own stand-ins in aco/rdna3/<level>/shaders (the tables -
@@ -3886,20 +3873,15 @@ bool plan_d3d12_network(const std::string& root_in, uint32_t mw, uint32_t mh, bo
             if (v == 0 || v == 3) network = NetworkModel::SilverAardwold;
             std::error_code ec;
             if (v == 3) {
-                const char* missing = !std::filesystem::is_regular_file(oroot / "shaders" / "fixed-attention.txt", ec) ||
-                                      !std::filesystem::is_directory(oroot / "shaders" / "temporal", ec) ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete"
-                    : !std::filesystem::is_regular_file(data / "CC_SILVER_AARDWOLD_OPTIMIZED.bin", ec)
-                              ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin is missing"
+                const char* missing = !silver_shaders_ready(oroot, rdna3) ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete"
+                    : !std::filesystem::is_regular_file(data / nr::silver_pack(rdna3), ec)
+                              ? "CC_SILVER_AARDWOLD_OPTIMIZED weights for this GPU are missing (run install.bat again)"
                     : nullptr;
-                if (missing) {
-                    out->note = std::string("CC_SILVER_AARDWOLD_OPTIMIZED, but ") + missing + ": CC_SILVER_AARDWOLD";
-                    v = 0;
-                } else {
-                    silver_aardwold_optimized = true;
-                }
+                if (missing) throw std::runtime_error(std::string("CC_SILVER_AARDWOLD_OPTIMIZED: ") + missing);
+                silver_aardwold_optimized = true;
             }
 #if NR_INT4
-            if (silver_aardwold_optimized) {
+            if (silver_aardwold_optimized && rdna3) {
                 std::string int4_env;
 #ifdef _WIN32
                 { char b[16] = {}; const unsigned long n = GetEnvironmentVariableA("DLSSNR_INT4", b, sizeof b); if (n && n < sizeof b) int4_env = b; }
@@ -3922,10 +3904,8 @@ bool plan_d3d12_network(const std::string& root_in, uint32_t mw, uint32_t mh, bo
                         : !std::filesystem::is_regular_file(i4weights, ec) ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin is missing"
                         : !std::filesystem::is_directory(std::filesystem::path(aco) / "int4/records", ec) ? "the ACO INT4 records are missing"
                         : nullptr;
-                    if (missing) {
-                        out->note = std::string("optimized layers ") + nr::layers_word(level) + " requested, but " + missing + ": CC_SILVER_AARDWOLD_OPTIMIZED at quality";
-                        level = nr::kLayersQuality;
-                    } else {
+                    if (missing) throw std::runtime_error(std::string("CC_SILVER_AARDWOLD_OPTIMIZED: ") + missing);
+                    {
                         int4 = true;
                         int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
                         if (std::filesystem::is_directory(i4root / "swin", ec)) int4_cfg["NR_SWI4_DIR"] = (i4root / "swin").string();
@@ -3937,79 +3917,64 @@ bool plan_d3d12_network(const std::string& root_in, uint32_t mw, uint32_t mh, bo
             }
 #endif
             if (v == 2) {
-                const char* missing = !allow_small_fp8_optimized ? "its kernels have no ACO records"
-                    : !std::filesystem::is_regular_file(xroot / "shaders" / "fixed-attention.txt", ec) ||
-                              !std::filesystem::is_directory(xroot / "shaders" / "temporal", ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/ is incomplete"
-                    : !std::filesystem::is_regular_file(data / "CC_SMALL_FP8_OPTIMIZED.bin", ec)
-                              ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin is missing"
+                const char* missing = !small_shaders_ready(xroot, rdna3) ? "CC_SMALL_FP8_OPTIMIZED shaders are incomplete"
+                    : !std::filesystem::is_regular_file(data / nr::small_pack(rdna3), ec)
+                              ? "CC_SMALL_FP8_OPTIMIZED weights for this GPU are missing (run install.bat again)"
                     : nullptr;
-                if (missing) {
-                    out->note = std::string("CC_SMALL_FP8_OPTIMIZED, but ") + missing + ": CC_SMALL_FP8";
-                    v = 1;
-                } else {
-                    small_fp8_optimized = true;
-                }
+                if (missing) throw std::runtime_error(missing);
+                small_fp8_optimized = true;
             }
-            // CC_SMALL_FP8_OPTIMIZED's level, as the constructor picks it: the caller's choice over
-            // [CC_SMALL_FP8_OPTIMIZED] Layers; Performance its own shaders (CC_SMALL_FP8_OPTIMIZED-performance/), Ultra
-            // Performance Performance's with the ViT's int4 layers (CC_SMALL_FP8_OPTIMIZED-ultra/, RDNA4); anything
-            // missing: the level below.
-            if (small_fp8_optimized) {
+            if (small_fp8_optimized && rdna3) {
                 int lv = nr::network_small_fp8_optimized(model_choice) ? nr::network_layers(model_choice) : -1;
                 if (lv < 0) {
                     const int il = nr::ini_layers(ini, "cc_small_fp8_optimized");
                     lv = il >= 0 ? il : nr::kSmallFp8LayersDefault;
                 }
                 const int want = nr::network_with_layers(nr::kSmallFp8Optimized, lv);
-                bool perf = want != nr::kSmallFp8Optimized, ultra = want == nr::kSmallFp8OptimizedUltra;
+                const bool perf = want != nr::kSmallFp8Optimized, ultra = want == nr::kSmallFp8OptimizedUltra;
                 if (perf && (!std::filesystem::is_regular_file(sroot / "shaders" / "vit-kv-pool.txt", ec) ||
                              !std::filesystem::is_directory(sroot / "shaders" / "temporal", ec))) {
-                    out->note = std::string("CC_SMALL_FP8_OPTIMIZED performance, but ") +
-                                (rdna3 ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance/" : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/") +
-                                " is incomplete: quality";
-                    perf = ultra = false;
+                    throw std::runtime_error("dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete");
                 }
 #if NR_INT4
                 if (ultra) {
                     const auto uroot = data / "CC_SMALL_FP8_OPTIMIZED-ultra", uweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4.bin";
-                    const auto uspv = rdna3 ? std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-ultra" / "shaders" : uroot / "shaders";
+                    const auto uspv = std::filesystem::path(aco) / uroot.filename() / "shaders";
                     const char* missing = !std::filesystem::is_directory(uspv / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
                                   !std::filesystem::is_regular_file(uroot / "settings.txt", ec)
-                                  ? (rdna3 ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
-                                           : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete")
+                                  ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
                         : !std::filesystem::is_regular_file(uweights, ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin is missing"
                         : !std::filesystem::is_directory(std::filesystem::path(aco) / "int4/records", ec) ? "the ACO INT4 records are missing"
                         : nullptr;
-                    if (missing) {
-                        out->note = std::string("CC_SMALL_FP8_OPTIMIZED ultra performance, but ") + missing + ": performance";
-                        ultra = false;
-                    } else {
-                        int4 = true;
-                        i4root = uroot;
-                        int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
-                        int4_cfg["NR_I4_WEIGHTS"] = uweights.string();
-                        const auto sweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin";
-                        if (std::filesystem::is_directory(i4root / "vit-sink", ec) && std::filesystem::is_regular_file(sweights, ec)) {
-                            int4_cfg["NR_I4_DIR_SINK"] = (i4root / "vit-sink").string();
-                            int4_cfg["NR_I4_WEIGHTS_SINK"] = sweights.string();
-                        }
-                        const auto t = slurp((i4root / "settings.txt").string());
-                        nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
-                    }
+                    if (missing) throw std::runtime_error(std::string("CC_SMALL_FP8_OPTIMIZED: ") + missing);
+                    int4 = true;
+                    i4root = uroot;
+                    int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+                    int4_cfg["NR_I4_WEIGHTS"] = uweights.string();
+                    const auto sweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin";
+                    if (!std::filesystem::is_directory(i4root / "vit-sink", ec) || !std::filesystem::is_regular_file(sweights, ec))
+                        throw std::runtime_error("CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin or vit-sink is missing (run install.bat again)");
+                    int4_cfg["NR_I4_DIR_SINK"] = (i4root / "vit-sink").string();
+                    int4_cfg["NR_I4_WEIGHTS_SINK"] = sweights.string();
+                    const auto t = slurp((i4root / "settings.txt").string());
+                    nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
                 }
 #else
-                ultra = false;
+                if (ultra) throw std::runtime_error("CC_SMALL_FP8_OPTIMIZED: INT4 is not in this build");
 #endif
                 small_fp8_performance = perf;
                 level = ultra ? nr::kLayersUltra : perf ? nr::kLayersPerformance : nr::kLayersQuality;
             }
             if (network == NetworkModel::SmallFp8 && !small_fp8_optimized &&
                 !std::filesystem::is_regular_file(data / "CC_SMALL_FP8.bin", ec)) {
+                if (v == 1) throw std::runtime_error("dlssnr-amd/CC_SMALL_FP8.bin is missing");
                 out->note = "dlssnr-amd/CC_SMALL_FP8.bin is missing: CC_SILVER_AARDWOLD";
                 network = NetworkModel::SilverAardwold;
             }
         }
-        out->model = silver_aardwold_optimized ? nr::network_label(nr::network_with_layers(nr::kSilverAardwoldOptimized, level))
+        out->model = silver_aardwold_optimized && !rdna3 ? "CC_SILVER_AARDWOLD_OPTIMIZED"
+                   : silver_aardwold_optimized ? nr::network_label(nr::network_with_layers(nr::kSilverAardwoldOptimized, level))
+                   : small_fp8_optimized && !rdna3 ? "CC_SMALL_FP8_OPTIMIZED"
                    : small_fp8_optimized ? nr::network_label(nr::network_with_layers(nr::kSmallFp8Optimized, level))
                    : network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8" : "CC_SILVER_AARDWOLD";
         out->model += " (" + from + ")";
@@ -4052,8 +4017,8 @@ bool plan_d3d12_network(const std::string& root_in, uint32_t mw, uint32_t mh, bo
             }
         }
         {
-            const auto pack = data / (small_fp8_optimized ? "CC_SMALL_FP8_OPTIMIZED.bin"
-                                      : silver_aardwold_optimized ? "CC_SILVER_AARDWOLD_OPTIMIZED.bin"
+            const auto pack = data / (small_fp8_optimized ? nr::small_pack(rdna3)
+                                      : silver_aardwold_optimized ? nr::silver_pack(rdna3)
                                       : network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8.bin" : "CC_SILVER_AARDWOLD.bin");
             if (!std::filesystem::is_regular_file(pack)) { *why = "missing " + pack.string(); return false; }
             arguments.push_back("--model-pack"); arguments.push_back(pack.string());

@@ -61,6 +61,7 @@ layout(binding = 5, std430) NR_COH buffer ActE4M3x4 {
     fe4m3vec4 act_e4m3x4[];
 };
 #define NR_TC_WBIND 3   // NR_TCHAIN reads its records from the weight buffer
+#define NR_TC_PARALLEL 1
 #include "nr_chain.glsl"
 #include "occ_pad.glsl"
 layout(push_constant) uniform Push {
@@ -151,6 +152,19 @@ float nr_ffwd_act32(float x) {
 }
 #endif
 #if NR_FFWD_PAIR
+fe4m3vec2 nr_ffwd_activated(f16vec2 v) {
+    return fe4m3vec2(min(v, f16vec2(448.0hf)));
+}
+#if NR_SILVER
+fe4m3vec2 ap_store(vec2 v) {
+    fe4m3vec2 q;
+    saturatedConvertEXT(q, mix(v, vec2(uintBitsToFloat(0x7fc00000u)), isinf(v)));
+    return q;
+}
+#define NR_FFWD_STORE(a,b) ap_store(vec2(a,b))
+#else
+#define NR_FFWD_STORE(a,b) nr_ffwd_quant(f16vec2(a,b))
+#endif
 fe4m3vec2 nr_ffwd_quant(f16vec2 v) {
 #if NR_QUANT_MODE == 4
     return nr_quant_pair(v);
@@ -241,7 +255,7 @@ void main() {
     NR_FRAG_B r[4][2];
     for (int n = 0; n < 4; ++n) for (int m = 0; m < 2; ++m)
         for(int c=0;c<8;c+=2) {
-            fe4m3vec2 q=nr_ffwd_quant(f16vec2(acc1[n][m][c],acc1[n][m][c+1]));
+            fe4m3vec2 q=NR_FFWD_STORE(acc1[n][m][c],acc1[n][m][c+1]);
             r[n][m][c]=q.x;r[n][m][c+1]=q.y;
         }
     for (uint chunk = 0u; chunk < 4u; ++chunk) {
@@ -257,7 +271,7 @@ void main() {
         NR_FRAG_B h[4][2];
         for (int n = 0; n < 4; ++n) for (int m = 0; m < 2; ++m)
             for(int c=0;c<8;c+=2) {
-                fe4m3vec2 q=nr_ffwd_quant(nr_swin_act2(f16vec2(acc2[n][m][c],acc2[n][m][c+1])));
+                fe4m3vec2 q=nr_ffwd_activated(nr_swin_act2(f16vec2(acc2[n][m][c],acc2[n][m][c+1])));
                 h[n][m][c]=q.x;h[n][m][c+1]=q.y;
             }
         for (uint k = 0u; k < 4u; ++k)
@@ -272,7 +286,7 @@ void main() {
         for (uint n = 0u; n < 4u; ++n) {
             NR_FRAG_E4M3 outv;
             for(int c=0;c<8;c+=2) {
-                fe4m3vec2 q=nr_ffwd_quant(f16vec2(acc3[n][m][c],acc3[n][m][c+1]));
+                fe4m3vec2 q=NR_FFWD_STORE(acc3[n][m][c],acc3[n][m][c+1]);
                 outv[c]=q.x;outv[c+1]=q.y;
             }
             NR_STORE_ACC_COL(outv, act_e4m3,
@@ -336,7 +350,7 @@ void main() {
     NR_FRAG_B r[4][NR_FFWD_TPW];
     for (int n = 0; n < 4; ++n) for (int m = 0; m < NR_FFWD_TPW; ++m)
         for(int c=0;c<8;c+=2) {
-            fe4m3vec2 q=nr_ffwd_quant(f16vec2(acc1[n][m][c],acc1[n][m][c+1]));
+            fe4m3vec2 q=NR_FFWD_STORE(acc1[n][m][c],acc1[n][m][c+1]);
             r[n][m][c]=q.x;r[n][m][c+1]=q.y;
         }
     NR_FRAG_ACC acc3[4][NR_FFWD_TPW];
@@ -353,7 +367,7 @@ void main() {
         NR_FRAG_B h[2][NR_FFWD_TPW];
         for (int n = 0; n < 2; ++n) for (int m = 0; m < NR_FFWD_TPW; ++m)
             for(int c=0;c<8;c+=2) {
-                fe4m3vec2 q=nr_ffwd_quant(nr_swin_act2(f16vec2(acc2[n][m][c],acc2[n][m][c+1])));
+                fe4m3vec2 q=nr_ffwd_activated(nr_swin_act2(f16vec2(acc2[n][m][c],acc2[n][m][c+1])));
                 h[n][m][c]=q.x;h[n][m][c+1]=q.y;
             }
         for (uint k = 0u; k < 2u; ++k)
@@ -368,7 +382,7 @@ void main() {
         for (uint n = 0u; n < 4u; ++n) {
             NR_FRAG_E4M3 outv;
             for(int c=0;c<8;c+=2) {
-                fe4m3vec2 q=nr_ffwd_quant(f16vec2(acc3[n][m][c],acc3[n][m][c+1]));
+                fe4m3vec2 q=NR_FFWD_STORE(acc3[n][m][c],acc3[n][m][c+1]);
                 outv[c]=q.x;outv[c+1]=q.y;
             }
             NR_STORE_ACC_COL(outv, act_e4m3,
@@ -437,7 +451,7 @@ void main() {
     NR_FRAG_B r[4][2];
     for (int f = 0; f < 2; ++f) for (int t = 0; t < 2; ++t) {
         NR_FRAG_B q;
-        for(int c=0;c<8;c+=2) { fe4m3vec2 qq=nr_ffwd_quant(f16vec2(acc1[f][t][c],acc1[f][t][c+1])); q[c]=qq.x; q[c+1]=qq.y; }
+        for(int c=0;c<8;c+=2) { fe4m3vec2 qq=NR_FFWD_STORE(acc1[f][t][c],acc1[f][t][c+1]); q[c]=qq.x; q[c+1]=qq.y; }
         r[2 * int(hh) + f][t] = q;
         NR_FP_PUT(lds_fr, ((wv * 4u) + uint(f) * 2u + uint(t)) * 64u, q)
     }
@@ -461,7 +475,7 @@ void main() {
         const uint hb = (chunk & 1u) * uint(NR_FFWD_WGW * 4 * 64);
         for (int f = 0; f < 2; ++f) for (int t = 0; t < 2; ++t) {
             NR_FRAG_B q;
-            for(int c=0;c<8;c+=2) { fe4m3vec2 qq=nr_ffwd_quant(nr_swin_act2(f16vec2(acc2[f][t][c],acc2[f][t][c+1]))); q[c]=qq.x; q[c+1]=qq.y; }
+            for(int c=0;c<8;c+=2) { fe4m3vec2 qq=nr_ffwd_activated(nr_swin_act2(f16vec2(acc2[f][t][c],acc2[f][t][c+1]))); q[c]=qq.x; q[c+1]=qq.y; }
             hq[2 * int(hh) + f][t] = q;
             NR_FP_PUT(lds_fh, hb + ((wv * 4u) + uint(f) * 2u + uint(t)) * 64u, q)
         }
@@ -482,7 +496,7 @@ void main() {
         if ((t == 0 && !v0) || (t == 1 && !v1)) continue;
         for (int f = 0; f < 2; ++f) {
             NR_FRAG_E4M3 outv;
-            for(int c=0;c<8;c+=2) { fe4m3vec2 q=nr_ffwd_quant(f16vec2(acc3[f][t][c],acc3[f][t][c+1])); outv[c]=q.x; outv[c+1]=q.y; }
+            for(int c=0;c<8;c+=2) { fe4m3vec2 q=NR_FFWD_STORE(acc3[f][t][c],acc3[f][t][c+1]); outv[c]=q.x; outv[c+1]=q.y; }
             NR_STORE_ACC_COL(outv, act_e4m3,
                              pc.o_off + (tok / 16u + uint(t)) * (pc.C / 16u) * 256u + (group * 4u + 2u * hh + uint(f)) * 256u,
                              16u);
@@ -535,7 +549,7 @@ void main() {
         }
 #elif NR_FFWD_PAIR
         for(int c=0;c<8;c+=2) {
-            fe4m3vec2 q=nr_ffwd_quant(f16vec2(acc1[n][c],acc1[n][c+1]));
+            fe4m3vec2 q=NR_FFWD_STORE(acc1[n][c],acc1[n][c+1]);
             r[n][c]=q.x;r[n][c+1]=q.y;
         }
 #else
@@ -572,7 +586,7 @@ void main() {
             }
 #elif NR_FFWD_PAIR
             for(int c=0;c<8;c+=2) {
-                fe4m3vec2 q=nr_ffwd_quant(nr_swin_act2(f16vec2(acc2[n][c],acc2[n][c+1])));
+                fe4m3vec2 q=nr_ffwd_activated(nr_swin_act2(f16vec2(acc2[n][c],acc2[n][c+1])));
                 h[n][c]=q.x;h[n][c+1]=q.y;
             }
 #else
@@ -605,7 +619,7 @@ void main() {
         }
 #elif NR_FFWD_PAIR
         for(int c=0;c<8;c+=2) {
-            fe4m3vec2 q=nr_ffwd_quant(f16vec2(acc3[n][c],acc3[n][c+1]));
+            fe4m3vec2 q=NR_FFWD_STORE(acc3[n][c],acc3[n][c+1]);
             outv[c]=q.x;outv[c+1]=q.y;
         }
 #else

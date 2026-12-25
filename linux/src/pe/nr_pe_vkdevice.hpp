@@ -66,6 +66,9 @@ void note_device(VkInstance instance, VkPhysicalDevice physical, VkDevice device
 
 // The game destroys `device`: its queues and handles are forgotten (a later device may get the same handle).
 void forget_device(VkDevice device);
+// The ASI may see several probe devices before the device the game actually uses.
+void note_int4_error(VkDevice device, const std::string& reason);
+std::string int4_error(VkDevice device);
 // The GPU NR runs on, as its Vulkan driver names it ("AMD Radeon RX 9070 XT (RADV GFX1201)"); empty before NR has seen
 // a device. For NR Control's header.
 std::string gpu_name();

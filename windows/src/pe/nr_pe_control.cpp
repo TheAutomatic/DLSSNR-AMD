@@ -497,12 +497,18 @@ void layer_changed(int number) {
     if (!s) s = page();
     nr::control::LayerStatus* r = row_of(s, number, false);
     if (!r) return;
+    // A new report may refresh the timestamp before the new network has run.
+    // Keep the row identity and placement, invalidate all measurements together.
+    r->updated = 0;
+    r->state = 0;
+    r->note[0] = 0;
     r->net = nr::control::kNoNet;
     r->width = r->height = r->nr_width = r->nr_height = 0;
-    r->passes = 0;
-    r->gpu_ms = r->network_ms = 0.f;
-    r->panel_lines = 0;
-    r->updated = 0;
+    r->passes = r->motion = r->reuse = 0;
+    r->fast_passes = r->gpu_ms = r->network_ms = 0.f;
+    r->reuse_share = -1.f;
+    r->reuse_note[0] = 0;
+    r->panel_lines = r->panel_at = 0;
 }
 
 void asi_facts(const char* build, const char* frame_gen) {

@@ -2,23 +2,25 @@
 #
 #   install.bat                      a window asks for the game's exe, then for the route
 #   install.bat <game exe or its folder> [optiscaler|reshade-feeder|reshade-feeder-dx9|reshade-feeder-vulkan|remove|logs]
-#               [-Dll <nvngx_dlssnr.dll or its zip>] [-Model <network>] [-RenoDX on|off] [-Lumenite on|off]
+#               [-Dll <nvngx_dlssnr.dll or its zip>] [-Model <network>] [-RenoDX on|off] [-Lumenite on|off] [-Gpu rdna4|rdna3]
+#               [-OptiScalerDll <filename>]
+# OptiScaler only: dxgi.dll (default), winmm.dll, version.dll, dbghelp.dll, d3d12.dll, wininet.dll or winhttp.dll.
 #
 # Unreal Engine games: the folder is <project>\Binaries\Win64 (the *-Shipping.exe), not the top folder with the launcher.
 #
-# All four networks are installed and can be switched in game at any time (the drop-down in NR Control or on
-# ReShade's Add-ons page, or Ctrl+F11 to cycle). The choice only sets the one a game starts with ([Network] Model):
+# Choose the starting network with -Model. Switch between available networks in NR Control,
+# on ReShade's Add-ons page or with Ctrl+F11.
 #   -Model CC_SMALL_FP8                   the default network of NVIDIA's 310.9.16 (default)
 #   -Model CC_SMALL_FP8_OPTIMIZED         this project's network: CC_SMALL_FP8 made faster; its weights are made from
-#                                         CC_SMALL_FP8's model at install; ACO Mode only. Optimized layers: Quality
+#                                         CC_SMALL_FP8's model at install; ACO Mode only. RDNA 3 / 3.5 levels: Quality
 #                                         (default) / Performance / Ultra Performance ([CC_SMALL_FP8_OPTIMIZED] Layers in
 #                                         dlssnr-amd.ini; a switch in game)
 #   -Model CC_SILVER_AARDWOLD             the network of 310.8.0 (also preset 1 of 310.9.16)
 #   -Model CC_SILVER_AARDWOLD_OPTIMIZED   this project's faster CC_SILVER_AARDWOLD; its weights are made from
-#                                         CC_SILVER_AARDWOLD's model at install; ACO Mode only. Optimized layers: Quality /
+#                                         CC_SILVER_AARDWOLD's model at install; ACO Mode only. RDNA 3 / 3.5 levels: Quality /
 #                                         Balanced / Performance / Ultra Performance (default)
 #                                         ([CC_SILVER_AARDWOLD_OPTIMIZED] Layers in dlssnr-amd.ini; a switch in game)
-# Without it, the installer asks once; Enter = CC_SMALL_FP8.
+# Without -Model, press Enter for CC_SMALL_FP8 if present, otherwise CC_SILVER_AARDWOLD.
 #
 # ACO Mode is not a setting: the network always runs as machine code made in advance by the ACO compiler, loaded by
 # the AMD driver. When the driver cannot take it, NR Control and dlssnr-amd.log say why and RDNA4 runs the network
@@ -47,7 +49,8 @@
 # overwrite are first moved to dlssnr-amd-backup\, and uninstall deletes ours and puts them back.
 param([string]$Target = '', [string]$Route = '', [string]$Dll = '', [string]$Model = '',
       [string]$RenoDX = '', [string]$Lumenite = '', [string]$LumeniteZip = '', [switch]$Pause,
-      [string]$UserDocuments = '', [switch]$Elevated)
+      [string]$UserDocuments = '', [switch]$Elevated, [ValidateSet('rdna4','rdna3')][string]$Gpu,
+      [string]$OptiScalerDll)
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -126,14 +129,127 @@ if ($Route -notin @('remove', 'logs') -and $bits -ne $PackageBits) {
 $reshadeDll = "ReShade$bits.dll"
 $addon = "dlssnr_amd.addon$bits"
 
+if ($Route -eq 'optiscaler') {
+    $names = @('dxgi.dll', 'winmm.dll', 'version.dll', 'dbghelp.dll', 'd3d12.dll', 'wininet.dll', 'winhttp.dll')
+    if ($PSBoundParameters.ContainsKey('OptiScalerDll')) {
+        $index = [Array]::IndexOf($names, $OptiScalerDll.ToLowerInvariant())
+        if ($index -lt 0) { Fail "-OptiScalerDll takes one of $($names -join ' ')" }
+        $OptiScalerDll = $names[$index]
+    } else {
+        $pick = '1'
+        $nonInteractive = [Environment]::GetCommandLineArgs() -match '^-NonI(nteractive)?$'
+        if (-not $nonInteractive -and -not [Console]::IsInputRedirected) {
+            Say ''
+            Say 'Choose a filename for OptiScaler'
+            for ($i = 0; $i -lt $names.Count; $i++) { Say "  $($i+1)) $($names[$i])" }
+            while ($true) {
+                $pick = Read-Host 'Which one? [1-7, Enter = 1]'
+                if ($null -eq $pick) { Finish 1 }
+                if ($pick -eq '') { $pick = '1' }
+                if ($pick -match '^[1-7]$') { break }
+                Say 'Invalid choice.'
+            }
+        }
+        $OptiScalerDll = $names[[int]$pick - 1]
+    }
+} elseif ($PSBoundParameters.ContainsKey('OptiScalerDll')) {
+    Fail '-OptiScalerDll requires the optiscaler route.'
+}
+
 # ---- the network a game starts with (asked after the model files are known) -----------------------------------
 $Networks = @('CC_SMALL_FP8', 'CC_SMALL_FP8_OPTIMIZED', 'CC_SILVER_AARDWOLD', 'CC_SILVER_AARDWOLD_OPTIMIZED')
 if ($Model -and $Networks -notcontains $Model) {
     Fail "Unknown network: $Model (CC_SMALL_FP8, CC_SMALL_FP8_OPTIMIZED, CC_SILVER_AARDWOLD or CC_SILVER_AARDWOLD_OPTIMIZED)"
 }
-$haveInt4 = Test-Path -LiteralPath (Join-Path $here 'dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED-balanced') -PathType Container
-$haveSmallFp8Optimized = Test-Path -LiteralPath (Join-Path $here 'CC_SMALL_FP8_OPTIMIZED\CC_SMALL_FP8_OPTIMIZED.delta') -PathType Leaf
-$haveSilverAardwoldOptimized = Test-Path -LiteralPath (Join-Path $here 'CC_SILVER_AARDWOLD_OPTIMIZED\CC_SILVER_AARDWOLD_OPTIMIZED.delta') -PathType Leaf
+$haveInt4 = Test-Path -LiteralPath (Join-Path $here 'dlssnr-amd\CC_SMALL_FP8_OPTIMIZED-ultra') -PathType Container
+# The runtime and the installer use the same PCI IDs. A display adapter is not
+# necessarily the one the game uses, so only accept one unambiguous generation.
+function Get-GameGpu {
+    try {
+        $ids = @{}
+        foreach ($line in Get-Content -LiteralPath (Join-Path $here 'model-tools\gpu-ids.txt')) {
+            if ($line -match '^([0-9a-f]{4}) (rdna[1-4])$') { $ids[$Matches[1]] = $Matches[2] }
+        }
+        $found = ''
+        foreach ($adapter in Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop) {
+            $id = $adapter.PNPDeviceID
+            if (-not $id) { return }
+            if ($id -notmatch '^PCI\\VEN_1002&') { continue }
+            if ($id -notmatch '&DEV_([0-9a-f]{4})(?:&|\\|$)') { return }
+            $arch = $ids[$Matches[1]]
+            if (-not $arch) { return }
+            if ($arch -in 'rdna1','rdna2') { continue }
+            if ($found -and $found -ne $arch) { return }
+            $found = $arch
+        }
+        return $found
+    } catch { return }
+}
+
+function Select-GameGpu {
+    Add-Type -AssemblyName System.Windows.Forms
+    $form = New-Object System.Windows.Forms.Form
+    try {
+        $form.Text = 'DLSSNR-AMD'
+        $form.StartPosition = 'CenterScreen'
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $form.MinimizeBox = $false
+        $form.AutoSize = $true
+        $form.AutoSizeMode = 'GrowAndShrink'
+        $form.Padding = 12
+        $panel = New-Object System.Windows.Forms.FlowLayoutPanel
+        $panel.AutoSize = $true
+        $panel.WrapContents = $false
+        $panel.FlowDirection = 'TopDown'
+        $label = New-Object System.Windows.Forms.Label
+        $label.AutoSize = $true
+        $label.Text = 'Which GPU will run the game?'
+        $panel.Controls.Add($label)
+        $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
+        $buttons.AutoSize = $true
+        $buttons.WrapContents = $false
+        foreach ($choice in @('RDNA 4','RDNA 3 / 3.5','Cancel')) {
+            $button = New-Object System.Windows.Forms.Button
+            $button.AutoSize = $true
+            $button.Text = $choice
+            $button.DialogResult = @{'RDNA 4'='Yes'; 'RDNA 3 / 3.5'='No'; 'Cancel'='Cancel'}[$choice]
+            $buttons.Controls.Add($button)
+        }
+        $form.CancelButton = $button
+        $panel.Controls.Add($buttons)
+        $form.Controls.Add($panel)
+        switch ($form.ShowDialog()) {
+            'Yes' { return 'rdna4' }
+            'No'  { return 'rdna3' }
+        }
+    } finally { $form.Dispose() }
+}
+
+if ($Route -notin 'remove','logs') {
+    if (-not $Gpu) {
+        $choice = Get-GameGpu
+        if (-not $choice) {
+            try { $choice = Select-GameGpu }
+            catch { Fail "Cannot open the GPU dialog. Use -Gpu rdna4 or -Gpu rdna3. $($_.Exception.Message)" }
+            if (-not $choice) { Finish 1 }
+        }
+        $Gpu = $choice
+    }
+    $rdna3 = $Gpu -eq 'rdna3'
+    $smallData = Join-Path $here 'CC_SMALL_FP8_OPTIMIZED'
+    $smallPack = 'dlssnr-amd\CC_SMALL_FP8_OPTIMIZED_RDNA4.bin'
+    $silverData = Join-Path $here 'CC_SILVER_AARDWOLD_OPTIMIZED'
+    $silverPack = 'dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED_RDNA4.bin'
+    if ($rdna3) {
+        $smallData = Join-Path $smallData 'rdna3'
+        $smallPack = 'dlssnr-amd\CC_SMALL_FP8_OPTIMIZED.bin'
+        $silverData = Join-Path $silverData 'rdna3'
+        $silverPack = 'dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED.bin'
+    }
+    Say "CC_SILVER_AARDWOLD_OPTIMIZED ($Gpu)"
+    $haveSmallFp8Optimized = Test-Path -LiteralPath (Join-Path $smallData 'CC_SMALL_FP8_OPTIMIZED.delta') -PathType Leaf
+    $haveSilverAardwoldOptimized = Test-Path -LiteralPath (Join-Path $silverData 'CC_SILVER_AARDWOLD_OPTIMIZED.delta') -PathType Leaf
+}
 
 # ---- the processing before and after NR --------------------------------------------------------
 if ($Route -ne 'remove' -and $Route -ne 'logs' -and -not $RenoDX) {
@@ -221,6 +337,8 @@ if ($Route -ne 'logs') {
         $again = if ($exe) { $exe } else { $game }
         $elevationArgs = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSCommandPath`" -Target `"$again`" -Route $Route -RenoDX $RenoDX -Pause"
         if ($Model) { $elevationArgs += " -Model $Model" }
+        if ($Gpu) { $elevationArgs += " -Gpu $Gpu" }
+        if ($Route -eq 'optiscaler') { $elevationArgs += " -OptiScalerDll $OptiScalerDll" }
         $elevationArgs += " -Lumenite $Lumenite"
         if ($LumeniteZip) { $elevationArgs += " -LumeniteZip `"$LumeniteZip`"" }
         if ($Dll) { $elevationArgs += " -Dll `"$Dll`"" }
@@ -667,12 +785,12 @@ if (-not $haveSmallFp8) {
     Say 'Note: the package has no model for CC_SMALL_FP8 (CC_SMALL_FP8.bin, in the 310.9.16 nvngx_dlssnr.dll); it is greyed out in game.'
     Say 'To add it, install again with -Dll pointing at the 310.9.16 nvngx_dlssnr.dll or its zip.'
 }
-# The network a game starts with: all four are installed, this only sets [Network] Model in dlssnr-amd.ini.
+# The starting network sets [Network] Model in dlssnr-amd.ini.
 if (-not $Model) {
     $default = if ($haveSmallFp8) { 1 } else { 3 }
     Say ''
-    Say 'All four networks are installed and can be switched in game at any time (the drop-down in NR Control or on'
-    Say 'ReShade''s Add-ons page, or Ctrl+F11 to cycle). Choose only the one a game starts with:'
+    Say 'You can switch between the available networks in game using NR Control, ReShade''s Add-ons page or Ctrl+F11.'
+    Say 'Choose only the one a game starts with:'
     if ($haveSmallFp8) { Say '  1) CC_SMALL_FP8                    the default network of 310.9.16 (default)' }
     else { Say '  1) CC_SMALL_FP8                    not available: needs the 310.9.16 nvngx_dlssnr.dll (install again with -Dll)' }
     if (-not $haveSmallFp8) { Say '  2) CC_SMALL_FP8_OPTIMIZED          not available: needs the 310.9.16 nvngx_dlssnr.dll (install again with -Dll)' }
@@ -691,10 +809,10 @@ if (-not $Model) {
     }
 }
 if (($Model -eq 'CC_SMALL_FP8' -or $Model -eq 'CC_SMALL_FP8_OPTIMIZED') -and -not $haveSmallFp8) {
-    Say "$Model is not available (no CC_SMALL_FP8 model); games start with CC_SILVER_AARDWOLD."; $Model = 'CC_SILVER_AARDWOLD'
+    Fail "$Model requires CC_SMALL_FP8.bin."
 }
 if ($Model -eq 'CC_SILVER_AARDWOLD_OPTIMIZED' -and -not $haveSilverAardwoldOptimized) {
-    Say 'This package has no CC_SILVER_AARDWOLD_OPTIMIZED; games start with CC_SILVER_AARDWOLD.'; $Model = 'CC_SILVER_AARDWOLD'
+    Fail 'This package has no CC_SILVER_AARDWOLD_OPTIMIZED.'
 }
 # CC_SMALL_FP8_OPTIMIZED's weights are not in the package: made here from CC_SMALL_FP8's model and the package's
 # difference file (each changed entry XOR CC_SMALL_FP8's, so it holds none of NVIDIA's weights), installed only when
@@ -773,41 +891,38 @@ function New-DeltaWeights([string]$basePack, [string]$delta, [string]$out) {
 $smallFp8OptFrom = $null
 if ($haveSmallFp8Optimized -and $haveSmallFp8) {
     Say 'Making CC_SMALL_FP8_OPTIMIZED''s weights ...'
-    $smallFp8OptSha = ((Get-Content -LiteralPath (Join-Path $here 'CC_SMALL_FP8_OPTIMIZED\CC_SMALL_FP8_OPTIMIZED.bin.sha256') -Raw).Trim() -split '\s+')[0]
+    $smallFp8OptSha = ((Get-Content -LiteralPath (Join-Path $smallData 'CC_SMALL_FP8_OPTIMIZED.bin.sha256') -Raw).Trim() -split '\s+')[0]
     $smallFp8OptFrom = Join-Path ([System.IO.Path]::GetTempPath()) ("dlssnr-amd-CC_SMALL_FP8_OPTIMIZED-$([guid]::NewGuid().ToString('N')).bin")
     try {
-        New-DeltaWeights $smallFp8From (Join-Path $here 'CC_SMALL_FP8_OPTIMIZED\CC_SMALL_FP8_OPTIMIZED.delta') $smallFp8OptFrom
+        New-DeltaWeights $smallFp8From (Join-Path $smallData 'CC_SMALL_FP8_OPTIMIZED.delta') $smallFp8OptFrom
         if ((Get-FileHash -LiteralPath $smallFp8OptFrom -Algorithm SHA256).Hash -ne $smallFp8OptSha) { throw 'the weights have the wrong checksum (model or package incomplete?)' }
     } catch {
         Remove-Item -LiteralPath $smallFp8OptFrom -Force -ErrorAction SilentlyContinue
         $smallFp8OptFrom = $null
-        Say "Note: CC_SMALL_FP8_OPTIMIZED's weights could not be made ($($_.Exception.Message)); it is not available in game. The other networks are installed as usual."
+        Fail "CC_SMALL_FP8_OPTIMIZED's weights could not be made ($($_.Exception.Message))."
     }
 }
-if (-not $smallFp8OptFrom -and $Model -eq 'CC_SMALL_FP8_OPTIMIZED') { Say 'Games start with CC_SMALL_FP8 instead.'; $Model = 'CC_SMALL_FP8' }
+if (-not $smallFp8OptFrom -and $Model -eq 'CC_SMALL_FP8_OPTIMIZED') { Fail 'CC_SMALL_FP8_OPTIMIZED weights are missing.' }
 # CC_SILVER_AARDWOLD_OPTIMIZED's weights the same way, from CC_SILVER_AARDWOLD's model and the package's difference file.
 $silverOptFrom = $null
 if ($haveSilverAardwoldOptimized) {
     Say 'Making CC_SILVER_AARDWOLD_OPTIMIZED''s weights ...'
-    $silverOptSha = ((Get-Content -LiteralPath (Join-Path $here 'CC_SILVER_AARDWOLD_OPTIMIZED\CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256') -Raw).Trim() -split '\s+')[0]
+    $silverOptSha = ((Get-Content -LiteralPath (Join-Path $silverData 'CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256') -Raw).Trim() -split '\s+')[0]
     $silverOptFrom = Join-Path ([System.IO.Path]::GetTempPath()) ("dlssnr-amd-CC_SILVER_AARDWOLD_OPTIMIZED-$([guid]::NewGuid().ToString('N')).bin")
     try {
-        New-DeltaWeights $modelFrom (Join-Path $here 'CC_SILVER_AARDWOLD_OPTIMIZED\CC_SILVER_AARDWOLD_OPTIMIZED.delta') $silverOptFrom
+        New-DeltaWeights $modelFrom (Join-Path $silverData 'CC_SILVER_AARDWOLD_OPTIMIZED.delta') $silverOptFrom
         if ((Get-FileHash -LiteralPath $silverOptFrom -Algorithm SHA256).Hash -ne $silverOptSha) { throw 'the weights have the wrong checksum (model or package incomplete?)' }
     } catch {
         Remove-Item -LiteralPath $silverOptFrom -Force -ErrorAction SilentlyContinue
         $silverOptFrom = $null
-        Say "Note: CC_SILVER_AARDWOLD_OPTIMIZED's weights could not be made ($($_.Exception.Message)); it is not available in game. The other networks are installed as usual."
+        if ($smallFp8OptFrom) { Remove-Item -LiteralPath $smallFp8OptFrom -Force -ErrorAction SilentlyContinue }
+        Fail "CC_SILVER_AARDWOLD_OPTIMIZED ($Gpu) failed. $($_.Exception.Message)"
     }
 }
-if (-not $silverOptFrom -and $Model -eq 'CC_SILVER_AARDWOLD_OPTIMIZED') { Say 'Games start with CC_SILVER_AARDWOLD.'; $Model = 'CC_SILVER_AARDWOLD' }
-# Its int4 layers' weights: made from CC_SILVER_AARDWOLD_OPTIMIZED's weights (just made) with the package's data, checked
-# against the tested result. One file for its three levels with int4 layers (Balanced, Performance, Ultra Performance),
-# made with Ultra Performance's tables (dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED-ultra), which cover the others'. If that fails, it runs at Quality
-# (the other levels greyed out in game, with the reason).
+# Only RDNA 3 and 3.5 use the original four levels and their INT4 tables.
 $silverInt4From = $null
 $silverInt4Data = Join-Path $here 'dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED-ultra'
-if ($haveInt4 -and $silverOptFrom) {
+if ($rdna3 -and $haveInt4 -and $silverOptFrom) {
     $generator = Join-Path $here 'model-tools\dlssnr-int4-weights.exe'
     $hashFile = Join-Path $here 'model-tools\CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin.sha256'
     if (-not (Test-Path -LiteralPath $generator) -or -not (Test-Path -LiteralPath $hashFile)) {
@@ -821,10 +936,12 @@ if ($haveInt4 -and $silverOptFrom) {
         (Get-FileHash -LiteralPath $silverInt4From -Algorithm SHA256).Hash -ne $int4Sha) {
         Remove-Item -LiteralPath $silverInt4From -Force -ErrorAction SilentlyContinue
         $silverInt4From = $null
-        Say 'Note: making or checking the int4 layers'' weights failed; CC_SILVER_AARDWOLD_OPTIMIZED runs at Quality only.'
+        Remove-Item -LiteralPath $silverOptFrom -Force -ErrorAction SilentlyContinue
+        if ($smallFp8OptFrom) { Remove-Item -LiteralPath $smallFp8OptFrom -Force -ErrorAction SilentlyContinue }
+        Fail 'CC_SILVER_AARDWOLD_OPTIMIZED INT4 weights failed verification.'
     }
 }
-# CC_SMALL_FP8_OPTIMIZED's int4 layers (Ultra Performance, RDNA4): made from its weights (just made) and the package's
+# CC_SMALL_FP8_OPTIMIZED's int4 layers (Ultra Performance, RDNA 3 / 3.5): made from its weights (just made) and the package's
 # tables (dlssnr-amd\CC_SMALL_FP8_OPTIMIZED-ultra), checked against the tested result; and the 1440p-class frames' own
 # (CC_SMALL_FP8_OPTIMIZED-ultra\vit-sink).
 # If that fails, its Ultra Performance is greyed out in game (with the reason) and Performance runs; without the second
@@ -832,7 +949,7 @@ if ($haveInt4 -and $silverOptFrom) {
 $smallFp8Int4From = $null
 $smallFp8Int4SinkFrom = $null
 $smallFp8Int4Data = Join-Path $here 'dlssnr-amd\CC_SMALL_FP8_OPTIMIZED-ultra'
-if ($haveInt4 -and $smallFp8OptFrom -and (Test-Path -LiteralPath $smallFp8Int4Data -PathType Container)) {
+if ($rdna3 -and $haveInt4 -and $smallFp8OptFrom -and (Test-Path -LiteralPath $smallFp8Int4Data -PathType Container)) {
     $generator = Join-Path $here 'model-tools\dlssnr-int4-weights.exe'
     $hashFile = Join-Path $here 'model-tools\CC_SMALL_FP8_OPTIMIZED_INT4.bin.sha256'
     $sinkHashFile = Join-Path $here 'model-tools\CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin.sha256'
@@ -847,7 +964,7 @@ if ($haveInt4 -and $smallFp8OptFrom -and (Test-Path -LiteralPath $smallFp8Int4Da
         (Get-FileHash -LiteralPath $smallFp8Int4From -Algorithm SHA256).Hash -ne $smallFp8Int4Sha) {
         Remove-Item -LiteralPath $smallFp8Int4From -Force -ErrorAction SilentlyContinue
         $smallFp8Int4From = $null
-        Say 'Note: making or checking the int4 layers'' weights failed; CC_SMALL_FP8_OPTIMIZED runs at Performance for Ultra Performance.'
+        Fail 'Could not generate or verify CC_SMALL_FP8_OPTIMIZED_INT4.bin.'
     } else {
         $sinkSha = ((Get-Content -LiteralPath $sinkHashFile -Raw).Trim() -split '\s+')[0]
         $smallFp8Int4SinkFrom = Join-Path ([System.IO.Path]::GetTempPath()) ("dlssnr-amd-CC_SMALL_FP8_OPTIMIZED_INT4_SINK-$([guid]::NewGuid().ToString('N')).bin")
@@ -856,7 +973,7 @@ if ($haveInt4 -and $smallFp8OptFrom -and (Test-Path -LiteralPath $smallFp8Int4Da
             (Get-FileHash -LiteralPath $smallFp8Int4SinkFrom -Algorithm SHA256).Hash -ne $sinkSha) {
             Remove-Item -LiteralPath $smallFp8Int4SinkFrom -Force -ErrorAction SilentlyContinue
             $smallFp8Int4SinkFrom = $null
-            Say 'Note: making or checking the int4 layers'' weights for 1440p-class resolutions failed; CC_SMALL_FP8_OPTIMIZED runs at Performance there for Ultra Performance.'
+            Fail 'Could not generate or verify CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin.'
         }
     }
 }
@@ -902,7 +1019,29 @@ if ((Test-Path -LiteralPath $backup) -and @(Get-ChildItem -LiteralPath $backup -
 }
 
 Set-Content -LiteralPath $manifest -Value "F $ManifestName" -Encoding UTF8
-Put-Tree (Join-Path $here 'dlssnr-amd') 'dlssnr-amd'
+# Install the optimized networks for the selected GPU family, including on reinstall.
+$root = Join-Path $game 'dlssnr-amd'
+Save-Existing 'dlssnr-amd'
+New-Item -ItemType Directory -Path $root -Force | Out-Null
+Record 'D dlssnr-amd'
+foreach ($item in Get-ChildItem -LiteralPath (Join-Path $here 'dlssnr-amd') -Force) {
+    if ($rdna3 -and $item.Name -in 'CC_SMALL_FP8_OPTIMIZED','CC_SILVER_AARDWOLD_OPTIMIZED') { continue }
+    if (-not $rdna3 -and $item.Name -match '^CC_(SMALL_FP8|SILVER_AARDWOLD)_OPTIMIZED-') { continue }
+    if ($item.Name -match '^CC_(SMALL_FP8|SILVER_AARDWOLD)_OPTIMIZED.*\.bin$') { continue }
+    Copy-Item -LiteralPath $item.FullName -Destination $root -Recurse -Force
+}
+# Only the newly copied package tree is touched. Save-Existing moved the game's
+# previous directory aside before the copy.
+if (-not $rdna3) {
+    $old = Join-Path $root 'aco\rdna3'
+    foreach ($name in 'CC_SMALL_FP8_OPTIMIZED','CC_SMALL_FP8_OPTIMIZED-performance','CC_SMALL_FP8_OPTIMIZED-ultra',
+                      'CC_SILVER_AARDWOLD_OPTIMIZED','CC_SILVER_AARDWOLD_OPTIMIZED-balanced',
+                      'CC_SILVER_AARDWOLD_OPTIMIZED-performance','CC_SILVER_AARDWOLD_OPTIMIZED-ultra') {
+        $path = Join-Path $old $name
+        if (Test-Path -LiteralPath $path -PathType Container) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+}
+Get-ChildItem -LiteralPath $root -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
 if ($modelFrom -ne $modelPath) { Copy-Item -LiteralPath $modelFrom -Destination (Join-Path $game 'dlssnr-amd\CC_SILVER_AARDWOLD.bin') -Force }
 if ($haveSmallFp8 -and $smallFp8From -ne $smallFp8Path) { Copy-Item -LiteralPath $smallFp8From -Destination (Join-Path $game 'dlssnr-amd\CC_SMALL_FP8.bin') -Force }
 if ($silverInt4From) {
@@ -910,7 +1049,7 @@ if ($silverInt4From) {
     finally { Remove-Item -LiteralPath $silverInt4From -Force -ErrorAction SilentlyContinue }
 }
 if ($smallFp8OptFrom) {
-    try { Put-File $smallFp8OptFrom 'dlssnr-amd\CC_SMALL_FP8_OPTIMIZED.bin' }
+    try { Put-File $smallFp8OptFrom $smallPack }
     finally { Remove-Item -LiteralPath $smallFp8OptFrom -Force -ErrorAction SilentlyContinue }
 }
 if ($smallFp8Int4From) {
@@ -922,7 +1061,7 @@ if ($smallFp8Int4SinkFrom) {
     finally { Remove-Item -LiteralPath $smallFp8Int4SinkFrom -Force -ErrorAction SilentlyContinue }
 }
 if ($silverOptFrom) {
-    try { Put-File $silverOptFrom 'dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED.bin' }
+    try { Put-File $silverOptFrom $silverPack }
     finally { Remove-Item -LiteralPath $silverOptFrom -Force -ErrorAction SilentlyContinue }
 }
 $exeName = [System.IO.Path]::GetFileNameWithoutExtension($exe)
@@ -955,13 +1094,13 @@ function Put-ReShade([bool]$asLayer) {
 }
 
 if ($Route -eq 'optiscaler') {
-    # OptiScaler as released (its files unmodified): OptiScaler.dll as dxgi.dll, its ini, its OptiScaler\ folder; its
+    # OptiScaler as released (its files unmodified): the selected DLL name, its ini, its OptiScaler\ folder; its
     # licences go into that folder (a Licenses folder of the game's own is not touched). Our NR plugin into
     # OptiScaler\plugins; NR Control's probe into dlssnr-amd\. The game keeps the system's own D3D11 / D3D12: NR runs
     # on a Vulkan device of its own and shares the frame with it. OptiScaler\ file by file: other plugins in
     # OptiScaler\plugins (OpenRR's openrr-amd.asi) stay where they are, before and after our install and on uninstall.
     $rel = Join-Path $here 'optiscaler\release'
-    Put-File (Join-Path $rel 'OptiScaler.dll') 'dxgi.dll'
+    Put-File (Join-Path $rel 'OptiScaler.dll') $OptiScalerDll
     Put-File (Join-Path $rel 'OptiScaler.ini') 'OptiScaler.ini'
     Put-Files (Join-Path $rel 'OptiScaler') 'OptiScaler'
     Put-Dir 'OptiScaler\Licenses'
@@ -1043,6 +1182,13 @@ $iniDst = Join-Path $game 'dlssnr-amd.ini'
 # The RenoDX style ([RenoDX] Enabled = 1 on the ReShade routes; the OptiScaler route has a file of its own), the
 # network a game starts with ([Network] Model).
 $lines = [System.IO.File]::ReadAllLines((Join-Path $here $iniSrc), [System.Text.Encoding]::UTF8)
+if (-not $rdna3) {
+    $skip = $false
+    $lines = @(foreach ($line in $lines) {
+        if ($line -match '^\[([^\]]+)\]') { $skip = $Matches[1] -in 'CC_SMALL_FP8_OPTIMIZED','CC_SILVER_AARDWOLD_OPTIMIZED' }
+        if (-not $skip) { $line }
+    })
+}
 $section = ''; $done = @{}
 for ($i = 0; $i -lt $lines.Count; $i++) {
     if ($lines[$i] -match '^\[([^\]]+)\]') { $section = $Matches[1]; continue }
@@ -1070,7 +1216,7 @@ if (-not $Elevated) { Set-NrDocumentsIni $iniDst }
 Say ''
 $style = if ($RenoDX -eq 'on') { 'RenoDX style' } else { 'wilsjo2 style' }
 Say "Installed the $Route route into: $game ($style)"
-Say "Networks installed: $(if ($haveSmallFp8) { 'CC_SMALL_FP8, ' })$(if ($smallFp8OptFrom) { 'CC_SMALL_FP8_OPTIMIZED' + $(if (-not $smallFp8Int4From) { ' (without its int4 layers)' }) + ', ' })CC_SILVER_AARDWOLD$(if ($silverOptFrom) { ', CC_SILVER_AARDWOLD_OPTIMIZED' + $(if (-not $silverInt4From) { ' (without its int4 layers)' }) }); games start with $Model."
+Say "Networks installed: $(if ($haveSmallFp8) { 'CC_SMALL_FP8, ' })$(if ($smallFp8OptFrom) { 'CC_SMALL_FP8_OPTIMIZED' + $(if ($rdna3 -and -not $smallFp8Int4From) { ' (without its int4 layers)' }) + ', ' })CC_SILVER_AARDWOLD$(if ($silverOptFrom) { ', CC_SILVER_AARDWOLD_OPTIMIZED' + $(if ($rdna3 -and -not $silverInt4From) { ' (without its int4 layers)' }) }); games start with $Model."
 Say "Switch the network in game at any time: the drop-down in $(if ($Route -eq 'optiscaler') { 'NR Control (End)' } else { 'ReShade''s Add-ons page' }), or Ctrl+F11 to cycle; settings: [Network] in dlssnr-amd.ini."
 Say 'The network runs as machine code made in advance by the ACO compiler (ACO Mode). When your driver cannot take it,'
 Say "$(if ($Route -eq 'optiscaler') { 'NR Control' } else { 'ReShade''s Add-ons page' }) and dlssnr-amd.log say why; RDNA4 then runs the network compiled by the AMD driver"

@@ -3,6 +3,7 @@
 #
 #   bash install.sh <folder with the game's exe> [route] [--model <network>] [--renodx | --no-renodx | --wilsjo2]
 #                   [--dll <nvngx_dlssnr.dll or .zip>] [--lumenite [<LumeniteFX zip>] | --no-lumenite]
+#                   [--optiscaler-dll <filename>]
 #
 # Unreal Engine games: the folder is <project>/Binaries/Win64 (the *-Shipping.exe), not the top folder with the launcher exe.
 #
@@ -21,23 +22,19 @@
 # package's dlssnr-amd/, so later installs from this package (into other games too) need no --dll.
 # The 310.9.16 DLL holds two models, CC_SMALL_FP8 and CC_SILVER_AARDWOLD; the 310.8.0 DLL only CC_SILVER_AARDWOLD.
 #
-# All four networks are installed and can be switched in game at any time (the drop-down in NR Control or on
-# ReShade's Add-ons page, or Ctrl+F11 to cycle). The choice below only sets the one a game starts with ([Network] Model):
+# Choose the starting network with --model. Switch between available networks in NR Control,
+# on ReShade's Add-ons page or with Ctrl+F11.
 # --model CC_SMALL_FP8                  the default network of 310.9.16 (default)
 # --model CC_SMALL_FP8_OPTIMIZED        this project's network: CC_SMALL_FP8 made faster; its weights are made
-#                                       from CC_SMALL_FP8's model at install. Optimized layers: Quality (default) /
-#                                       Performance / Ultra Performance ([CC_SMALL_FP8_OPTIMIZED] Layers in
-#                                       dlssnr-amd.ini; a switch in game)
+#                                       from CC_SMALL_FP8's model at install.
 # --model CC_SILVER_AARDWOLD            the network of 310.8.0
 # --model CC_SILVER_AARDWOLD_OPTIMIZED  this project's faster CC_SILVER_AARDWOLD; its weights are made from
-#                                       CC_SILVER_AARDWOLD's model at install. Optimized layers: Quality / Balanced /
-#                                       Performance / Ultra Performance (default) ([CC_SILVER_AARDWOLD_OPTIMIZED] Layers
-#                                       in dlssnr-amd.ini; a switch in game)
-# Without it, the installer asks once; Enter = CC_SMALL_FP8 (not asked when not run in a terminal: CC_SMALL_FP8).
-# On the ReShade routes its int4 layers need a Vulkan layer in the launch options: the installer prints that line.
+#                                       CC_SILVER_AARDWOLD's model at install.
+# Without --model, Enter or a non-interactive install selects CC_SMALL_FP8 if present, otherwise CC_SILVER_AARDWOLD.
 #
 # The processing of the picture before and after NR (the NR network itself is the same):
 # OptiScaler route:
+#   --optiscaler-dll  dxgi.dll (default), winmm.dll, version.dll, dbghelp.dll, d3d12.dll, wininet.dll or winhttp.dll
 #   --renodx     the RenoDX style (default): processed the way RenoDX's DLSS5 add-on does it.
 #   --wilsjo2    the wilsjo2 style: the original processing of OptiScaler-NR (wilsjo2), ported. --no-renodx means the same.
 #   With neither, the installer asks once after the network; Enter = the RenoDX style (not asked when not run in a terminal: RenoDX).
@@ -71,7 +68,7 @@ sha_ok() { [[ -f "$1" && "$(sha256sum -- "$1" | cut -d' ' -f1)" == "$2" ]]; }
 model_ok() { sha_ok "$1" "$model_sha256"; }
 small_fp8_ok() { sha_ok "$1" "$small_fp8_sha256"; }
 
-game="" route="" dll=""
+game="" route="" dll="" optiscaler_dll=""
 lumenite="" lumenite_zip=""
 # the LumeniteFX commit this package was tested with (downloaded by --lumenite without a zip)
 lumenite_commit=f80e98d716ad72e12af6f7baa727bcfeb4be5094
@@ -80,6 +77,7 @@ renodx=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dll) dll=${2:?--dll needs a file path}; shift 2;;
+        --optiscaler-dll) optiscaler_dll=${2:?--optiscaler-dll needs a filename}; shift 2;;
         --model) model=${2:?--model needs a network name}; shift 2
             case "$model" in CC_SMALL_FP8|CC_SMALL_FP8_OPTIMIZED|CC_SILVER_AARDWOLD|CC_SILVER_AARDWOLD_OPTIMIZED) ;;
                 *) echo "--model takes CC_SMALL_FP8, CC_SMALL_FP8_OPTIMIZED, CC_SILVER_AARDWOLD or CC_SILVER_AARDWOLD_OPTIMIZED" >&2
@@ -268,6 +266,9 @@ collect_logs() {
     rm -rf -- "$tmp"
 }
 
+if [[ -n "$optiscaler_dll" && "$route" != optiscaler ]]; then
+    echo "--optiscaler-dll requires the optiscaler route." >&2; exit 1
+fi
 case "$route" in
     remove) remove_installed; exit 0;;
     logs) collect_logs; exit 0;;
@@ -295,6 +296,32 @@ if [[ -d "$backup" ]]; then
 fi
 if [[ "$kind" == optiscaler && ! -d "$here/optiscaler" ]]; then
     echo "The OptiScaler route is only in the 64-bit package." >&2; exit 1
+fi
+if [[ "$kind" == optiscaler ]]; then
+    names=(dxgi.dll winmm.dll version.dll dbghelp.dll d3d12.dll wininet.dll winhttp.dll)
+    if [[ -n "$optiscaler_dll" ]]; then
+        optiscaler_dll=${optiscaler_dll,,}
+        valid=0
+        for name in "${names[@]}"; do
+            if [[ "$optiscaler_dll" == "$name" ]]; then valid=1; break; fi
+        done
+        if (( !valid )); then
+            echo "--optiscaler-dll takes one of ${names[*]}" >&2; exit 1
+        fi
+    else
+        pick=1
+        if [[ -t 0 ]]; then
+            echo
+            echo "Choose a filename for OptiScaler"
+            for i in "${!names[@]}"; do echo "  $((i+1))) ${names[i]}"; done
+            while true; do
+                read -r -p "Which one? [1-7, Enter = 1] " pick || exit 1
+                [[ "${pick:-1}" =~ ^[1-7]$ ]] && break
+                echo "Invalid choice." >&2
+            done
+        fi
+        optiscaler_dll=${names[${pick:-1}-1]}
+    fi
 fi
 model_src="" small_fp8_src=""
 # the extracted model is kept in the package; when it cannot be (package folder not writable?) this install goes on and the next one needs --dll again
@@ -333,15 +360,14 @@ if [[ -z "$small_fp8_src" ]] && ! small_fp8_ok "$pkg_small_fp8"; then
     echo "Note: the package has no model for CC_SMALL_FP8 (CC_SMALL_FP8.bin, in the 310.9.16 nvngx_dlssnr.dll); it is greyed out in game."
     echo "To add it, install again with --dll pointing at the 310.9.16 nvngx_dlssnr.dll or its zip."
 fi
-int4=0; [[ -x "$here/int4/dlssnr-int4-weights" ]] && int4=1   # both the x86_64 and the i686 package have it
 small_fp8_optimized=0; [[ -f "$here/CC_SMALL_FP8_OPTIMIZED/CC_SMALL_FP8_OPTIMIZED.delta" ]] && small_fp8_optimized=1
 silver_aardwold_optimized=0; [[ -f "$here/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta" ]] && silver_aardwold_optimized=1
-# the network a game starts with: all four are installed, this only sets [Network] Model in dlssnr-amd.ini
+# The starting network sets [Network] Model in dlssnr-amd.ini.
 if [[ -z "$model" ]]; then
     model=CC_SMALL_FP8; [[ $have_small_fp8 == 0 ]] && model=CC_SILVER_AARDWOLD
     if [[ -t 0 ]]; then
         echo
-        echo "All four networks are installed and can be switched in game at any time (the drop-down in NR Control or on ReShade's Add-ons page, or Ctrl+F11 to cycle)."
+        echo "You can switch between the available networks in game using NR Control, ReShade's Add-ons page or Ctrl+F11."
         echo "Choose only the one a game starts with:"
         if [[ $have_small_fp8 == 1 ]]; then
             echo "  1) CC_SMALL_FP8                    the default network of 310.9.16 (default)"
@@ -372,10 +398,10 @@ if [[ -z "$model" ]]; then
     fi
 fi
 if [[ ($model == CC_SMALL_FP8 || $model == CC_SMALL_FP8_OPTIMIZED) && $have_small_fp8 == 0 ]]; then
-    echo "$model is not available (no CC_SMALL_FP8 model); the game starts with CC_SILVER_AARDWOLD."; model=CC_SILVER_AARDWOLD
+    echo "$model requires CC_SMALL_FP8.bin." >&2; exit 1
 fi
 if [[ $model == CC_SILVER_AARDWOLD_OPTIMIZED && $silver_aardwold_optimized == 0 ]]; then
-    echo "This package has no CC_SILVER_AARDWOLD_OPTIMIZED; games start with CC_SILVER_AARDWOLD."; model=CC_SILVER_AARDWOLD
+    echo "This package has no CC_SILVER_AARDWOLD_OPTIMIZED." >&2; exit 1
 fi
 if [[ -z "$renodx" && "$kind" == optiscaler ]]; then
     renodx=1
@@ -453,42 +479,19 @@ fi
 silver_opt_weights=0
 if [[ $silver_aardwold_optimized == 1 ]]; then
     # CC_SILVER_AARDWOLD_OPTIMIZED's weights are not in the package: made here from CC_SILVER_AARDWOLD's model and the
-    # package's difference file, installed only when their SHA-256 matches. When that fails the other networks are
-    # installed as usual and it is greyed out in game (with the reason).
+    # Check the difference against the expected pack before replacing an existing installation.
     echo "Making CC_SILVER_AARDWOLD_OPTIMIZED's weights ..."
     silver_opt_tmp=$(mktemp -d)
     trap 'rm -rf -- "$silver_opt_tmp"; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
     if ! python3 "$here/CC_SILVER_AARDWOLD_OPTIMIZED/delta_weights.py" apply "${model_src:-$pkg_model}" \
             "$here/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta" "$silver_opt_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" > "$silver_opt_tmp/log.txt" 2>&1; then
         cat "$silver_opt_tmp/log.txt" >&2
-        echo "Note: CC_SILVER_AARDWOLD_OPTIMIZED's weights could not be made; it is not available in game. The other networks are installed as usual." >&2
+        exit 1
     elif [[ "$(sha256sum -- "$silver_opt_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" | cut -d' ' -f1)" != \
             "$(cut -d' ' -f1 "$here/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256")" ]]; then
-        echo "Note: CC_SILVER_AARDWOLD_OPTIMIZED's weights have the wrong checksum (model or package incomplete?); it is not available in game. The other networks are installed as usual." >&2
+        echo "CC_SILVER_AARDWOLD_OPTIMIZED checksum mismatch." >&2; exit 1
     else
         silver_opt_weights=1
-    fi
-fi
-if [[ $silver_opt_weights == 0 && $model == CC_SILVER_AARDWOLD_OPTIMIZED ]]; then
-    echo "Games start with CC_SILVER_AARDWOLD."; model=CC_SILVER_AARDWOLD
-fi
-silver_int4_weights=0
-if [[ $int4 == 1 && $silver_opt_weights == 1 ]]; then
-    # its int4 layers' weights are not in the package either: made here from CC_SILVER_AARDWOLD_OPTIMIZED's weights (just
-    # made) and the package's restore tables, and installed only if their SHA-256 matches. One file for its three levels
-    # with int4 layers (Balanced, Performance, Ultra Performance): made with Ultra Performance's tables, which cover the
-    # others'. If that fails, it runs at Quality (the other levels are greyed out in game, with the reason).
-    echo "Making the weights of CC_SILVER_AARDWOLD_OPTIMIZED's int4 layers ..."
-    silver_int4_tmp=$(mktemp -d)
-    trap 'rm -rf -- "$silver_int4_tmp" "$silver_opt_tmp"; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
-    if ! "$here/int4/dlssnr-int4-weights" --network CC_SILVER_AARDWOLD_OPTIMIZED "$silver_opt_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" "$here/int4/dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED-ultra" "$silver_int4_tmp/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin" \
-            > "$silver_int4_tmp/log.txt" 2>&1; then
-        cat "$silver_int4_tmp/log.txt" >&2
-        echo "Note: making the int4 layers' weights failed; CC_SILVER_AARDWOLD_OPTIMIZED runs at Quality only." >&2
-    elif [[ "$(sha256sum -- "$silver_int4_tmp/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin" | cut -d' ' -f1)" != "$(cut -d' ' -f1 "$here/int4/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin.sha256")" ]]; then
-        echo "Note: the int4 layers' weights have the wrong checksum (model or package incomplete?); CC_SILVER_AARDWOLD_OPTIMIZED runs at Quality only." >&2
-    else
-        silver_int4_weights=1
     fi
 fi
 small_fp8_opt_weights=0
@@ -497,49 +500,20 @@ if [[ $small_fp8_optimized == 1 && $have_small_fp8 == 1 ]]; then
     # installed only when their SHA-256 matches. When that fails the other networks are installed as usual and it is greyed out in game (with the reason).
     echo "Making CC_SMALL_FP8_OPTIMIZED's weights ..."
     small_fp8_opt_tmp=$(mktemp -d)
-    trap 'rm -rf -- "$small_fp8_opt_tmp" ${silver_int4_tmp:+"$silver_int4_tmp"} ${silver_opt_tmp:+"$silver_opt_tmp"}; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
+    trap 'rm -rf -- "$small_fp8_opt_tmp" ${silver_opt_tmp:+"$silver_opt_tmp"}; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
     if ! python3 "$here/CC_SMALL_FP8_OPTIMIZED/delta_weights.py" apply "${small_fp8_src:-$pkg_small_fp8}" \
             "$here/CC_SMALL_FP8_OPTIMIZED/CC_SMALL_FP8_OPTIMIZED.delta" "$small_fp8_opt_tmp/CC_SMALL_FP8_OPTIMIZED.bin" > "$small_fp8_opt_tmp/log.txt" 2>&1; then
         cat "$small_fp8_opt_tmp/log.txt" >&2
-        echo "Note: CC_SMALL_FP8_OPTIMIZED's weights could not be made; it is not available in game. The other networks are installed as usual." >&2
+        exit 1
     elif [[ "$(sha256sum -- "$small_fp8_opt_tmp/CC_SMALL_FP8_OPTIMIZED.bin" | cut -d' ' -f1)" != \
             "$(cut -d' ' -f1 "$here/CC_SMALL_FP8_OPTIMIZED/CC_SMALL_FP8_OPTIMIZED.bin.sha256")" ]]; then
-        echo "Note: CC_SMALL_FP8_OPTIMIZED's weights have the wrong checksum (model or package incomplete?); it is not available in game. The other networks are installed as usual." >&2
+        echo "CC_SMALL_FP8_OPTIMIZED checksum mismatch." >&2; exit 1
     else
         small_fp8_opt_weights=1
     fi
 fi
-small_fp8_int4_weights=0
-if [[ $int4 == 1 && $small_fp8_opt_weights == 1 ]]; then
-    # its int4 layers' weights (Ultra Performance) are not in the package either: made here from CC_SMALL_FP8_OPTIMIZED's
-    # weights (just made) and the package's restore tables, installed only if their SHA-256 matches. If that fails, its
-    # Ultra Performance is greyed out in game (with the reason) and Performance runs.
-    echo "Making the weights of CC_SMALL_FP8_OPTIMIZED's int4 layers ..."
-    small_fp8_int4_tmp=$(mktemp -d)
-    trap 'rm -rf -- "$small_fp8_int4_tmp" "$small_fp8_opt_tmp" ${silver_int4_tmp:+"$silver_int4_tmp"} ${silver_opt_tmp:+"$silver_opt_tmp"}; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
-    if ! "$here/int4/dlssnr-int4-weights" --network CC_SMALL_FP8_OPTIMIZED "$small_fp8_opt_tmp/CC_SMALL_FP8_OPTIMIZED.bin" "$here/int4/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra" \
-            "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4.bin" > "$small_fp8_int4_tmp/log.txt" 2>&1; then
-        cat "$small_fp8_int4_tmp/log.txt" >&2
-        echo "Note: making the int4 layers' weights failed; CC_SMALL_FP8_OPTIMIZED runs at Performance for Ultra Performance." >&2
-    elif [[ "$(sha256sum -- "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4.bin" | cut -d' ' -f1)" != "$(cut -d' ' -f1 "$here/int4/CC_SMALL_FP8_OPTIMIZED_INT4.bin.sha256")" ]]; then
-        echo "Note: the int4 layers' weights have the wrong checksum (model or package incomplete?); CC_SMALL_FP8_OPTIMIZED runs at Performance for Ultra Performance." >&2
-    else
-        small_fp8_int4_weights=1
-        # the 1440p-class frames' own (CC_SMALL_FP8_OPTIMIZED-ultra/vit-sink): without them Ultra Performance runs as
-        # Performance there
-        if ! "$here/int4/dlssnr-int4-weights" --network CC_SMALL_FP8_OPTIMIZED --sink "$small_fp8_opt_tmp/CC_SMALL_FP8_OPTIMIZED.bin" "$here/int4/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra" \
-                "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin" > "$small_fp8_int4_tmp/log-sink.txt" 2>&1; then
-            cat "$small_fp8_int4_tmp/log-sink.txt" >&2
-            echo "Note: making the int4 layers' weights for 1440p-class resolutions failed; CC_SMALL_FP8_OPTIMIZED runs at Performance there for Ultra Performance." >&2
-            rm -f -- "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin"
-        elif [[ "$(sha256sum -- "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin" | cut -d' ' -f1)" != "$(cut -d' ' -f1 "$here/int4/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin.sha256")" ]]; then
-            echo "Note: the int4 layers' weights for 1440p-class resolutions have the wrong checksum (model or package incomplete?); CC_SMALL_FP8_OPTIMIZED runs at Performance there for Ultra Performance." >&2
-            rm -f -- "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin"
-        fi
-    fi
-fi
 if [[ $small_fp8_opt_weights == 0 && $model == CC_SMALL_FP8_OPTIMIZED ]]; then
-    echo "The game starts with CC_SMALL_FP8 instead."; model=CC_SMALL_FP8
+    echo "CC_SMALL_FP8_OPTIMIZED weights are missing." >&2; exit 1
 fi
 if [[ -f "$manifest" ]]; then
     echo "Found a previous installation, removing it first."
@@ -565,13 +539,13 @@ put_tree "$here/dlssnr-amd" dlssnr-amd
 
 case "$kind" in
     optiscaler)
-        # OptiScaler as released (its files unmodified): OptiScaler.dll as dxgi.dll, its ini, its OptiScaler\ folder;
+        # OptiScaler as released (its files unmodified): the selected DLL name, its ini, its OptiScaler\ folder;
         # its licences go into that folder (a Licenses folder of the game's own is not touched); its setup scripts are
         # not needed. Our NR plugin into OptiScaler\plugins; NR Control's probe into dlssnr-amd\ (the wilsjo2 shaders are in it).
         # OptiScaler\ file by file: other plugins in OptiScaler\plugins (OpenRR's openrr-amd.asi) stay where they are,
         # before and after our install and on uninstall.
         rel=$here/optiscaler/release
-        put_file "$rel/OptiScaler.dll" dxgi.dll
+        put_file "$rel/OptiScaler.dll" "$optiscaler_dll"
         put_file "$rel/OptiScaler.ini" OptiScaler.ini
         put_files "$rel/OptiScaler" OptiScaler
         put_dir OptiScaler/Licenses
@@ -591,7 +565,7 @@ case "$kind" in
         fi
         python3 "$here/optiscaler/patch_ini.py" "$game"
         record_logs OptiScaler.log dlssnr-amd.log dlssnr-amd.ini
-        overrides="dxgi=n,b"
+        overrides="${optiscaler_dll%.dll}=n,b"
         ;;
     reshade)
         for f in "$here"/reshade/*; do
@@ -623,26 +597,6 @@ if [[ $lumenite == 1 ]]; then
         grep -q '^Techniques=Lumenite_Kernel@lumenite_Kernel.fx,DLSS5_Feed@DLSS5_Feed.fx' "$preset" ||
         { echo "ReShadePreset.ini could not be switched to LumeniteFX ($preset)." >&2; exit 1; }
 fi
-if [[ $int4 == 1 ]]; then
-    # the programs that run all four networks (the int4 layers built in) replace the ReShade route's files of the same name just installed (the OptiScaler route's NR plugin runs all four as it is);
-    # dlssnr-amd/int4/layer (the Vulkan layer) and each level with int4 layers (CC_SILVER_AARDWOLD_OPTIMIZED-balanced, -performance, -ultra, CC_SMALL_FP8_OPTIMIZED-ultra): network, quantisers, settings (the recovery tables *.fix.bin, *.mu.bin stay in the package); the weights made go into dlssnr-amd/
-    if [[ "$kind" != optiscaler ]]; then
-        for f in "$here/int4/reshade"/*; do
-            name=$(basename -- "$f")
-            [[ -e "$game/$name" ]] && cp -- "$f" "$game/$name"
-        done
-    fi
-    for lv in int4 CC_SILVER_AARDWOLD_OPTIMIZED-balanced CC_SILVER_AARDWOLD_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED-ultra \
-              CC_SMALL_FP8_OPTIMIZED-ultra; do
-        mkdir -p -- "$game/dlssnr-amd/$lv"
-        (cd -- "$here/int4/dlssnr-amd/$lv" && find . -type f ! -name '*.fix.bin' ! -name '*.mu.bin' -print0 |
-            while IFS= read -r -d '' f; do mkdir -p -- "$game/dlssnr-amd/$lv/$(dirname -- "$f")"; cp -- "$f" "$game/dlssnr-amd/$lv/$f"; done)
-    done
-    [[ $silver_int4_weights == 1 ]] && mv -- "$silver_int4_tmp/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin" "$game/dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin"
-    [[ $small_fp8_int4_weights == 1 ]] && mv -- "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4.bin" "$game/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin"
-    [[ $small_fp8_int4_weights == 1 && -f "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin" ]] &&
-        mv -- "$small_fp8_int4_tmp/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin" "$game/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin"
-fi
 # dlssnr-amd.ini is put in place at install, with every setting and its description (a reinstall puts a fresh default;
 # one put there by hand was moved aside with the logs' names when they were recorded)
 ini_dir=$here/ini
@@ -671,25 +625,9 @@ if [[ "$kind" == optiscaler ]]; then
 else
     echo "Installed the $route route into: $game$([[ $renodx == 1 ]] && echo " (RenoDX style)")"
 fi
-echo "Networks installed: $([[ $have_small_fp8 == 1 ]] && echo "CC_SMALL_FP8, ")$([[ $small_fp8_opt_weights == 1 ]] && echo "CC_SMALL_FP8_OPTIMIZED, ")CC_SILVER_AARDWOLD$([[ $silver_opt_weights == 1 ]] && echo ", CC_SILVER_AARDWOLD_OPTIMIZED$([[ $silver_int4_weights == 0 ]] && echo " (Quality only: no int4 layers)")"); the game starts with $model."
+echo "Networks installed: $([[ $have_small_fp8 == 1 ]] && echo "CC_SMALL_FP8, ")$([[ $small_fp8_opt_weights == 1 ]] && echo "CC_SMALL_FP8_OPTIMIZED, ")CC_SILVER_AARDWOLD$([[ $silver_opt_weights == 1 ]] && echo ", CC_SILVER_AARDWOLD_OPTIMIZED"); the game starts with $model."
 echo "Switch the network in game at any time: the drop-down in $([[ "$kind" == optiscaler ]] && echo "NR Control (End)" || echo "ReShade's Add-ons page"), or Ctrl+F11 to cycle; settings: [Network] in dlssnr-amd.ini."
-# the Vulkan layer in the launch options: only the int4 layers (CC_SILVER_AARDWOLD_OPTIMIZED's, CC_SMALL_FP8_OPTIMIZED's Ultra Performance) on the ReShade routes need it (in the main launch line only when CC_SILVER_AARDWOLD_OPTIMIZED is the starting network, else printed as a line of its own);
-# the OptiScaler route needs no layer (the NR plugin draws NR Control itself and adds the device extensions the int4 layers need)
-launch() {   # <with the int4 layer: 0/1>
-    local paths=() names=()
-    [[ $1 == 1 && "$kind" != optiscaler ]] && { paths+=("$game/dlssnr-amd/int4/layer"); names+=(VK_LAYER_DLSSNR_int4); }
-    if [[ ${#paths[@]} -gt 0 ]]; then
-        echo "VK_ADD_LAYER_PATH=\"$(IFS=:; echo "${paths[*]}")\" VK_INSTANCE_LAYERS=$(IFS=:; echo "${names[*]}") WINEDLLOVERRIDES=\"$overrides\" %command%"
-    else
-        echo "WINEDLLOVERRIDES=\"$overrides\" %command%"
-    fi
-}
-main_int4=0; [[ $model == CC_SILVER_AARDWOLD_OPTIMIZED && $silver_int4_weights == 1 ]] && main_int4=1
-echo "Steam launch options:  $(launch $main_int4)"
-if [[ ( $silver_int4_weights == 1 || $small_fp8_int4_weights == 1 ) && $main_int4 == 0 && "$kind" != optiscaler ]]; then
-    echo "For CC_SILVER_AARDWOLD_OPTIMIZED's int4 levels and CC_SMALL_FP8_OPTIMIZED's Ultra Performance in game, use this line instead (every network can be switched to):"
-    echo "                 $(launch 1)"
-fi
+echo "Steam launch options:  WINEDLLOVERRIDES=\"$overrides\" %command%"
 if [[ "$kind" == optiscaler ]]; then
     echo "In game, turn on DLSS, FSR or XeSS in the game's settings. End opens NR Control (DirectX 11 / 12 and Vulkan games: every NR setting: processing, network, Passes);"
     echo "Insert opens the OptiScaler menu (upscaling and frame generation only)."

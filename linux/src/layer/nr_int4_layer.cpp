@@ -8,10 +8,8 @@
 // It adds them unless DLSSNR_INT4=0 (int4_wanted); then every device is created exactly as asked and every call
 // passes straight to the next layer.
 #include <cstdlib>
-#include <dlfcn.h>
-#include <filesystem>
-#include <string>
-#include "nr_ini_int4.hpp"
+#include <cstdio>
+#include <optional>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 #include <cstring>
@@ -56,7 +54,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance i, const VkAllocationCallb
 // dlssnr-amd.ini starts with - the networks are switched in game. DLSSNR_INT4=0 leaves the device as it is.
 bool int4_wanted() {
     const char* e = std::getenv("DLSSNR_INT4");
-    return !(e && std::string(e) == "0");
+    return !e || std::strcmp(e, "0") != 0;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out) {
@@ -68,37 +66,16 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDevic
     VkInstance inst = VK_NULL_HANDLE;
     { std::lock_guard<std::mutex> g(lock); auto it = instances.find(key(phys)); if (it != instances.end()) inst = it->second.handle; }
     auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(inst, "vkCreateDevice"));
-    VkDeviceCreateInfo patched = *ci; std::unique_ptr<nr::DeviceFeatures> features; std::vector<const char*> ext;
+    std::optional<nr::Int4Device> patched;
     if (int4_wanted()) try {
         auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gipa(inst, "vkEnumerateDeviceExtensionProperties"));
         auto feats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst, "vkGetPhysicalDeviceFeatures2"));
-        uint32_t n = 0; enumerate(phys, nullptr, &n, nullptr);
-        std::vector<VkExtensionProperties> have(n); enumerate(phys, nullptr, &n, have.data());
-        auto offered = [&](const char* e) { for (auto& h : have) if (!std::strcmp(h.extensionName, e)) return true; return false; };
-        VkPhysicalDeviceMaintenance5FeaturesKHR m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-        VkPhysicalDevicePipelineBinaryFeaturesKHR pb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR, &m5};
-        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &pb};
-        if (offered(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) && offered(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
-            feats2(phys, &f2);
-            if (pb.pipelineBinaries && m5.maintenance5) {
-                features = std::make_unique<nr::DeviceFeatures>(ci->pNext);
-                // the loader's own link structures stay in the copied chain: the next layer/driver finds them there
-                features->get<VkPhysicalDevicePipelineBinaryFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR)->pipelineBinaries = VK_TRUE;
-                if (auto* v14 = features->find<VkPhysicalDeviceVulkan14Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES))
-                    v14->maintenance5 = VK_TRUE;
-                else
-                    features->get<VkPhysicalDeviceMaintenance5FeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR)->maintenance5 = VK_TRUE;
-                for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) ext.push_back(ci->ppEnabledExtensionNames[i]);
-                for (const char* e : {VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, VK_KHR_MAINTENANCE_5_EXTENSION_NAME}) {
-                    bool on = false; for (auto x : ext) on |= !std::strcmp(x, e);
-                    if (!on) ext.push_back(e);
-                }
-                patched.pNext = features->head; patched.enabledExtensionCount = uint32_t(ext.size()); patched.ppEnabledExtensionNames = ext.data();
-            }
-        }
-    } catch (...) { patched = *ci; }
+        patched.emplace(phys, *ci, enumerate, feats2);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[nr] INT4 was not enabled for this session. %s\n", e.what());
+    }
     // One downstream create: the loader chain was consumed above.
-    VkResult r = create(phys, &patched, a, out);
+    VkResult r = create(phys, patched ? &patched->info : ci, a, out);
     if (r == VK_SUCCESS) { std::lock_guard<std::mutex> g(lock); devices[key(*out)] = gdpa; }
     return r;
 }

@@ -1589,6 +1589,9 @@ static bool run_native_reuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* devic
         x.rest = true;
         if (!run_flow(cmd, device, o, f, rest_s, target, w, h, before_upscale, nstage, nimpl, x)) flow_ok = false;
     }
+    // No network call reports a rebuilt frame. Publish only after the stage succeeded.
+    if (o.at_present && !jobs && !stacked && !r.completed && !r.network_calls)
+        nr::pe::control::layer_reuse_group(layer, true, o.reuse_share, nullptr);
     return !r.completed || flow_ok;
 }
 

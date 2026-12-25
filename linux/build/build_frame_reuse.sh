@@ -13,12 +13,13 @@
 #   build_frame_reuse.sh <out dir>        NR_GLSLANG overrides the compiler
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
+source linux/build/parallel.sh
+shader_jobs
 out=$(realpath -m -- "${1:?usage: build_frame_reuse.sh <out dir>}")
 glslang=${NR_GLSLANG:-toolchain/glslang/bin/glslang}
 src=linux/shaders/frame-reuse
 mkdir -p -- "$out"
-log=$(mktemp "${TMPDIR:-/tmp}/frame-reuse.XXXXXX"); trap 'rm -f -- "$log"' EXIT
-build() { "$glslang" -V "$@" > "$log" || { cat "$log" >&2; exit 1; }; }
+build() { par compile_shader "$glslang" -V "$@"; }
 build --target-env vulkan1.3 "$src/guides.comp" -o "$out/guides.spv"
 build --target-env vulkan1.2 "$src/compose.comp" -o "$out/compose.spv"
 build --target-env vulkan1.2 -DUNORM16_OUTPUT "$src/compose.comp" -o "$out/compose16u.spv"
@@ -47,4 +48,5 @@ for k in display frame_copy; do
     build --target-env vulkan1.2 -DFLOAT_OUTPUT=rgba16f "$src/$k.comp" -o "$out/${k}16f.spv"
     build --target-env vulkan1.2 -DFLOAT_OUTPUT=r11f_g11f_b10f "$src/$k.comp" -o "$out/${k}11f.spv"
 done
+par_wait
 echo "$out: $(ls "$out"/*.spv | wc -l) frame reuse shaders"

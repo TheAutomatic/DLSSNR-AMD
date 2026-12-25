@@ -1370,6 +1370,22 @@ struct Session::Impl {
     VkCommandBuffer raw11_cmd[kRaw11]{};
     VkFence raw11_fence[kRaw11]{};
     int raw11_slot = 0;
+    bool make_raw11_fence(int slot) {
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        VkFence fence{};
+        if (vkCreateFence(handles.device, &fi, nullptr, &fence) != VK_SUCCESS) return false;
+        raw11_fence[slot] = fence;
+        return true;
+    }
+    bool wait_raw11() const {
+        // A failed submission leaves its slot empty until that slot is used again.
+        VkFence live[kRaw11];
+        uint32_t count = 0;
+        for (VkFence f : raw11_fence) if (f) live[count++] = f;
+        return !count || vkWaitForFences(handles.device, count, live, VK_TRUE, 2000000000ull) == VK_SUCCESS;
+    }
+
     bool dxvk_setup(IUnknown* device);   // DXVK's Vulkan handles and submission queue, once: run_d3d11 / record_raw_d3d11
     // ReShade's Vulkan path (Session::run_waiting_parts): frame reuse's parts waiting from the Present before run first, in
     // lists of the session's on ReShade's queue (its own list cannot take a secondary list); the stages made then submit so
@@ -1518,23 +1534,11 @@ struct Session::Impl {
     // shared one is zero-filled at every turn).
     std::map<int, std::map<int, std::chrono::steady_clock::time_point>> net_users;
     int wanted_network_(int model) {
-        // a layer's optimized network: at the level its Layers key says (lower when it cannot run)
+        // Resolve every layer with the same settings as the main network.
         int layer = call_net < 0 || call_net >= nr::kNetworkChoices ? call_net
                   : nr::network_with_levels(call_net, net_switch.file().silver_aardwold_layers, net_switch.file().small_fp8_layers);
-        if (layer == nr::kSmallFp8OptimizedUltra && !net_switch.available(layer)) layer = nr::kSmallFp8OptimizedPerformance;
-        if (layer == nr::kSmallFp8OptimizedPerformance && !net_switch.available(layer)) layer = nr::kSmallFp8Optimized;
-        if (layer == nr::kSilverAardwoldOptimizedUltra && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimizedPerformance;
-        if (layer == nr::kSilverAardwoldOptimizedPerformance && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimized;
-        if (layer == nr::kSilverAardwoldOptimized && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimizedFp8;
-        if (layer < 0 || layer >= nr::kNetworkChoices || layer == model) return model;
-        if (net_switch.available(layer)) return layer;
-        if (said_unavailable.insert(layer).second)
-            log("[nr] a layer's network %s cannot run here (%s); it runs %s", nr::network_label(layer),
-                net_switch.reason(layer).c_str(), nr::network_label(model));
-        return model;
+        return layer < 0 || layer >= nr::kNetworkChoices ? model : layer;
     }
-    std::set<int> said_unavailable;
-    // What can run in this run, checked once the game's device is known (NetworkSwitch::unavailable).
     bool availability_checked{};
     // The GPU check_availability found (nr::arch::GpuArch; unknown before it ran): Style Grade Acceleration is RDNA4's
     std::atomic<int> checked_arch{int(nr::arch::GpuArch::unknown)};
@@ -1558,7 +1562,7 @@ struct Session::Impl {
     static constexpr unsigned kOomRetries = 4;
     std::chrono::steady_clock::time_point retry_at{};
     bool motion_point{};     // Session::set_motion_point
-    bool keep_caller_state{};   // Session::set_keep_caller_state
+    std::string last_interop_error;
     // PresentPieces, set by a run entry for its run: the next part's recording of an unsplit frame reuse network
     // run (the host's, begun), and the one the run ended in once it used parts (the entry goes on there)
     std::function<VkCommandBuffer()> piece_next;
@@ -1580,9 +1584,8 @@ struct Session::Impl {
         if (!(ms > 0.0f)) return 1u;
         return std::clamp(uint32_t(std::ceil(ms / kPieceMs)), 1u, frame_reuse::Stage::kMaxPieces);
     }
-    // One raw-Vulkan recording into the caller's list: through vkd3d-proton's interop begin/end when the caller's
-    // state is to be kept (and it can), else the plain command buffer; leave_list then puts vkd3d's view of the list
-    // right for what comes after.
+    // One raw-Vulkan recording into the caller's list: through vkd3d-proton's interop begin/end whenever
+    // ID3D12DXVKInteropDevice1 is available (vkd3d-proton >= v2.14), else the plain command buffer and leave_list.
     struct Twin;
     // One recording of ours on a D3D12 command list. Through vkd3d-proton: the list's own Vulkan command buffer. On the
     // bridge: a job on our device, run when the game executes the list, which is cut there (nr_pe_d3d12split.hpp):
@@ -1591,7 +1594,7 @@ struct Session::Impl {
     struct Recording {
         ID3D12Device* device = nullptr;
         ID3D12GraphicsCommandList* list = nullptr;
-        bool interop = false;
+        CommandInterop interop;
         Impl* impl = nullptr;      // set on the bridge
         bridge::Job* job = nullptr;
         std::shared_ptr<split::Snapshot> state;   // the list's state when the recording began (the continuation's)
@@ -1603,7 +1606,6 @@ struct Session::Impl {
         // bridge: there the recording is a job on our own device's queue.
         bool compute_only_set = false, compute_only_was = false;
         ~Recording() {
-            if (interop) end_interop_recording(device, list);
             if (impl && job && !ended) impl->bridge_abandon(*this);
             if (compute_only_set) nrvk::compute_only_recording() = compute_only_was;
         }
@@ -1657,9 +1659,16 @@ struct Session::Impl {
     // (bridge::Device::piece): the run's list and recording stay the last.
     struct D3d12Pieces {
         std::vector<std::unique_ptr<Recording>> recs;
+        Recording* first_rec;
         ID3D12GraphicsCommandList* last_list;
         Recording* last_rec;
-        D3d12Pieces(ID3D12GraphicsCommandList* l, Recording& r) : last_list(l), last_rec(&r) {}
+        D3d12Pieces(ID3D12GraphicsCommandList* l, Recording& r) : first_rec(&r), last_list(l), last_rec(&r) {}
+        ~D3d12Pieces() {
+            // begin_pieces acquires all lists before the network writes any of its parts.
+            // End every recording after its last write and before QueuePiecesRun closes the lists.
+            for (auto it = recs.rbegin(); it != recs.rend(); ++it) (*it)->interop.end();
+            first_rec->interop.end();
+        }
     };
     std::function<VkCommandBuffer()> d3d12_piece_next(ID3D12Device* device, D3d12Pieces& p);
     // PresentPieces (Vulkan): the host's further command buffers (next_vk); the run ends in the last one handed
@@ -2683,13 +2692,14 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
             } else if (built) {
                 Built entry;
                 entry.width = build_w; entry.height = build_h; entry.format = build_format;
-                // what was built, not what was asked: a network without what it needs is another one (the runtime
-                // says why); the one asked for is not asked again this run
+                // Only adopt the requested network.
                 entry.net = net_of(*built);
                 if (entry.net != build_net) {
-                    net_switch.unavailable(build_net, built->network_note().empty() ? "could not be built (see dlssnr-amd.log)"
-                                                                                    : built->network_note());
-                    net_want = wanted_network();
+                    status = built->network_note().empty() ? "could not build the selected network" : built->network_note();
+                    net_switch.unavailable(build_net, status);
+                    built.reset();
+                    build_share.reset();
+                    return false;
                 }
                 entry.used = ++use_stamp;
                 entry.last = std::chrono::steady_clock::now();
@@ -2756,6 +2766,10 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
                 return false;
             }
         }
+    }
+    if (!net_switch.available(net_want)) {
+        status = net_switch.reason(net_want);
+        return false;
     }
     if (!memory_guard()) {
         status = "memory is short; the network is held off and frames pass through";
@@ -2968,23 +2982,9 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
             } catch (const std::bad_alloc&) {
                 throw;   // host memory: the whole build is retried later
             } catch (const std::exception& e) {
-#if NR_INT4
-                // a build with int4 layers (Balanced, Performance) that fails (their weights file damaged, ...) gives Quality
-                if (config.network == 3 && config.layers >= nr::kLayersBalanced) {
-                    log("[nr] %s failed: %s; building it at Quality (no int4 layers)", nr::network_label(config_net(config)), e.what());
-                    RuntimeConfig fallback = config;
-                    fallback.layers = nr::kLayersQuality;
-                    // A driver that takes no ACO machine code fails the int4 network and then this one as well.
-                    try {
-                        build(fallback);
-                    } catch (const std::bad_alloc&) {
-                        throw;
-                    } catch (const std::exception& e2) {
-                        driver_compiler(e2, fallback);
-                    }
-                } else
-#endif
-                    driver_compiler(e, config);
+                // Both optimized networks require their own ACO programs.
+                if (config.network == 2 || config.network == 3) throw;
+                driver_compiler(e, config);
             }
         } catch (const std::bad_alloc& e) {
             // Caught apart from everything else because it is the one failure
@@ -3413,9 +3413,8 @@ void Session::Impl::check_availability() {
     const char* o_attention = nullptr;
     switch (arch) {
     case nr::arch::GpuArch::rdna4:
-        x_attention = "dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED\\shaders\\fixed-attention.txt";
-        xp_pool = "dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED-performance\\shaders\\vit-kv-pool.txt";
-        o_attention = "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED\\shaders\\fixed-attention.txt";
+        x_attention = "dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED\\shaders\\block-routes.txt";
+        o_attention = "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED\\shaders\\block-routes.txt";
         break;
     case nr::arch::GpuArch::rdna3:
         x_attention = "dlssnr-amd\\aco\\rdna3\\CC_SMALL_FP8_OPTIMIZED\\shaders\\fixed-attention.txt";
@@ -3433,49 +3432,53 @@ void Session::Impl::check_availability() {
         net_switch.unavailable(nr::kSmallFp8, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.ps1 -Dll)");
     if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
         net_switch.unavailable(nr::kSilverAardwold, "the model file is missing (run install.bat again)");
-    // CC_SMALL_FP8_OPTIMIZED (Quality; ACO Mode only, as CC_SILVER_AARDWOLD_OPTIMIZED), then Performance: Quality's
-    // needs and its own shaders, then Ultra Performance: Performance's needs and its int4 layers (RDNA4)
     if (!exists(x_attention))
         net_switch.unavailable(nr::kSmallFp8Optimized, "not installed (run install.bat again)");
-    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED.bin"))
-        net_switch.unavailable(nr::kSmallFp8Optimized, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.ps1 -Dll)");
+    else if (!exists(rdna3 ? "dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED.bin"
+                           : "dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED_RDNA4.bin"))
+        net_switch.unavailable(nr::kSmallFp8Optimized, "weights for this GPU are missing (run install.bat again)");
     else if (!g_d3d12_native.load() && nr::binary::directory().empty())
         net_switch.unavailable(nr::kSmallFp8Optimized, nr::binary::disabled_why().empty()
             ? std::string("needs ACO Mode, which is off for this run")
             : "needs ACO Mode, which is off for this run: " + nr::binary::disabled_why());
     else if (!g_d3d12_native.load() && !nr::binary::enabled(handles.device))
         net_switch.unavailable(nr::kSmallFp8Optimized, "the game's device has no pipeline binaries (ACO Mode)");
-    if (!net_switch.reason(nr::kSmallFp8Optimized).empty())
-        net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, net_switch.reason(nr::kSmallFp8Optimized));
-    else if (!exists(xp_pool))
-        net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, "not installed (run install.bat again)");
-    if (!net_switch.reason(nr::kSmallFp8OptimizedPerformance).empty())
-        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, net_switch.reason(nr::kSmallFp8OptimizedPerformance));
+    if (rdna3) {
+        if (!net_switch.reason(nr::kSmallFp8Optimized).empty())
+            net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, net_switch.reason(nr::kSmallFp8Optimized));
+        else if (!exists(xp_pool))
+            net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, "not installed (run install.bat again)");
+        if (!net_switch.reason(nr::kSmallFp8OptimizedPerformance).empty())
+            net_switch.unavailable(nr::kSmallFp8OptimizedUltra, net_switch.reason(nr::kSmallFp8OptimizedPerformance));
 #if NR_INT4
-    else if (rdna3 && !exists("dlssnr-amd\\aco\\rdna3\\CC_SMALL_FP8_OPTIMIZED-ultra\\shaders\\vit-int4.txt"))
-        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its RDNA3 int4 layers are not installed (run install.bat again)");
-    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED-ultra\\settings.txt"))
-        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers are not installed (run install.bat again)");
-    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED_INT4.bin"))
-        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 weights were not made at install (run install.bat again)");
+        else if (!exists("dlssnr-amd\\aco\\rdna3\\CC_SMALL_FP8_OPTIMIZED-ultra\\shaders\\vit-int4.txt"))
+            net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its RDNA3 int4 layers are not installed (run install.bat again)");
+        else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED-ultra\\settings.txt"))
+            net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers are not installed (run install.bat again)");
+        else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED_INT4.bin") ||
+                 !exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin"))
+            net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 weights were not made at install (run install.bat again)");
 #else
-    else
-        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers are not in this build");
+        else
+            net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers are not in this build");
 #endif
+    }
     // CC_SILVER_AARDWOLD_OPTIMIZED (Quality; ACO Mode only), then its int4 layers on top (Balanced, then Performance,
     // Ultra Performance)
     if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "the model file is missing (run install.bat again)");
     else if (!exists(o_attention))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "not installed (run install.bat again)");
-    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED.bin"))
-        net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "its weights were not made at install (run install.bat again)");
+    else if (!exists(rdna3 ? "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED.bin"
+                          : "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED_RDNA4.bin"))
+        net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "weights for this GPU are missing (run install.bat again)");
     else if (!g_d3d12_native.load() && nr::binary::directory().empty())
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, nr::binary::disabled_why().empty()
             ? std::string("needs ACO Mode, which is off for this run")
             : "needs ACO Mode, which is off for this run: " + nr::binary::disabled_why());
     else if (!g_d3d12_native.load() && !nr::binary::enabled(handles.device))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "the game's device has no pipeline binaries (ACO Mode)");
+    if (!rdna3) return;
     if (!net_switch.reason(nr::kSilverAardwoldOptimizedFp8).empty())
         net_switch.unavailable(nr::kSilverAardwoldOptimized, net_switch.reason(nr::kSilverAardwoldOptimizedFp8));
 #if NR_INT4
@@ -3543,8 +3546,7 @@ bool Session::Impl::ensure_invalidator(ID3D12Device* device) {
     if (FAILED(hr)) {
         release_invalidator();
         invalidator_failed = true;
-        log("[nr] could not build the pipeline invalidator (0x%08lX); a second neural pass in one "
-            "command list will leave the caller's next dispatch bound to our kernel",
+        log("[nr] could not build the pipeline invalidator (0x%08lX), legacy recording skipped",
             (unsigned long)hr);
         return false;
     }
@@ -3573,8 +3575,8 @@ bool Session::Impl::ensure_invalidator(ID3D12Device* device) {
 //
 // The cause is in vkd3d-proton (libs/vkd3d/command.c). It tracks TWO pipelines:
 // `state`/`current_pipeline`, the D3D12-level one, and `command_buffer_pipeline`,
-// what it believes is really bound in the VkCommandBuffer. Our
-// SetPipelineState(nullptr) below clears the first, so the caller's next
+// what it believes is really bound in the VkCommandBuffer. A
+// SetPipelineState(nullptr) clears the first, so the caller's next
 // SetPipelineState is not deduplicated at the D3D12 level - but the bind itself
 // is still skipped, because the recomputed VkPipeline equals
 // `command_buffer_pipeline`. The first dispatch after a recording escapes only
@@ -3585,7 +3587,7 @@ bool Session::Impl::ensure_invalidator(ID3D12Device* device) {
 // which sets `command_buffer_pipeline = VK_NULL_HANDLE` - "just pretend we never
 // bound anything". It runs when vkd3d dispatches one of its own meta shaders, and
 // (newer vkd3d-proton) in ID3D12DXVKInteropDevice1::BeginVkCommandBufferInterop with
-// all the list's other bindings - the way Session::set_keep_caller_state records. ClearUnorderedAccessViewUint takes that path whenever
+// all the list's other bindings. On older versions ClearUnorderedAccessViewUint takes that path whenever
 // its fast path cannot serve the clear, and a rect covering PART of the image is
 // refused by the fast path (d3d12_command_list_clear_uav_builtin: "Accept a
 // single full-subresource rect"). So: two texels, clear one.
@@ -4087,19 +4089,21 @@ VkCommandBuffer Session::Impl::begin_recording(ID3D12Device* device, ID3D12Graph
                 "go into it");
         }
     }
-    if (keep_caller_state) {
-        if (const VkCommandBuffer cmd = begin_interop_recording(device, list)) {
-            rec.interop = true;
-            return cmd;
+    const VkCommandBuffer cmd = rec.interop.begin(device, list, status);
+    if (cmd && (!rec.interop.legacy() || ensure_invalidator(device))) {
+        if (!last_interop_error.empty()) {
+            if (status == last_interop_error) status.clear();
+            last_interop_error.clear();
         }
-        static bool said = false;
-        if (!said) {
-            said = true;
-            log("[nr] this vkd3d-proton has no interop begin/end (ID3D12DXVKInteropDevice1): the network's commands "
-                "leave the command list's compute pipeline state and root signature nulled");
-        }
+        return cmd;
     }
-    return command_buffer(list);
+    if (cmd) status = "D3D12 interop failed at legacy pipeline invalidation setup";
+    // A proxy or a list can change on the next call. Do not latch a session failure.
+    if (last_interop_error != status) {
+        last_interop_error = status;
+        events::note(events::kRun, "%s", status.c_str());
+    }
+    return VK_NULL_HANDLE;
 }
 
 void Session::Impl::bridge_abandon(Recording& rec) {
@@ -4154,8 +4158,13 @@ void Session::Impl::bridge_finish(Recording& rec) {
 
 void Session::Impl::leave_list(ID3D12Device* device, ID3D12GraphicsCommandList* list, Recording& rec) {
     if (rec.impl) { bridge_finish(rec); return; }
-    if (rec.interop) return;   // vkd3d-proton re-emits the list's own bindings at its next draw or dispatch
-    list->SetPipelineState(nullptr);
+    if (!rec.interop.legacy()) {
+        rec.interop.end();   // vkd3d-proton re-emits the list's own bindings at its next draw or dispatch
+        return;
+    }
+    // No SetPipelineState(nullptr): D3D12 forbids a null PSO and vkd3d-proton before 1e26fcb9 (Proton 10.0 /
+    // 11.0 stable, GE-Proton <= 11-1) dereferences it. forget_bound_pipeline's meta clear already clears both
+    // current_pipeline and command_buffer_pipeline so the caller's pipeline is bound again at the next dispatch.
     list->SetComputeRootSignature(nullptr);
     forget_bound_pipeline(device, list);
 }
@@ -4224,7 +4233,6 @@ Session::Session(std::string root) : impl_(std::make_unique<Impl>()) {
 }
 
 void Session::set_motion_point(bool v) { impl_->motion_point = v; }
-void Session::set_keep_caller_state(bool v) { impl_->keep_caller_state = v; }
 
 void Session::set_call_network(int network) { impl_->call_net = network; }
 void Session::reset_layer_timing(int layer) {
@@ -4348,7 +4356,7 @@ Session::~Session() {
     if (impl_->neutral_mv_memory) vkFreeMemory(impl_->handles.device, impl_->neutral_mv_memory, nullptr);
     if (impl_->pool) vkDestroyCommandPool(impl_->handles.device, impl_->pool, nullptr);
     if (impl_->raw11_pool) {   // nothing freed while the GPU may still run it (not done in 2 s: left as it is)
-        if (vkWaitForFences(impl_->handles.device, Impl::kRaw11, impl_->raw11_fence, VK_TRUE, 2000000000ull) == VK_SUCCESS) {
+        if (impl_->wait_raw11()) {
             for (VkFence f : impl_->raw11_fence) if (f) vkDestroyFence(impl_->handles.device, f, nullptr);
             vkDestroyCommandPool(impl_->handles.device, impl_->raw11_pool, nullptr);
         }
@@ -4379,7 +4387,7 @@ bool Session::wait_idle() {
     bool done = impl_->wait_for_own_cmd();
     for (auto& slot : impl_->slots) done = impl_->wait_slot(slot) && done;
     if (impl_->raw11_pool)   // the D3D10/11 raw recordings (HUD FIX and the compare tools on the ReShade route)
-        done = vkWaitForFences(impl_->handles.device, Impl::kRaw11, impl_->raw11_fence, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
+        done = impl_->wait_raw11() && done;
     for (VkFence f : impl_->part_fence)   // (ReShade's Vulkan path) frame reuse's parts submitted in lists of the session's
         if (f) done = vkWaitForFences(impl_->handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
     if (impl_->bdev) impl_->bdev->wait_idle();
@@ -4581,7 +4589,7 @@ Session::State Session::state() const {
             s.aco_rdna3 = nr::binary::is_arch_dir(dir, "rdna3");
         }
     }
-    s.passed = !m.last_ok;
+    s.passed = !m.last_ok || (!m.last_interop_error.empty() && m.status == m.last_interop_error);
     if (s.passed) s.status = m.status;
     if (m.building) {
         s.building_seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - m.build_started).count();
@@ -4828,10 +4836,7 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     if (!s.ensure_d3d12_device(device)) return false;
     Impl::Recording rec;
     const VkCommandBuffer cmd = s.begin_recording(device, list, rec);
-    if (!cmd) {   // (the bridge: this list cannot be cut now; the frame passes through)
-        if (s.mode != Impl::Mode::Bridge) { s.status = "the command list exposes no Vulkan handle"; s.failed = true; }
-        return false;
-    }
+    if (!cmd) return false;
     const auto target = s.lookup12(rec, output, output_state, true);
     if (!target.usable()) { s.status = describe_rejection(target, "output"); return false; }
     s.size_hint_px = guide_pixels(resources);
@@ -4991,14 +4996,15 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     // before and after us (OptiScaler's clamp between two NR passes, then its
     // resolve) never gets vkCmdBindPipeline re-emitted and dispatches our last
     // kernel instead of its own. NVIDIA's DLL never trips this because a cubin
-    // launch (vkCmdCuLaunchKernelNVX) touches no Vulkan bind point. Setting the
-    // compute bind point's tracked state to null makes the next real set differ
-    // and vkd3d re-emits the pipeline, the descriptor offsets and the push
-    // constants (SetComputeRootSignature -> invalidate_root_parameters). The
-    // graphics bind point was not touched by us and is left alone.
+    // launch (vkCmdCuLaunchKernelNVX) touches no Vulkan bind point. Through
+    // vkd3d-proton's interop begin/end (vkd3d-proton >= v2.14) vkd3d decays
+    // tracked state and invalidates its bindings itself. On older vkd3d,
+    // leave_list nulls the compute root signature and runs forget_bound_pipeline
+    // so vkd3d re-emits the pipeline, descriptor offsets and push constants.
+    // The graphics bind point was not touched by us and is left alone.
     everything(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    // (leave_list: SetPipelineState(nullptr), SetComputeRootSignature(nullptr), and the part those two cannot
-    // reach: vkd3d's memory of what is bound in the Vulkan command buffer itself. Without that, the second neural
+    // (leave_list: ends interop on vkd3d-proton >= v2.14; on older vkd3d, SetComputeRootSignature(nullptr) and
+    // forget_bound_pipeline for vkd3d's current pipeline and command-buffer pipeline. Without that, the second neural
     // pass in one command list leaves every following caller dispatch running our kernel. Through the interop
     // begin/end none of it is needed.)
     s.leave_list(device, list, rec);
@@ -7305,10 +7311,7 @@ bool Session::run_renodx(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     if (!s.ensure_d3d12_device(device)) return false;
     Impl::Recording rec;
     const VkCommandBuffer cmd = s.begin_recording(device, list, rec);
-    if (!cmd) {   // (the bridge: this list cannot be cut now; the frame passes through)
-        if (s.mode != Impl::Mode::Bridge) { s.status = "the command list exposes no Vulkan handle"; s.failed = true; }
-        return false;
-    }
+    if (!cmd) return false;
     const auto target = s.lookup12(rec, output, output_state, true);
     if (!target.usable()) { s.status = describe_rejection(target, "output"); return false; }
     const auto source = input == output ? target : s.lookup12(rec, input, input_state, true);
@@ -7427,6 +7430,7 @@ bool Session::record_raw(ID3D12Device* device, ID3D12GraphicsCommandList* list, 
             }
         }
         out.image = h.image; out.format = h.format; out.width = h.width; out.height = h.height; out.layout = h.layout;
+        out.usage = h.usage;
         return out;
     };
     const auto everything = [&] {
@@ -7647,11 +7651,7 @@ bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) 
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = s.raw11_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = Impl::kRaw11;
         bool made = vkAllocateCommandBuffers(s.handles.device, &ai, s.raw11_cmd) == VK_SUCCESS;
-        for (int i = 0; made && i < Impl::kRaw11; ++i) {
-            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-            made = vkCreateFence(s.handles.device, &fi, nullptr, &s.raw11_fence[i]) == VK_SUCCESS;
-        }
+        for (int i = 0; made && i < Impl::kRaw11; ++i) made = s.make_raw11_fence(i);
         if (!made) {
             for (VkFence& f : s.raw11_fence) if (f) { vkDestroyFence(s.handles.device, f, nullptr); f = {}; }
             vkDestroyCommandPool(s.handles.device, s.raw11_pool, nullptr);
@@ -7660,14 +7660,7 @@ bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) 
         }
     }
     const int slot = s.raw11_slot;
-    if (!s.raw11_fence[slot]) {   // a failed submit's fence that could not be made again (below): made here, or no NR now
-        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-        if (test_fault("raw11_fence") || vkCreateFence(s.handles.device, &fi, nullptr, &s.raw11_fence[slot]) != VK_SUCCESS) {
-            s.raw11_fence[slot] = {};
-            return false;
-        }
-    }
+    if (!s.raw11_fence[slot] && (test_fault("raw11_fence") || !s.make_raw11_fence(slot))) return false;
     if (vkWaitForFences(s.handles.device, 1, &s.raw11_fence[slot], VK_TRUE, 2000000000ull) != VK_SUCCESS) return false;
     const VkCommandBuffer cmd = s.raw11_cmd[slot];
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -7690,6 +7683,7 @@ bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) 
         const ResourceHandle h = d3d11_image(texture, device);
         if (!h.image) return out;
         out.image = h.image; out.format = h.format; out.width = h.width; out.height = h.height; out.layout = h.layout;
+        out.usage = h.usage;
         return out;
     };
     everything();
@@ -7711,12 +7705,9 @@ bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) 
         si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
         r = test_fault("raw11_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit(s.access.queue, 1, &si, s.raw11_fence[slot]);
     }
-    if (r != VK_SUCCESS) {   // the fence stays unsignalled: made again signalled so the slot is not waited on for ever
+    if (r != VK_SUCCESS) {
         vkDestroyFence(s.handles.device, s.raw11_fence[slot], nullptr);
-        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-        if (test_fault("raw11_fence") || vkCreateFence(s.handles.device, &fi, nullptr, &s.raw11_fence[slot]) != VK_SUCCESS)
-            s.raw11_fence[slot] = {};
+        s.raw11_fence[slot] = {};
         return false;
     }
     s.raw11_slot = (slot + 1) % Impl::kRaw11;

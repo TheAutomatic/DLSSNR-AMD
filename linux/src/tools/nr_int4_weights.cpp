@@ -1,5 +1,4 @@
-// dlssnr-int4-weights: makes dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin at install time (package/install.sh)
-// from CC_SILVER_AARDWOLD_OPTIMIZED.bin, and dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin (Ultra Performance's ViT int4
+// dlssnr-int4-weights: makes dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin (Ultra Performance's ViT int4
 // layers) from CC_SMALL_FP8_OPTIMIZED.bin and dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/: CC_SMALL_FP8's plan at
 // 3840x2160 (the matrices do not depend on the extent).
 // The int4 weights are not shipped: they are rebuilt from the network's weights and the package's recovery tables
@@ -8,7 +7,7 @@
 // --sink: dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin, the same from CC_SMALL_FP8_OPTIMIZED-ultra/vit-sink/ (the
 // tables of the 1440p-class frames, whose ViT padding is all the image's edge: a few ViT heads attend almost only to the
 // padding tokens there, an attention sink; nr_graph.cpp g_vit_sink).
-//   dlssnr-int4-weights --network CC_SILVER_AARDWOLD_OPTIMIZED | CC_SMALL_FP8_OPTIMIZED [--sink] <the network's .bin>
+//   dlssnr-int4-weights --network CC_SMALL_FP8_OPTIMIZED [--sink] <the network's .bin>
 //                       <int4 data: vit/, swin/, settings.txt, shaders/> <output file>
 #define NR_NO_MAIN
 #include "nr_graph.cpp"
@@ -16,16 +15,15 @@
 #include <sstream>
 
 int main(int argc, char** argv) try {
-    const char* usage = "usage: %s --network CC_SILVER_AARDWOLD_OPTIMIZED | CC_SMALL_FP8_OPTIMIZED [--sink] <the network's .bin> "
+    const char* usage = "usage: %s --network CC_SMALL_FP8_OPTIMIZED [--sink] <the network's .bin> "
                         "<int4 data dir> <output file>\n";
     const char* self = argv[0];
     if (argc < 3 || std::string(argv[1]) != "--network" ||
-        (std::string(argv[2]) != "CC_SILVER_AARDWOLD_OPTIMIZED" && std::string(argv[2]) != "CC_SMALL_FP8_OPTIMIZED")) {
+        std::string(argv[2]) != "CC_SMALL_FP8_OPTIMIZED") {
         std::fprintf(stderr, usage, self); return 2;
     }
-    const bool small_fp8 = std::string(argv[2]) == "CC_SMALL_FP8_OPTIMIZED";
     argc -= 2; argv += 2;
-    const bool sink = small_fp8 && argc > 1 && std::string(argv[1]) == "--sink";
+    const bool sink = argc > 1 && std::string(argv[1]) == "--sink";
     if (sink) { --argc; ++argv; }
     if (argc != 4) { std::fprintf(stderr, usage, self); return 2; }
     const std::filesystem::path pack = std::filesystem::absolute(argv[1]), i4 = std::filesystem::absolute(argv[2]);
@@ -44,8 +42,8 @@ int main(int argc, char** argv) try {
         }
     }
     nr::set_log_sink([](const char* m) { std::fprintf(stderr, "%s\n", m); });
-    const uint32_t w = small_fp8 ? 3840 : 1920, h = small_fp8 ? 2160 : 1080;   // the matrices do not depend on the extent
-    const auto native = nr::make_native_plan(w, h, small_fp8 ? nr::NetworkModel::SmallFp8 : nr::NetworkModel::SilverAardwold);
+    const uint32_t w = 3840, h = 2160;   // the matrices do not depend on the extent
+    const auto native = nr::make_native_plan(w, h, nr::NetworkModel::SmallFp8);
     std::istringstream plan_stream(native.text);
     const auto plan = parse_plan(plan_stream);
     std::vector<std::string> a = {"dlssnr-int4-weights", "--plan", "compiled native descriptor",

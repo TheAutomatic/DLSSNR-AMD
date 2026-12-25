@@ -41,21 +41,23 @@ games it is under Binaries\Win64, not the launcher outside), then pick a route:
 
 You can also drag the game's exe onto install.bat. Games under Program Files ask for
 administrator rights. On the command line: install.bat <game exe or folder> <route> [-Dll <path>]
-[-Model <network>] [-RenoDX on|off] [-Lumenite on|off].
+[-Model <network>] [-RenoDX on|off] [-Lumenite on|off] [-Gpu rdna4|rdna3] [-OptiScalerDll <filename>].
 
-Then the installer asks two questions:
+On the optiscaler route, choose a filename for OptiScaler.dll. Press Enter to keep dxgi.dll.
+Choose a DLL the game loads. To skip the prompt, use -OptiScalerDll winmm.dll, for example.
 
 The processing before and after NR (the NR network itself is the same; -RenoDX on|off):
   1) RenoDX style (default)  processed the way RenoDX's DLSS5 add-on does it
   2) wilsjo2 style           the processing of OptiScaler-NR (wilsjo2), ported (see "wilsjo2 style")
 In game NR Control (End) or ReShade's Add-ons page switches it at any time.
 
-Networks: all four are installed, named as in NVIDIA's DLL (CC_SMALL_FP8_OPTIMIZED and
-CC_SILVER_AARDWOLD_OPTIMIZED are this project's). The installer asks which one a game starts with
-(Enter = CC_SMALL_FP8; -Model <name>):
+Version 310.9.16 provides all four networks. With 310.8.0 alone, you can choose between
+CC_SILVER_AARDWOLD (default) and CC_SILVER_AARDWOLD_OPTIMIZED.
+Choose the starting network at the prompt or with -Model <name>.
+Press Enter for CC_SMALL_FP8 if present, otherwise CC_SILVER_AARDWOLD.
 
-    CC_SMALL_FP8                   the default network of 310.9.16 (default)
-    CC_SMALL_FP8_OPTIMIZED         CC_SMALL_FP8 made faster, at three levels.
+    CC_SMALL_FP8                   the default network of 310.9.16
+    CC_SMALL_FP8_OPTIMIZED         CC_SMALL_FP8 made faster.
                                    RDNA4 and RDNA3 / RDNA3.5, with ACO Mode
     CC_SILVER_AARDWOLD             the network of 310.8.0 (also preset 1 of 310.9.16)
     CC_SILVER_AARDWOLD_OPTIMIZED   CC_SILVER_AARDWOLD made faster, its picture very close to it.
@@ -66,19 +68,16 @@ the drop-down in NR Control (End) or on ReShade's Add-ons page, or Ctrl+F11 to c
 is prepared in the background, and the current one keeps running until it is ready. A network that
 cannot run is greyed out in the drop-down with the reason (without ACO Mode, for example,
 CC_SMALL_FP8_OPTIMIZED and CC_SILVER_AARDWOLD_OPTIMIZED). The weights of CC_SMALL_FP8_OPTIMIZED and
-CC_SILVER_AARDWOLD_OPTIMIZED are made at install from your models; if that fails the other networks
-are installed and the one that failed is greyed out.
-CC_SILVER_AARDWOLD_OPTIMIZED replaces CC_SILVER_AARDWOLD_INT4_MIXED of earlier versions. Optimized
-layers (in NR Control under the network, [CC_SILVER_AARDWOLD_OPTIMIZED] Layers) sets how many of its layers run in a faster form;
-it changes only how the network computes, not the resolution, and every level's picture stays very
-close to CC_SILVER_AARDWOLD's. Quality: none of them in int4, a little slower. Balanced: some of them
-in int4. Performance: also fixed attention on the first full-resolution layers. Ultra Performance
-(default): also more int4 layers, the fastest.
-CC_SMALL_FP8_OPTIMIZED replaces CC_SMALL_FP8_EXPERIMENTAL of earlier versions. Its Optimized layers
-(in NR Control under the network, [CC_SMALL_FP8_OPTIMIZED] Layers) has three levels: Quality (default; also for Balanced); Performance:
-fixed attention on the first full-resolution layer and, at 4K-class resolutions, fewer keys in some
-attention heads; Ultra Performance: also int4 layers in the middle of the network. Its weights are made at
-install too (from CC_SMALL_FP8's model), so it also needs the 310.9.16 nvngx_dlssnr.dll.
+CC_SILVER_AARDWOLD_OPTIMIZED are made at install from your models. Both CC_SMALL_FP8 networks
+need the 310.9.16 nvngx_dlssnr.dll.
+
+The installer detects the GPU. If it cannot identify the GPU or finds both generations, it asks
+"Which GPU will run the game?" To choose the GPU yourself, use -Gpu rdna4 or -Gpu rdna3 (also for
+RDNA 3.5). Run the installer again if you switch between generations.
+
+On RDNA 3 and 3.5, select Optimized layers in NR Control or on the Add-ons page.
+    CC_SILVER_AARDWOLD_OPTIMIZED   Quality, Balanced, Performance, Ultra Performance (default)
+    CC_SMALL_FP8_OPTIMIZED         Quality (default), Performance, Ultra Performance
 
 LumeniteFX (optional, reshade-feeder routes only): motion vectors from LumeniteFX Kernel (by Afzaal
 (Kaidō), https://github.com/umar-afzaal/LumeniteFX, AGNYA licence). It is not part of this project and
@@ -253,8 +252,8 @@ FastInterleavedDepthDisocclusion, on by default) finds surfaces that have just c
 game's depth; if a grid of light squares appears (strong upscaling, for example Ray Reconstruction),
 turn it off and they are found from the motion vectors and colours only.
 
-Networks and other settings ([Network], [CC_SILVER_AARDWOLD_OPTIMIZED] and [CC_SMALL_FP8_OPTIMIZED] in dlssnr-amd.ini; in NR Control and on the Add-ons page under
-Network model and options):
+Networks and other settings ([Network] in dlssnr-amd.ini, or Network model and options in
+NR Control and on the Add-ons page). The two Layers settings below apply to RDNA 3 and 3.5.
   - Residency: what is kept of a network that is no longer running. The networks share one activation
     memory, so what is kept is mainly the weights.
         auto      only the weights stay in video memory, switching back is quick; when video memory
@@ -282,10 +281,10 @@ Network model and options):
   - Motion Without Depth (default 1): 1 = the network fetches the previous frame with the pixel's own
     motion vector, depth not used, as NVIDIA's DLL does; 0 = with depth, the motion vector of whichever
     of the pixel and its four diagonal neighbours is nearest the camera. Applied after a game restart.
-  - [CC_SILVER_AARDWOLD_OPTIMIZED] Layers (default 3): its level, 0 = Quality, 1 = Balanced,
-    2 = Performance, 3 = Ultra Performance (see the networks above).
-  - [CC_SMALL_FP8_OPTIMIZED] Layers (default 0): its level, 0 and 1 = Quality, 2 = Performance,
-    3 = Ultra Performance (see the networks above).
+  - [CC_SILVER_AARDWOLD_OPTIMIZED] Layers (RDNA 3 and 3.5, default 3)
+    0 = Quality, 1 = Balanced, 2 = Performance, 3 = Ultra Performance (see the networks above).
+  - [CC_SMALL_FP8_OPTIMIZED] Layers (RDNA 3 and 3.5, default 0)
+    0 and 1 = Quality, 2 = Performance, 3 = Ultra Performance (see the networks above).
   - History Precision (default 16): the images NR keeps its previous result in. 16 = 16-bit, as
     NVIDIA's DLL keeps it, half the memory; 32 = 32-bit, as up to 0.0.8.1. With several passes the two
     can differ in fine detail. Applied at once (the previous result starts afresh).
@@ -358,7 +357,7 @@ Files put into the game folder
                                  shaders and nr_present_probe.exe, which NR Control uses
     dlssnr-amd-install.txt       the installation record, which uninstall follows
     dlssnr-amd.ini               settings, written at install
-    optiscaler route:            dxgi.dll (that is OptiScaler.dll), OptiScaler.ini and OptiScaler\ (the NR
+    optiscaler route:            the chosen DLL (default dxgi.dll), OptiScaler.ini and OptiScaler\ (the NR
                                  plugin is OptiScaler\plugins\dlssnr-amd.asi, OptiScaler's licences are in
                                  OptiScaler\Licenses\)
     reshade-feeder (DX10/11/12): dxgi.dll (ReShade), dlssnr_amd.addon64 (dlssnr_amd.addon32 from the
@@ -396,6 +395,6 @@ Third-party components
 ----------------------
 OptiScaler (GPL-3.0; the official nightly v10.0.0-pre1 of 2026-11-27, unchanged; licences in
 OptiScaler\Licenses\ of the game folder). DXVK (zlib licence); the version is in dxvk\version.txt,
-source https://github.com/doitsujin/dxvk . The licence files of ReShade 6.8.0, the Vulkan Loader (with
+source https://github.com/doitsujin/dxvk . The licence files of ReShade 6.9.1, the Vulkan Loader (with
 a description of the changes), vort_Shaders, DLSS5-Feeder, RenoDX, Dear ImGui and the Inter font (NR
 Control) are in their folders.

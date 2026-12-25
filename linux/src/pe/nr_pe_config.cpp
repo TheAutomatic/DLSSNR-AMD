@@ -5,7 +5,6 @@
 #include "nr_number.hpp"
 #include "nr_pe_config.hpp"
 #include "nr_pe_events.hpp"
-#include "nr_ini_int4.hpp"
 #include "nr_ini_network.hpp"
 #include "nr_pe_log.hpp"
 
@@ -394,13 +393,6 @@ bool parse(const std::string& path, Config& c, bool& legacy) {
                 const std::string v = lower(value);
                 for (int o = 0; o < 4; ++o) if (v == osd_name(o)) n.osd = o;
             }
-            continue;
-        }
-        // an optimized network's level of its optimized layers: Layers in the section of its codename
-        if (name == "cc_silver_aardwold_optimized" || name == "cc_small_fp8_optimized") {
-            if (key == "layers")
-                if (const int v = nr::layers_value(value); v >= 0)
-                    (name == "cc_small_fp8_optimized" ? c.network.small_fp8_layers : c.network.silver_aardwold_layers) = v;
             continue;
         }
         // "auto" (every [wilsjo2] key a new file writes): the key's default, as layer_config takes it - not a bad number
@@ -1700,26 +1692,9 @@ void write_network(FILE* f, const NetworkConfig& n) {
         "; 16 = 16-bit, as NVIDIA's DLL keeps it; half the memory (default)\n"
         "; 32 = 32-bit, as up to 0.0.8.1 (4K: 133 MB more a network, 66 MB more each further pass)\n"
         "; With several passes the two can differ in fine detail. Applied at once (the previous result starts afresh)\n"
-        "\n"
-        "[CC_SILVER_AARDWOLD_OPTIMIZED]\n"
-        "Layers = %d\n"
-        "; How many of CC_SILVER_AARDWOLD_OPTIMIZED's layers run in a faster form. It changes only how the network\n"
-        "; computes, not the resolution; every level's picture stays very close to CC_SILVER_AARDWOLD's. 0 = Quality: none\n"
-        "; in int4, every layer at CC_SILVER_AARDWOLD's precision;\n"
-        "; 1 = Balanced: some of them in int4; 2 = Performance: also fixed attention on the first full-resolution\n"
-        "; layers; 3 = Ultra Performance (default): also more int4 layers, the fastest.\n"
-        "; On the ReShade routes 1, 2 and 3 need the INT4 launch options the installer printed (without\n"
-        "; them it runs with 0). Changed in game, the network is built again\n"
-        "\n"
-        "[CC_SMALL_FP8_OPTIMIZED]\n"
-        "Layers = %d\n"
-        "; The same for CC_SMALL_FP8_OPTIMIZED. 0 and 1 = Quality (default); 2 = Performance: fixed attention on\n"
-        "; the first full-resolution layer and, at 4K-class resolutions, fewer keys in some attention heads; 3 = Ultra\n"
-        "; Performance: also int4 layers in the middle of the network, the fastest (on the ReShade routes it needs the INT4\n"
-        "; launch options; without them it runs with 2). Changed in game, the network is built again\n"
         "\n", nr::network_codename(n.model), n.hotkey.c_str(), n.sound ? 1 : 0, residency_name(n.residency),
         n.motion_without_depth ? 1 : 0, n.resize_history ? 1 : 0, n.style_grade ? 1 : 0, n.style_grade_accel ? 1 : 0, osd_name(n.osd),
-        n.memory_guard ? 1 : 0, n.history_f16 ? 16 : 32, n.silver_aardwold_layers, n.small_fp8_layers);
+        n.memory_guard ? 1 : 0, n.history_f16 ? 16 : 32);
 }
 
 void write_preprocess(FILE* f, const PreprocessConfig& p) {
@@ -1977,32 +1952,9 @@ void play_network_cue(int n) {
     else play_note(nr::network_small_fp8_optimized(n) ? 1320.0f : 880.0f);
 }
 
-// What runs instead of a network that cannot: the same model's other network first (an optimized network at a lower
-// level - Ultra Performance, Performance, Balanced, Quality - before its model), else the other model.
-int NetworkSwitch::fallback(int n) const {
-    static const int order[nr::kNetworkChoices][4] = {
-        {nr::kSilverAardwold, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwoldOptimized, nr::kSilverAardwoldOptimizedFp8},  // kSmallFp8
-        {nr::kSmallFp8, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwoldOptimized, nr::kSmallFp8},          // kSilverAardwold
-        {nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwold, nr::kSmallFp8, nr::kSmallFp8},                  // kSilverAardwoldOptimized
-        {nr::kSmallFp8, nr::kSilverAardwold, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwoldOptimized},   // kSmallFp8Optimized
-        {nr::kSilverAardwold, nr::kSmallFp8, nr::kSmallFp8, nr::kSmallFp8},                                    // kSilverAardwoldOptimizedFp8
-        {nr::kSilverAardwoldOptimized, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwold, nr::kSmallFp8},   // kSilverAardwoldOptimizedPerformance
-        {nr::kSilverAardwoldOptimizedPerformance, nr::kSilverAardwoldOptimized, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwold},  // kSilverAardwoldOptimizedUltra
-        {nr::kSmallFp8Optimized, nr::kSmallFp8, nr::kSilverAardwold, nr::kSilverAardwoldOptimizedFp8},        // kSmallFp8OptimizedPerformance
-        {nr::kSmallFp8OptimizedPerformance, nr::kSmallFp8Optimized, nr::kSmallFp8, nr::kSilverAardwold}};     // kSmallFp8OptimizedUltra
-    for (int c : order[n]) if (available(c)) return c;
-    return n;
-}
-
-// A list entry as it runs now: an optimized network as its Layers key picks it (a lower level when that one cannot
-// run here).
+// The hotkey can skip an unavailable entry, but must never change its selected level.
 int NetworkSwitch::listed(int c) const {
-    int n = nr::network_with_levels(c, file_.silver_aardwold_layers, file_.small_fp8_layers);
-    if (n == nr::kSmallFp8OptimizedUltra && !available(n)) n = nr::kSmallFp8OptimizedPerformance;
-    if (n == nr::kSmallFp8OptimizedPerformance && !available(n)) return nr::kSmallFp8Optimized;
-    if (n == nr::kSilverAardwoldOptimizedUltra && !available(n)) n = nr::kSilverAardwoldOptimizedPerformance;
-    if (n == nr::kSilverAardwoldOptimizedPerformance && !available(n)) n = nr::kSilverAardwoldOptimized;
-    return n == nr::kSilverAardwoldOptimized && !available(n) ? nr::kSilverAardwoldOptimizedFp8 : n;
+    return nr::network_with_levels(c, file_.silver_aardwold_layers, file_.small_fp8_layers);
 }
 
 int NetworkSwitch::next_available(int from) const {   // in the order they are listed (nr::kNetworkList)
@@ -2017,13 +1969,7 @@ int NetworkSwitch::next_available(int from) const {   // in the order they are l
 void NetworkSwitch::unavailable(int n, const std::string& why) {
     if (n < 0 || n >= nr::kNetworkChoices || reason_[n] == why) return;
     reason_[n] = why;
-    if (!why.empty()) {
-        log("[nr] %s is not available in this run: %s", nr::network_label(n), why.c_str());
-        if (want_ == n) {
-            want_ = fallback(n);
-            log("[nr] running %s instead", nr::network_label(want_));
-        }
-    }
+    if (!why.empty()) log("[nr] %s is not available in this run: %s", nr::network_label(n), why.c_str());
 }
 
 // One key of section `section_name` in the file, everything else as it was (the line rewritten in place, or added to the
@@ -2107,13 +2053,12 @@ int NetworkSwitch::frame(const std::string& ini) {
             const unsigned long n = GetEnvironmentVariableA("DLSSNR_MODEL", e, sizeof e);
             const int env = n && n < sizeof e ? nr::network_with_levels(nr::network_choice(e), file_.silver_aardwold_layers, file_.small_fp8_layers) : -1;
             want_ = env >= 0 ? env : file_.model;
-            if (!available(want_)) want_ = fallback(want_);
             log("[nr] network %s at start (%s)%s", nr::network_label(want_), env >= 0 ? "DLSSNR_MODEL" : "dlssnr-amd.ini",
                 file_.hotkey.empty() ? "" : (", Hotkey " + file_.hotkey + " cycles through the networks").c_str());
         } else if (changed && file_.model != want_) {
             // Model changed in the file while the game runs (NR Control, or edited): switch as the hotkey does
-            if (available(file_.model)) {
-                want_ = file_.model;
+            want_ = file_.model;
+            if (available(want_)) {
                 log("[nr] network %s (dlssnr-amd.ini)", nr::network_label(want_));
                 if (file_.sound) play_network_cue(want_);
             } else {

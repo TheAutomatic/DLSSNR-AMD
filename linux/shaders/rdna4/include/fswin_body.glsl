@@ -1,3 +1,316 @@
+#if NR_SILVER_ALT
+#undef NR_WINDOW_TILE
+#define NR_WINDOW_TILE(q) (q)
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_DECODER
+#undef NR_WINDOW_TILE
+#define NR_WINDOW_TILE(q) (q)
+#if NR_HWAVES || NR_C!=32 || NR_HF!=8 || NR_KCF!=8 || NR_CF!=2 || NR_MF!=4 || NR_WPF || NR_B70_HEAD || NR_STREAM_C32 || NR_ACC_F16 || NR_F16_MMA || !NR_ACT_F32 || NR_ACTIVATION_LUT || !NR_PACK_C32 || !NR_PTX_ACC
+#error Unexpected single head activation layout
+#endif
+#if NR_MIXED_MLP!=0
+#error Unexpected contraction mask
+#endif
+#if !NR_ACT_F32 || NR_F16_MMA || NR_ACC_F16 || NR_ACTIVATION_LUT || NR_HWAVES || NR_C!=32 || NR_HF!=8 || !NR_PACK_C32 || NR_STREAM_C32 || NR_MIXED_MLP || defined(NR_KEEP_ACT)
+#error Expected C32 decoder
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_DS128
+#if NR_PBATCH!=1 || !NR_HWAVES || !NR_V_REGS || NR_SWQ4 || NR_SWI4 || NR_ACTIVATION_LUT || NR_DF!=2 || NR_PACKED_DENSE!=7 || NR_QK_TOGETHER!=1 || NR_MF!=4
+#error Expected four tiles and head split
+#endif
+#if !NR_EDGE_BODIES || !NR_HWAVES || !NR_EDGE_KEYS || NR_WIN!=64 || NR_MF!=4 || NR_JF!=4 || !NR_BAKED_EXP_BIAS
+#error Expected four-tile Swin window
+#endif
+#undef NR_WINDOW_TILE
+#undef RC_VERTICAL
+#if NR_LIVE==15
+#define NR_WINDOW_TILE(q) (q)
+#define RC_VERTICAL false
+#elif NR_LIVE==3
+#define NR_WINDOW_TILE(q) (rc_first^(rc_transpose?((((q)&1u)<<1u)|((q)>>1u)):(q)))
+#define RC_VERTICAL rc_transpose
+#else
+#error Unexpected shape
+#endif
+#if !NR_PERSIST || NR_C!=128 || !NR_HWAVES || !NR_ACT_F32 || NR_ACTIVATION_LUT || NR_EXPAND_GROUP!=4 || NR_HGF!=8 || NR_SWI4 || NR_DF!=2 || NR_HEADS!=4
+#error Unexpected persistent head layout
+#endif
+#if !defined(NR_PACKED_EXPAND) || !(NR_PACKED_DENSE & 1) || NR_MF!=4 || NR_ACC_F16 || NR_F16_MMA || NR_DIAG_WFOLD || defined(NR_FRAGDUMP_OFF)
+#error Unexpected activation transport
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_DS256
+#if NR_PBATCH!=1 || !NR_HWAVES || !NR_V_REGS || NR_SWQ4 || NR_SWI4 || NR_ACTIVATION_LUT || NR_DF!=2 || NR_PACKED_DENSE!=7 || NR_QK_TOGETHER!=1 || NR_MF!=4
+#error Expected four tiles and head split
+#endif
+#if !NR_EDGE_BODIES || !NR_HWAVES || !NR_EDGE_KEYS || NR_WIN!=64 || NR_MF!=4 || NR_JF!=4 || !NR_BAKED_EXP_BIAS
+#error Expected four-tile Swin window
+#endif
+#undef NR_WINDOW_TILE
+#undef RC_VERTICAL
+#if NR_LIVE==15
+#define NR_WINDOW_TILE(q) (q)
+#define RC_VERTICAL false
+#elif NR_LIVE==3
+#define NR_WINDOW_TILE(q) (rc_first^(rc_transpose?((((q)&1u)<<1u)|((q)>>1u)):(q)))
+#define RC_VERTICAL rc_transpose
+#else
+#error Unexpected shape
+#endif
+#if !NR_PERSIST || NR_C!=256 || !NR_HWAVES || !NR_ACT_F32 || NR_ACTIVATION_LUT || NR_EXPAND_GROUP!=4 || NR_HGF!=8 || NR_SWI4 || NR_DF!=2 || NR_HEADS!=8
+#error Unexpected persistent head layout
+#endif
+#if !defined(NR_PACKED_EXPAND) || !(NR_PACKED_DENSE & 1) || NR_MF!=4 || NR_ACC_F16 || NR_F16_MMA || NR_DIAG_WFOLD || defined(NR_FRAGDUMP_OFF)
+#error Unexpected segmented expansion
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_DS64 || NR_SILVER_UP256
+#if NR_PBATCH!=1 || !NR_HWAVES || !NR_V_REGS || NR_SWQ4 || NR_SWI4 || NR_ACTIVATION_LUT || NR_DF!=2 || NR_PACKED_DENSE!=7 || NR_QK_TOGETHER!=1 || NR_MF!=4
+#error Expected four tiles and head split
+#endif
+#if !NR_EDGE_BODIES || !NR_HWAVES || !NR_EDGE_KEYS || NR_WIN!=64 || NR_MF!=4 || NR_JF!=4 || !NR_BAKED_EXP_BIAS
+#error Expected four-tile Swin window
+#endif
+#undef NR_WINDOW_TILE
+#undef RC_VERTICAL
+#if NR_LIVE==15
+#define NR_WINDOW_TILE(q) (q)
+#define RC_VERTICAL false
+#elif NR_LIVE==3
+#define NR_WINDOW_TILE(q) (rc_first^(rc_transpose?((((q)&1u)<<1u)|((q)>>1u)):(q)))
+#define RC_VERTICAL rc_transpose
+#else
+#error Unexpected shape
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_END
+#undef NR_WINDOW_TILE
+#define NR_WINDOW_TILE(q) (q)
+#if !NR_PTX_ACC || NR_HWAVES || NR_STREAM_C32 || NR_C!=32 || defined(NR_INPUT_F16) || NR_ACC_F16 || NR_F16_MMA
+#error activation bank cannot use an implicit residual
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_LINE
+#undef NR_WINDOW_TILE
+#define NR_WINDOW_TILE(q) (q)
+#if !NR_HWAVES || !NR_ACT_F32 || NR_EXPAND_GROUP!=4 || NR_HGF!=8 || NR_ACTIVATION_LUT
+#error wrong nonlinear bank
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_PAIR
+#undef NR_WINDOW_TILE
+#define NR_WINDOW_TILE(q) (q)
+#if NR_HWAVES || NR_C!=32 || NR_HF!=8 || NR_KCF!=8 || NR_CF!=2 || NR_MF!=4 || NR_WPF || NR_B70_HEAD || NR_STREAM_C32 || NR_ACC_F16 || NR_F16_MMA || !NR_ACT_F32 || NR_ACTIVATION_LUT || !NR_PACK_C32 || !NR_PTX_ACC
+#error Unexpected single head activation layout
+#endif
+#if NR_MIXED_MLP!=1
+#error Unexpected contraction mask
+#endif
+#if !NR_PTX_ACC || NR_HWAVES || NR_STREAM_C32 || NR_C!=32 || defined(NR_INPUT_F16) || NR_ACC_F16 || NR_F16_MMA
+#error activation bank cannot use an implicit residual
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_POST
+#undef NR_WINDOW_TILE
+#define NR_WINDOW_TILE(q) (q)
+#if !NR_B70_HEAD || NR_STREAM_C32 || NR_WPF || NR_HF != 8
+#error wrong output bank
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_PRE
+#undef NR_WINDOW_TILE
+#define NR_WINDOW_TILE(q) (q)
+#if !NR_QUANT_PAIRED || NR_QUANT_MODE!=4 || !NR_OOB_BRANCH || NR_LIFT_ACC16 || (NR_PRE_FULL!=0 && NR_PRE_FULL!=71) || !NR_MIXED_MLP || NR_HWAVES || NR_MF!=4 || NR_CF!=2 || NR_F16_MMA
+#error Unexpected b0 half schedule
+#endif
+#if !defined(NR_INPUT_F16) || !defined(NR_FUSED_IMAGE_INPUT)
+#error Expected the original 16-channel features
+#endif
+#if !defined(NR_FUSED_IMAGE_INPUT) || !defined(NR_INPUT_F16) || NR_C!=32 || NR_HWAVES || NR_WPF || NR_STREAM_C32 || !NR_PACK_C32 || NR_F16_MMA || NR_ACC_F16 || !NR_PTX_ACC || !NR_MIXED_MLP
+#error unsupported direct first activation
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_UP128
+#if NR_PBATCH!=1 || !NR_HWAVES || !NR_V_REGS || NR_SWQ4 || NR_SWI4 || NR_ACTIVATION_LUT || NR_DF!=2 || NR_PACKED_DENSE!=7 || NR_QK_TOGETHER!=1 || NR_MF!=4
+#error Expected four tiles and head split
+#endif
+#if !NR_EDGE_BODIES || !NR_HWAVES || !NR_EDGE_KEYS || NR_WIN!=64 || NR_MF!=4 || NR_JF!=4 || !NR_BAKED_EXP_BIAS
+#error Expected four-tile Swin window
+#endif
+#undef NR_WINDOW_TILE
+#undef RC_VERTICAL
+#if NR_LIVE==15
+#define NR_WINDOW_TILE(q) (q)
+#define RC_VERTICAL false
+#elif NR_LIVE==3
+#define NR_WINDOW_TILE(q) (rc_first^(rc_transpose?((((q)&1u)<<1u)|((q)>>1u)):(q)))
+#define RC_VERTICAL rc_transpose
+#else
+#error Unexpected shape
+#endif
+#if !NR_PERSIST || NR_C!=128 || !NR_HWAVES || !NR_ACT_F32 || NR_ACTIVATION_LUT || NR_EXPAND_GROUP!=4 || NR_HGF!=8 || NR_SWI4 || NR_DF!=2 || NR_HEADS!=4
+#error Unexpected persistent head layout
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#elif NR_SILVER_UP64
+#if NR_PBATCH!=1 || !NR_HWAVES || !NR_V_REGS || NR_SWQ4 || NR_SWI4 || NR_ACTIVATION_LUT || NR_DF!=2 || NR_PACKED_DENSE!=7 || NR_QK_TOGETHER!=1 || NR_MF!=4
+#error Expected four tiles and head split
+#endif
+#if !NR_EDGE_BODIES || !NR_HWAVES || !NR_EDGE_KEYS || NR_WIN!=64 || NR_MF!=4 || NR_JF!=4 || !NR_BAKED_EXP_BIAS
+#error Expected four-tile Swin window
+#endif
+#undef NR_WINDOW_TILE
+#undef RC_VERTICAL
+#if NR_LIVE==15
+#define NR_WINDOW_TILE(q) (q)
+#define RC_VERTICAL false
+#elif NR_LIVE==3
+#define NR_WINDOW_TILE(q) (rc_first^(rc_transpose?((((q)&1u)<<1u)|((q)>>1u)):(q)))
+#define RC_VERTICAL rc_transpose
+#else
+#error Unexpected shape
+#endif
+#if !NR_PERSIST || NR_C!=64 || !NR_HWAVES || !NR_ACT_F32 || NR_ACTIVATION_LUT || NR_EXPAND_GROUP!=4 || NR_HGF!=8 || NR_SWI4 || NR_DF!=2 || NR_HEADS!=2
+#error Unexpected persistent head layout
+#endif
+#if NR_BIAS_TABLE || NR_BIAS_SEED || NR_SWIN_BIAS_F16 || NR_EXP_NOHI_HEAD == 1 || NR_QK_SCALE_FAST!=5 || NR_ATT_F16 || NR_F16_MMA || NR_WSHARE>1
+#error Wrong QK topology
+#endif
+#if NR_C32_QK16
+#define NR_C32_SCORE_TILES 1
+#else
+#define NR_C32_SCORE_TILES NR_DF
+#endif
+#if NR_C32_V16
+#define NR_C32_VALUE_TILES 1
+#else
+#define NR_C32_VALUE_TILES NR_DF
+#endif
+#endif
 // CC_SMALL_FP8_OPTIMIZED (pipelines-CC_SMALL_FP8_OPTIMIZED.json): NR_FIXP, the window's probability matrix is one fixed
 // 64x64 e4m3 table a layer ([query][key], 16384 bytes after the bias; written by the host for fixed-attention.txt's
 // pipelines) read as the PV product's B fragments - no QK^T, no softmax, the Q/K projections dead. NR_VOMERGE: with one
@@ -19,15 +332,31 @@
 // runs windows whose four tiles are in the image (in-image tile sets are
 // rectangles, so no other mask reaches it), so its out-of-image tests are constant
 // false. Other bodies and non-edge-body kernels keep the runtime test.
+#if NR_SILVER
+#else
+#ifdef NR_EDGE_TILE
+#define NR_WINDOW_TILE(i) NR_EDGE_TILE(i)
+#else
+#define NR_WINDOW_TILE(i) (i)
+#endif
+#endif
 #undef NR_TOOB
 #if defined(NR_LIVE15_NOOOB) && NR_EDGE_BODIES && defined(NR_LIVE)
 #if NR_LIVE15_NOOOB && NR_LIVE == 15
 #define NR_TOOB(q) false
 #else
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
 #define NR_TOOB(q) nr_tile_oob(q)
+#else
+#define NR_TOOB(q) nr_tile_oob(NR_WINDOW_TILE(q))
+#endif
 #endif
 #else
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
 #define NR_TOOB(q) nr_tile_oob(q)
+#else
+#define NR_TOOB(q) nr_tile_oob(NR_WINDOW_TILE(q))
+#endif
 #endif
     const uint wbase = nr_wx * uint(NR_WIN * NR_C);
 #if NR_HWAVES
@@ -224,7 +553,7 @@
     uint tbase[NR_MF];
     for (int m = 0; m < NR_MF; ++m)
 #if NR_IMAGE
-        tbase[m] = pc.x_off + nr_tile_base((tok0 + uint(m) * 16u) / 16u);
+        tbase[m] = pc.x_off + nr_tile_base(NR_WINDOW_TILE((tok0 + uint(m) * 16u) / 16u));
 #else
         tbase[m] = NR_TILE(pc.x_off + wbase, tok0 + uint(m) * 16u, 0u, uint(NR_C));
 #endif
@@ -242,10 +571,18 @@
 #ifdef NR_INPUT_F16
     NR_FRAG_B16 xh[NR_MF][NR_CF];
 #endif
+#if NR_SILVER && !(NR_SILVER_PRE)
 #ifdef NR_FUSED_IMAGE_INPUT
     NR_FRAG_B16 image_features[NR_MF];
     for(int m=0;m<NR_MF;++m)
         NR_LOAD_B(image_features[m],input_features,(tok0+uint(m)*16u)*16u,16u);
+#endif
+#elif NR_SILVER_PRE
+#ifdef NR_FUSED_IMAGE_INPUT
+    NR_FRAG_B16 image_features[NR_MF];
+    for(int m=0;m<NR_MF;++m)
+        image_features[m]=b0_input[m];
+#endif
 #endif
 #if NR_HWAVES
     // Stage the window's x once. Wave h takes channel fragments
@@ -266,7 +603,13 @@
                 for (int j = 0; j < 8; ++j) dst[j] = src[j];
                 if (NR_TOOB(uint(m)))
                     for (int j = 0; j < 8; ++j) dst[j] = NR_E4M3(0.0);
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                 NR_STORE_ACC_COL(dst, lds_x, NR_LXB_ (uint(m) * uint(NR_CF) + k) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                {const uint win_i=((( (uint(m) * uint(NR_CF) + k) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) lds_x[win_i+uint(z)]=dst[z];}
+#else
+                NR_WINDOW_STORE(dst, lds_x, NR_LXB_ (uint(m) * uint(NR_CF) + k) * 256u, 16u);
+#endif
             }
     } else
 #endif
@@ -275,7 +618,11 @@
             const uint k = uint(nrhw_h * NR_DF + d);
             NR_FRAG_B src;
 #ifdef NR_FUSED_UPS_BLEND
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             const uint q=uint(m);
+#else
+            const uint q=NR_WINDOW_TILE(uint(m));
+#endif
             const uint tx=uint(clamp(2*int(nr_wx)+pc.shift+int(q&1u),0,int(pc.tiles_x)-1));
             const uint ty=uint(clamp(2*int(nr_wy)+pc.shift_y+int(q>>1u),0,int(pc.tiles_y)-1));
             const uint slot=lane%16u,dx=slot%4u,dy=slot/4u;
@@ -329,7 +676,13 @@
             if (NR_TOOB(uint(m)))
                 for (int j = 0; j < 8; ++j) dst[j] = NR_E4M3(0.0);
 #endif
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             NR_STORE_ACC_COL(dst, lds_x, NR_LXB_ (uint(m) * uint(NR_CF) + k) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            {const uint win_i=((( (uint(m) * uint(NR_CF) + k) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) lds_x[win_i+uint(z)]=dst[z];}
+#else
+            NR_WINDOW_STORE(dst, lds_x, NR_LXB_ (uint(m) * uint(NR_CF) + k) * 256u, 16u);
+#endif
         }
 #if NR_SWI4
     // NR_SWI4: this wave's 32 channels (one int4 k step, 2g) of every token tile, from its own lds_x
@@ -345,7 +698,13 @@
             for (int d = 0; d < 2; ++d) {
                 const uint k = uint(nrhw_h * 2 + d);
                 NR_FRAG_B xf;
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                 NR_LOAD_B(xf, lds_x, NR_LXB_ (uint(m) * uint(NR_CF) + k) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                {const uint win_i=((( (uint(m) * uint(NR_CF) + k) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) xf[z]=lds_x[win_i+uint(z)];}
+#else
+                NR_WINDOW_LOAD_B(xf, lds_x, NR_LXB_ (uint(m) * uint(NR_CF) + k) * 256u, 16u);
+#endif
                 float v_[8];
                 for (int j = 0; j < 8; ++j) v_[j] = float(xf[j]);
 #if NR_SWI4_ROT == 8
@@ -405,10 +764,15 @@
         for (int k = 0; k < NR_CF; ++k) {
             const uint paddr = pc.blend_p_off + (nr_it * uint(NR_CF) + uint(k)) * 256u + nr_is * 16u + rbase;
             const fe4m3vec4 pv4[2] = {blend_e4m3x4[paddr / 4u], blend_e4m3x4[paddr / 4u + 1u]};
+#if NR_GAIN_U4
+            const uvec4 nr_gm4 = wgt_u4[(pc.blend_g_off + uint(NR_C) + uint(k) * 16u + rbase) >> 3u];
+#endif
             for (int j = 0; j < 8; j += 2) {
                 const uint ch = uint(k) * 16u + rbase + uint(j);
                 const f16vec2 pv2 = unpackFloat2x16(packHalf2x16(vec2(float(pv4[j / 4][j % 4]), float(pv4[j / 4][j % 4 + 1]))));
-#if NR_POST_GAINBC
+#if NR_GAIN_U4
+                const f16vec2 gm2 = unpackFloat2x16(nr_gm4[j / 2]);
+#elif NR_POST_GAINBC
                 const f16vec2 gm2 = NR_GAIN_MAIN(k, j);
 #else
                 const f16vec2 gm2 = f16vec2(wgt_f16[pc.blend_g_off + uint(NR_C) + ch], wgt_f16[pc.blend_g_off + uint(NR_C) + ch + 1u]);
@@ -425,10 +789,15 @@
                 const uint saddr = pc.blend_s_off + (nr_stile * uint(NR_CF) + uint(k)) * 256u + nr_slot * 16u + rbase;
                 const fe4m3vec4 sv4[2] = {blend_e4m3x4[saddr / 4u], blend_e4m3x4[saddr / 4u + 1u]};
                 const uint nr_sup = (gl_SubgroupInvocationID & 0x1Au) | (uint(m) & 1u) | ((uint(m) >> 1u) << 2u);
+#if NR_GAIN_U4
+                const uvec4 nr_gs4 = wgt_u4[(pc.blend_g_off + uint(k) * 16u + rbase) >> 3u];
+#endif
                 for (int j = 0; j < 8; j += 2) {
                     const uint ch = uint(k) * 16u + rbase + uint(j);
                     const f16vec2 sv2 = unpackFloat2x16(packHalf2x16(vec2(float(sv4[j / 4][j % 4]), float(sv4[j / 4][j % 4 + 1]))));
-#if NR_POST_GAINBC
+#if NR_GAIN_U4
+                    const f16vec2 gs2 = unpackFloat2x16(nr_gs4[j / 2]);
+#elif NR_POST_GAINBC
                     const f16vec2 gs2 = NR_GAIN_SKIP(k, j);
 #else
                     const f16vec2 gs2 = f16vec2(wgt_f16[pc.blend_g_off + ch], wgt_f16[pc.blend_g_off + ch + 1u]);
@@ -441,8 +810,89 @@
                     xh[m][k][j] = xh2.x; xh[m][k][j + 1] = xh2.y;
                 }
             }
+#if NR_SMALL_POST
+    } else {
+        for (int m = 0; m < NR_MF; ++m)
+            for (int k = 0; k < NR_CF; ++k) {
+
+            // Gather the same half blend as upsample_blend.comp mode 6.
+            // Retain both product roundings and the sum rounding.
+            const uint q=(tok0+uint(m)*16u)/16u;
+            const uint tx=uint(clamp(2*int(nr_wx)+pc.shift+int(q&1u),0,int(pc.tiles_x)-1));
+            const uint ty=uint(clamp(2*int(nr_wy)+pc.shift_y+int(q>>1u),0,int(pc.tiles_y)-1));
+            const uint slot=lane%16u, dx=slot%4u,dy=slot/4u;
+            const uint ipx=min((4u*tx+dx)/2u,pc.blend_itiles_x*4u-1u);
+            const uint ipy=min((4u*ty+dy)/2u,pc.blend_itiles_y*4u-1u);
+            const uint itile=(ipy/4u)*pc.blend_itiles_x+ipx/4u;
+            const uint islot=(ipy%4u)*4u+ipx%4u;
+            const uint stw=pc.blend_stiles_x!=0u?pc.blend_stiles_x:pc.blend_tiles_x;
+            const uint stile=ty*stw+tx;
+#if NR_BLEND_VECTOR_LOAD
+            // The eight channels belong to one aligned half-fragment. Fetch
+            // them as two dwords instead of eight independent byte loads.
+            const uint paddr=pc.blend_p_off+(itile*uint(NR_CF)+uint(k))*256u+islot*16u+rbase;
+            const uint saddr=pc.blend_s_off+(stile*uint(NR_CF)+uint(k))*256u+slot*16u+rbase;
+            fe4m3vec4 pv4[2], sv4[2];
+            for (int v=0;v<2;++v) {
+                pv4[v]=blend_e4m3x4[paddr/4u+uint(v)];
+                sv4[v]=blend_e4m3x4[saddr/4u+uint(v)];
+            }
+#endif
+#if NR_POST_BLEND_PK && NR_BLEND_VECTOR_LOAD
+            // The same blend two channels an instruction. The shipped
+            // code is mp = f16(pv*g_main) then fma(sv, g_skip, mp) (ACO fuses
+            // the skip product into the add), and pk_mul/pk_fma round exactly
+            // like v_mul_f16/v_fma_f16. e4m3 -> f16 is exact, so the
+            // round-toward-zero pair pack loses nothing.
+            for(int j=0;j<8;j+=2) {
+                const uint ch=uint(k)*16u+rbase+uint(j);
+                const f16vec2 pv2=unpackFloat2x16(packHalf2x16(vec2(
+                    float(pv4[j/4][j%4]), float(pv4[j/4][j%4+1]))));
+                const f16vec2 sv2=unpackFloat2x16(packHalf2x16(vec2(
+                    float(sv4[j/4][j%4]), float(sv4[j/4][j%4+1]))));
+#if NR_BLEND_G32
+                const f16vec2 gm2=unpackFloat2x16(wgt_u32[(pc.blend_g_off+uint(NR_C)+ch)>>1u]);
+                const f16vec2 gs2=unpackFloat2x16(wgt_u32[(pc.blend_g_off+ch)>>1u]);
+#else
+                const f16vec2 gm2=f16vec2(wgt_f16[(pc.blend_g_off&~7u)+uint(NR_C)+ch],
+                                          wgt_f16[(pc.blend_g_off&~7u)+uint(NR_C)+ch+1u]);
+                const f16vec2 gs2=f16vec2(wgt_f16[(pc.blend_g_off&~7u)+ch],
+                                          wgt_f16[(pc.blend_g_off&~7u)+ch+1u]);
+#endif
+                const f16vec2 xh2=fma(sv2,gs2,pv2*gm2);
+                xh[m][k][j]=xh2.x; xh[m][k][j+1]=xh2.y;
+            }
+            if(false)
+#endif
+            for(int j=0;j<8;++j) {
+                const uint ch=uint(k)*16u+rbase+uint(j);
+#if NR_BLEND_VECTOR_LOAD
+                const NR_F16 pv=NR_F16(pv4[j/4][j%4]);
+                const NR_F16 sv=NR_F16(sv4[j/4][j%4]);
+#else
+                const NR_F16 pv=NR_F16(act_e4m3[pc.blend_p_off+(itile*uint(NR_CF)+uint(k))*256u+islot*16u+rbase+uint(j)]);
+                const NR_F16 sv=NR_F16(act_e4m3[pc.blend_s_off+(stile*uint(NR_CF)+uint(k))*256u+slot*16u+rbase+uint(j)]);
+#endif
+                NR_F16 mp=NR_F16(pv*wgt_f16[(pc.blend_g_off&~7u)+uint(NR_C)+ch]);
+                NR_F16 sp=NR_F16(sv*wgt_f16[(pc.blend_g_off&~7u)+ch]);
+                xh[m][k][j]=NR_F16(mp+sp);
+            }
+
+                if (NR_TOOB((tok0 + uint(m) * 16u) / 16u))
+                    for (int j = 0; j < 8; ++j) xh[m][k][j] = NR_F16(0.0);
+            }
+#endif
     }
 #endif
+#if NR_SMALL_POST
+    for (int m = 0; m < NR_MF; ++m)
+        for (int k = 0; k < NR_CF; ++k)
+            for (int j = 0; j < 8; j += 2) {
+                fe4m3vec2 q = NR_QP_XB(f16vec2(xh[m][k][j], xh[m][k][j + 1]));
+                xb[m][k][j] = q.x; xb[m][k][j + 1] = q.y;
+            }
+#elif NR_SILVER && !(NR_SILVER_PRE)
+
     for (int m = 0; m < NR_MF; ++m)
         for (int k = 0; k < NR_CF; ++k) {
 #ifdef NR_INPUT_F16
@@ -498,7 +948,9 @@
 #endif
                     const f16vec2 sv2=unpackFloat2x16(packHalf2x16(vec2(
                         float(sv4[j/4][j%4]), float(sv4[j/4][j%4+1]))));
-#if NR_BLEND_G32
+#if NR_GAIN_U4
+                    const f16vec2 g2=unpackFloat2x16(wgt_u4[(pc.blend_g_off+uint(k)*16u+rbase)>>3u][j/2]);
+#elif NR_BLEND_G32
                     const f16vec2 g2=unpackFloat2x16(wgt_u32[(pc.blend_g_off+ch)>>1u]);
 #else
                     const f16vec2 g2=f16vec2(wgt_f16[pc.blend_g_off+ch],wgt_f16[pc.blend_g_off+ch+1u]);
@@ -653,7 +1105,406 @@
                 for(int j=0;j<8;++j)xb[m][k][j]=NR_E4M3(0.0);
 #endif
 #endif
+#elif NR_SILVER_PRE
+    { const int m=0, k=0;
+        NR_FRAG_A16 lift;
+        NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+        NR_FRAG_ACC lifted=NR_ACC_ZERO;
+        NR_MMA(lifted,lift,image_features[m]);
+        for(int j=0;j<8;++j) { NR_F16 t=NR_F16(lifted[j]); xh[m][k][j]=t; }
+    }
+    { const int m=0, k=1;
+        NR_FRAG_A16 lift;
+        NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+        NR_FRAG_ACC lifted=NR_ACC_ZERO;
+        NR_MMA(lifted,lift,image_features[m]);
+        for(int j=0;j<8;++j) { NR_F16 t=NR_F16(lifted[j]); xh[m][k][j]=t; }
+    }
+    { const int m=1, k=0;
+        NR_FRAG_A16 lift;
+        NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+        NR_FRAG_ACC lifted=NR_ACC_ZERO;
+        NR_MMA(lifted,lift,image_features[m]);
+        for(int j=0;j<8;++j) { NR_F16 t=NR_F16(lifted[j]); xh[m][k][j]=t; }
+    }
+    { const int m=1, k=1;
+        NR_FRAG_A16 lift;
+        NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+        NR_FRAG_ACC lifted=NR_ACC_ZERO;
+        NR_MMA(lifted,lift,image_features[m]);
+        for(int j=0;j<8;++j) { NR_F16 t=NR_F16(lifted[j]); xh[m][k][j]=t; }
+    }
+    { const int m=2, k=0;
+        NR_FRAG_A16 lift;
+        NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+        NR_FRAG_ACC lifted=NR_ACC_ZERO;
+        NR_MMA(lifted,lift,image_features[m]);
+        for(int j=0;j<8;++j) { NR_F16 t=NR_F16(lifted[j]); xh[m][k][j]=t; }
+    }
+    { const int m=2, k=1;
+        NR_FRAG_A16 lift;
+        NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+        NR_FRAG_ACC lifted=NR_ACC_ZERO;
+        NR_MMA(lifted,lift,image_features[m]);
+        for(int j=0;j<8;++j) { NR_F16 t=NR_F16(lifted[j]); xh[m][k][j]=t; }
+    }
+    { const int m=3, k=0;
+        NR_FRAG_A16 lift;
+        NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+        NR_FRAG_ACC lifted=NR_ACC_ZERO;
+        NR_MMA(lifted,lift,image_features[m]);
+        for(int j=0;j<8;++j) { NR_F16 t=NR_F16(lifted[j]); xh[m][k][j]=t; }
+    }
+    { const int m=3, k=1;
+        NR_FRAG_A16 lift;
+        NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+        NR_FRAG_ACC lifted=NR_ACC_ZERO;
+        NR_MMA(lifted,lift,image_features[m]);
+        for(int j=0;j<8;++j) { NR_F16 t=NR_F16(lifted[j]); xh[m][k][j]=t; }
+    }
+#if NR_PRE_FULL & 64
+    [[dont_flatten]] if(pc.tiles_x==0u)
+#else
+    [[dont_flatten]] if(NR_TOOB((tok0+uint(0)*16u)/16u) || NR_TOOB((tok0+uint(1)*16u)/16u) || NR_TOOB((tok0+uint(2)*16u)/16u) || NR_TOOB((tok0+uint(3)*16u)/16u))
+#endif
+    {
+#if NR_FWAVES!=1 || NR_THREADS!=32
+#error A uniform edge test is required
+#endif
+        subgroupBarrier();
+    { const int m=0;
+#if NR_PRE_FULL & 64
+        [[dont_flatten]] if(pc.tiles_x==0u)
+#else
+        [[dont_flatten]] if(NR_TOOB((tok0+uint(m)*16u)/16u))
+#endif
+        {
+            for(int j=0;j<8;++j) xh[m][0][j]=NR_F16(0.0);
+            for(int j=0;j<8;++j) xh[m][1][j]=NR_F16(0.0);
+#else
+#ifdef NR_FUSED_IMAGE_INPUT
+    // Lift in token order, then quantize the eight rounded halves together.
+    for (int m = 0; m < NR_MF; ++m)
+        for (int k = 0; k < NR_CF; ++k) {
+            NR_FRAG_A16 lift;
+            NR_LOAD_A(lift,wgt_f16,pc.image_lift_off+uint(k)*256u,16u);
+#if NR_LIFT_ACC16
+            // research: the lift's 16-term product into an f16 accumulator.
+            NR_FRAG_ACC16 lifted16=NR_FRAG_ACC16(0.0);NR_MMA(lifted16,lift,image_features[m]);
+            for(uint j=0u;j<8u;++j)xh[m][k][j]=lifted16[j];
+#else
+            NR_FRAG_ACC lifted=NR_ACC_ZERO;NR_MMA(lifted,lift,image_features[m]);
+#endif
+#if NR_LIFT_ACC16
+#elif NR_LIFT_PRECISE
+            // `precise` keeps the lift's native f16 rounding without the
+            // tile branch NR_PRE_FULL removes (see the bit-64 note below).
+            for(uint j=0u;j<8u;++j) { precise NR_F16 nr_lh=NR_F16(lifted[j]); xh[m][k][j]=nr_lh; }
+#else
+            for(uint j=0u;j<8u;++j)xh[m][k][j]=NR_F16(lifted[j]);
+#endif
         }
+#if NR_PRE_FULL & 64
+    // This opaque merge keeps the half conversion even on the full input grid.
+    [[dont_flatten]] if (pc.tiles_x == 0u)
+#else
+    [[dont_flatten]] if (NR_TOOB(0u) || NR_TOOB(1u) || NR_TOOB(2u) || NR_TOOB(3u))
+#endif
+    {
+        subgroupBarrier();
+        for (int m = 0; m < NR_MF; ++m)
+#if !(NR_PRE_FULL & 64)
+            if (NR_TOOB(uint(m)))
+#endif
+                for (int k = 0; k < NR_CF; ++k)
+                    for (int j = 0; j < 8; ++j) xh[m][k][j] = NR_F16(0.0);
+    }
+#endif
+    for (int m = 0; m < NR_MF; ++m)
+        for (int k = 0; k < NR_CF; ++k) {
+#ifdef NR_INPUT_F16
+#ifndef NR_FUSED_IMAGE_INPUT
+#if defined(NR_FUSED_UPS_BLEND)
+            const uint q=(tok0+uint(m)*16u)/16u;
+            const uint tx=uint(clamp(2*int(nr_wx)+pc.shift+int(q&1u),0,int(pc.tiles_x)-1));
+            const uint ty=uint(clamp(2*int(nr_wy)+pc.shift_y+int(q>>1u),0,int(pc.tiles_y)-1));
+            const uint slot=lane%16u,dx=slot%4u,dy=slot/4u;
+            const uint ipx=min((4u*tx+dx)/2u,pc.blend_itiles_x*4u-1u);
+            const uint ipy=min((4u*ty+dy)/2u,pc.blend_itiles_y*4u-1u);
+            const uint itile=(ipy/4u)*pc.blend_itiles_x+ipx/4u;
+            const uint islot=(ipy%4u)*4u+ipx%4u;
+            const uint stw=pc.blend_stiles_x!=0u?pc.blend_stiles_x:pc.blend_tiles_x;
+            const uint stile=ty*stw+tx;
+#if NR_UPS_BLEND_PK
+            // The scalar chain below compiles to one v_fma_f16 a channel
+            // (ACO contracts sv*g into the add); v_pk_fma_f16 rounds the same
+            // way per half. e4m3 -> f16 is exact, so the pair pack loses nothing.
+            {
+#if NR_UPS_SPF
+                const fe4m3vec4 sv4[2]={nr_spf[m][k][0], nr_spf[m][k][1]};
+#else
+                const uint saddr=pc.blend_s_off+(stile*uint(NR_CF)+uint(k))*256u+slot*16u+rbase;
+                const fe4m3vec4 sv4[2]={blend_e4m3x4[saddr/4u], blend_e4m3x4[saddr/4u+1u]};
+#endif
+                for(int j=0;j<8;j+=2) {
+                    const uint ch=uint(k)*16u+rbase+uint(j);
+#ifdef NR_FUSED_UPS_PROJECT
+                    const uint local_slot=((q>>1u)*2u+dy/2u)*4u+(q&1u)*2u+dx/2u;
+                    const uint pb=uint(k)*256u+local_slot*16u+rbase+uint(j);
+                    const f16vec2 pv2=f16vec2(ups_projected[pb],ups_projected[pb+1u]);
+#else
+                    const uint pb=pc.blend_p_off/2u+(itile*uint(NR_CF)+uint(k))*256u+islot*16u+rbase+uint(j);
+                    const f16vec2 pv2=f16vec2(act_f16[pb],act_f16[pb+1u]);
+#endif
+                    const f16vec2 sv2=unpackFloat2x16(packHalf2x16(vec2(
+                        float(sv4[j/4][j%4]), float(sv4[j/4][j%4+1]))));
+#if NR_GAIN_U4
+                    const f16vec2 g2=unpackFloat2x16(wgt_u4[(pc.blend_g_off+uint(k)*16u+rbase)>>3u][j/2]);
+#elif NR_BLEND_G32
+                    const f16vec2 g2=unpackFloat2x16(wgt_u32[(pc.blend_g_off+ch)>>1u]);
+#else
+                    const f16vec2 g2=f16vec2(wgt_f16[pc.blend_g_off+ch],wgt_f16[pc.blend_g_off+ch+1u]);
+#endif
+                    const f16vec2 xh2=fma(sv2,g2,pv2);
+                    xh[m][k][j]=xh2.x; xh[m][k][j+1]=xh2.y;
+                }
+            }
+            if(false)
+#endif
+            for(int j=0;j<8;++j) {
+                const uint ch=uint(k)*16u+rbase+uint(j);
+#ifdef NR_FUSED_UPS_PROJECT
+                const uint local_slot=((q>>1u)*2u+dy/2u)*4u+(q&1u)*2u+dx/2u;
+                NR_F16 pv=ups_projected[uint(k)*256u+local_slot*16u+rbase+uint(j)];
+#else
+                NR_F16 pv=act_f16[pc.blend_p_off/2u+(itile*uint(NR_CF)+uint(k))*256u+islot*16u+rbase+uint(j)];
+#endif
+                NR_F16 sv=NR_F16(act_e4m3[pc.blend_s_off+(stile*uint(NR_CF)+uint(k))*256u+slot*16u+rbase+uint(j)]);
+                NR_F16 sp=NR_F16(sv*wgt_f16[pc.blend_g_off+ch]);
+                xh[m][k][j]=NR_F16(pv+sp);
+            }
+#elif defined(NR_FUSED_POST_BLEND)
+#if NR_POST_REUSE
+            [[dont_flatten]] if (!nr_reuse) {
+#endif
+            // Gather the same half blend as upsample_blend.comp mode 6.
+            // Retain both product roundings and the sum rounding.
+            const uint q=(tok0+uint(m)*16u)/16u;
+            const uint tx=uint(clamp(2*int(nr_wx)+pc.shift+int(q&1u),0,int(pc.tiles_x)-1));
+            const uint ty=uint(clamp(2*int(nr_wy)+pc.shift_y+int(q>>1u),0,int(pc.tiles_y)-1));
+            const uint slot=lane%16u, dx=slot%4u,dy=slot/4u;
+            const uint ipx=min((4u*tx+dx)/2u,pc.blend_itiles_x*4u-1u);
+            const uint ipy=min((4u*ty+dy)/2u,pc.blend_itiles_y*4u-1u);
+            const uint itile=(ipy/4u)*pc.blend_itiles_x+ipx/4u;
+            const uint islot=(ipy%4u)*4u+ipx%4u;
+            const uint stw=pc.blend_stiles_x!=0u?pc.blend_stiles_x:pc.blend_tiles_x;
+            const uint stile=ty*stw+tx;
+#if NR_BLEND_VECTOR_LOAD
+            // The eight channels belong to one aligned half-fragment. Fetch
+            // them as two dwords instead of eight independent byte loads.
+            const uint paddr=pc.blend_p_off+(itile*uint(NR_CF)+uint(k))*256u+islot*16u+rbase;
+            const uint saddr=pc.blend_s_off+(stile*uint(NR_CF)+uint(k))*256u+slot*16u+rbase;
+            fe4m3vec4 pv4[2], sv4[2];
+            for (int v=0;v<2;++v) {
+                pv4[v]=blend_e4m3x4[paddr/4u+uint(v)];
+                sv4[v]=blend_e4m3x4[saddr/4u+uint(v)];
+            }
+#endif
+#if NR_POST_BLEND_PK && NR_BLEND_VECTOR_LOAD
+            // The same blend two channels an instruction. The shipped
+            // code is mp = f16(pv*g_main) then fma(sv, g_skip, mp) (ACO fuses
+            // the skip product into the add), and pk_mul/pk_fma round exactly
+            // like v_mul_f16/v_fma_f16. e4m3 -> f16 is exact, so the
+            // round-toward-zero pair pack loses nothing.
+            for(int j=0;j<8;j+=2) {
+                const uint ch=uint(k)*16u+rbase+uint(j);
+                const f16vec2 pv2=unpackFloat2x16(packHalf2x16(vec2(
+                    float(pv4[j/4][j%4]), float(pv4[j/4][j%4+1]))));
+                const f16vec2 sv2=unpackFloat2x16(packHalf2x16(vec2(
+                    float(sv4[j/4][j%4]), float(sv4[j/4][j%4+1]))));
+#if NR_BLEND_G32
+                const f16vec2 gm2=unpackFloat2x16(wgt_u32[(pc.blend_g_off+uint(NR_C)+ch)>>1u]);
+                const f16vec2 gs2=unpackFloat2x16(wgt_u32[(pc.blend_g_off+ch)>>1u]);
+#else
+                const f16vec2 gm2=f16vec2(wgt_f16[pc.blend_g_off+uint(NR_C)+ch],
+                                          wgt_f16[pc.blend_g_off+uint(NR_C)+ch+1u]);
+                const f16vec2 gs2=f16vec2(wgt_f16[pc.blend_g_off+ch],
+                                          wgt_f16[pc.blend_g_off+ch+1u]);
+#endif
+                const f16vec2 xh2=fma(sv2,gs2,pv2*gm2);
+                xh[m][k][j]=xh2.x; xh[m][k][j+1]=xh2.y;
+            }
+            if(false)
+#endif
+            for(int j=0;j<8;++j) {
+                const uint ch=uint(k)*16u+rbase+uint(j);
+#if NR_BLEND_VECTOR_LOAD
+                const NR_F16 pv=NR_F16(pv4[j/4][j%4]);
+                const NR_F16 sv=NR_F16(sv4[j/4][j%4]);
+#else
+                const NR_F16 pv=NR_F16(act_e4m3[pc.blend_p_off+(itile*uint(NR_CF)+uint(k))*256u+islot*16u+rbase+uint(j)]);
+                const NR_F16 sv=NR_F16(act_e4m3[pc.blend_s_off+(stile*uint(NR_CF)+uint(k))*256u+slot*16u+rbase+uint(j)]);
+#endif
+                NR_F16 mp=NR_F16(pv*wgt_f16[pc.blend_g_off+uint(NR_C)+ch]);
+                NR_F16 sp=NR_F16(sv*wgt_f16[pc.blend_g_off+ch]);
+                xh[m][k][j]=NR_F16(mp+sp);
+            }
+#if NR_POST_REUSE
+            }
+#endif
+#else
+            NR_LOAD_B(xh[m][k], act_f16,
+                      pc.x_off / 2u + tbase[m] - pc.x_off + uint(k) * 256u, 16u);
+#endif
+#if NR_OOB_BRANCH
+            // The tile test is wave-uniform. Flattened, it was eight
+            // `v_cndmask` a fragment (plus two on xb below) on every window;
+            // as a scalar branch it costs nothing where it is never taken.
+#if NR_PRE_FULL & 64
+            // The tile is always in range here (NR_PRE_FULL), but this
+            // branch is what keeps xh a real f16: without the merge NIR folds
+            // f2f32(f2f16(lifted)) away and the lift's f16 rounding (native)
+            // disappears - measured, -1.37 dB on the NVIDIA-replay controls.
+            // A condition the compiler cannot prove false keeps it; never taken.
+            [[dont_flatten]] if(pc.tiles_x == 0u)
+#else
+            [[dont_flatten]] if(NR_TOOB((tok0+uint(m)*16u)/16u))
+#endif
+#if NR_OOB_NOFLAT
+            {
+                // a store behind a condition that is never true keeps this
+                // a scalar branch; flattened, it was four v_cndmask a fragment.
+                for (int j=0;j<8;++j) xh[m][k][j]=NR_F16(0.0);
+                if (gl_NumWorkGroups.x == 0xffffffffu) act_e4m3[pc.o_off] = NR_E4M3(0.0);
+            }
+#else
+                for (int j=0;j<8;++j) xh[m][k][j]=NR_F16(0.0);
+#endif
+#endif
+#endif // !NR_FUSED_IMAGE_INPUT
+            for (int j=0;j<8;++j) {
+#if !NR_OOB_BRANCH
+                if(NR_TOOB((tok0+uint(m)*16u)/16u)) xh[m][k][j]=NR_F16(0.0);
+#endif
+#if NR_QUANT_PAIRED
+            }
+            for (int j=0;j<8;j+=2) {
+                fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+                xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+#else
+                xb[m][k][j]=nr_quant_e4m3(xh[m][k][j]);
+#endif
+            }
+#else
+            NR_LOAD_B(xb[m][k], act_e4m3, tbase[m] + uint(k) * 256u, 16u);
+#endif
+#if NR_IMAGE
+#if NR_OOB_BRANCH && defined(NR_INPUT_F16)
+            // xh is already zero there, and e4m3(+0) is +0.
+#elif NR_OOB_BRANCH
+            [[dont_flatten]] if(NR_TOOB((tok0+uint(m)*16u)/16u))
+#if NR_OOB_NOFLAT
+            {
+                for(int j=0;j<8;++j)xb[m][k][j]=NR_E4M3(0.0);
+                if (gl_NumWorkGroups.x == 0xffffffffu) act_e4m3[pc.o_off] = NR_E4M3(0.0);
+            }
+#else
+                for(int j=0;j<8;++j)xb[m][k][j]=NR_E4M3(0.0);
+#endif
+#else
+            if(NR_TOOB((tok0+uint(m)*16u)/16u))
+                for(int j=0;j<8;++j)xb[m][k][j]=NR_E4M3(0.0);
+#endif
+#endif
+#endif
+#if !NR_SMALL_POST
+        }
+#endif
+#if NR_SILVER_PRE
+    }
+    { const int m=1;
+#if NR_PRE_FULL & 64
+        [[dont_flatten]] if(pc.tiles_x==0u)
+#else
+        [[dont_flatten]] if(NR_TOOB((tok0+uint(m)*16u)/16u))
+#endif
+        {
+            for(int j=0;j<8;++j) xh[m][0][j]=NR_F16(0.0);
+            for(int j=0;j<8;++j) xh[m][1][j]=NR_F16(0.0);
+        }
+    }
+    { const int m=2;
+#if NR_PRE_FULL & 64
+        [[dont_flatten]] if(pc.tiles_x==0u)
+#else
+        [[dont_flatten]] if(NR_TOOB((tok0+uint(m)*16u)/16u))
+#endif
+        {
+            for(int j=0;j<8;++j) xh[m][0][j]=NR_F16(0.0);
+            for(int j=0;j<8;++j) xh[m][1][j]=NR_F16(0.0);
+        }
+    }
+    { const int m=3;
+#if NR_PRE_FULL & 64
+        [[dont_flatten]] if(pc.tiles_x==0u)
+#else
+        [[dont_flatten]] if(NR_TOOB((tok0+uint(m)*16u)/16u))
+#endif
+        {
+            for(int j=0;j<8;++j) xh[m][0][j]=NR_F16(0.0);
+            for(int j=0;j<8;++j) xh[m][1][j]=NR_F16(0.0);
+        }
+    }
+    }
+    { const int m=0, k=0;
+        for(int j=0;j<8;j+=2) {
+            fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+            xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+        }
+    }
+    { const int m=0, k=1;
+        for(int j=0;j<8;j+=2) {
+            fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+            xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+        }
+    }
+    { const int m=1, k=0;
+        for(int j=0;j<8;j+=2) {
+            fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+            xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+        }
+    }
+    { const int m=1, k=1;
+        for(int j=0;j<8;j+=2) {
+            fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+            xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+        }
+    }
+    { const int m=2, k=0;
+        for(int j=0;j<8;j+=2) {
+            fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+            xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+        }
+    }
+    { const int m=2, k=1;
+        for(int j=0;j<8;j+=2) {
+            fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+            xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+        }
+    }
+    { const int m=3, k=0;
+        for(int j=0;j<8;j+=2) {
+            fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+            xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+        }
+    }
+    { const int m=3, k=1;
+        for(int j=0;j<8;j+=2) {
+            fe4m3vec2 q=NR_QP_XB(f16vec2(xh[m][k][j],xh[m][k][j+1]));
+            xb[m][k][j]=q.x; xb[m][k][j+1]=q.y;
+        }
+    }
+#endif
 #endif
 #if NR_F16_MMA
     // The same window, as f16 B operands. Every e4m3 value is exact in f16, so
@@ -684,6 +1535,13 @@
 #endif
         NR_FRAG_B eqg[NR_MF][NR_HGF];
 #if NR_HWAVES
+#if NR_SILVER
+#else
+#if NR_PERSIST_DS && NR_C == 256 && !NR_SWI4
+#undef NR_EXPAND_GROUP
+#define NR_EXPAND_GROUP 2
+#endif
+#endif
 #ifndef NR_EXPAND_GROUP
 #define NR_EXPAND_GROUP 2
 #endif
@@ -704,35 +1562,71 @@
         // of LDS. Processing h in pairs halves the loads: 4 loads and 8 MMAs a
         // k step where it was 4 and 4. The accumulators double to 8 (64 VGPRs).
         // Same k order into each accumulator, so the arithmetic is unchanged.
+#if NR_SILVER_DS128
+        for (int h = 0; h < NR_HGF; h += 4) {
+            NR_ACCF a[4][NR_MF];
+#elif NR_SILVER_DS256
+        { const int h=0;
+            NR_ACCF a[2][NR_MF];
+#else
         for (int h = 0; h < NR_HGF; h += NR_EXPAND_GROUP) {
             NR_ACCF a[NR_EXPAND_GROUP][NR_MF];
+#endif
 #if NR_SWI4
             {
                 // int4: X from lds_y4 (one 16-byte record a token tile and 64 channels), W from the record's
                 // weights; then acc = float(int) * s + c per hidden row.
                 const uint xq = pc.e_off / 4u, w4 = wgt_u32[xq + 2u], sci = wgt_u32[xq + 3u];
+#if NR_SILVER_DS128
+                NR_FRAG_IACC ia[4][NR_MF];
+                for (int p = 0; p < 4; ++p) for (int m = 0; m < NR_MF; ++m) ia[p][m] = NR_IACC_ZERO;
+#elif NR_SILVER_DS256
+                NR_FRAG_IACC ia[2][NR_MF];
+                for (int p = 0; p < 2; ++p) for (int m = 0; m < NR_MF; ++m) ia[p][m] = NR_IACC_ZERO;
+#else
                 NR_FRAG_IACC ia[NR_EXPAND_GROUP][NR_MF];
                 for (int p = 0; p < NR_EXPAND_GROUP; ++p) for (int m = 0; m < NR_MF; ++m) ia[p][m] = NR_IACC_ZERO;
+#endif
                 // int4 steps, two a record
 #define NR_S4STEPS (NR_CF / 2)
 #define NR_S4REC ((NR_S4STEPS + 1) / 2)
                 for (int r = 0; r < NR_S4REC; ++r) {
+#if NR_SILVER_DS128
+                    uvec4 wr[4];
+                    for (int p = 0; p < 4; ++p) {
+#elif NR_SILVER_DS256
+                    uvec4 wr[2];
+                    for (int p = 0; p < 2; ++p) {
+#else
                     uvec4 wr[NR_EXPAND_GROUP];
                     for (int p = 0; p < NR_EXPAND_GROUP; ++p) {
+#endif
                         const uint wb = (w4 + (uint(g * NR_HGF + h + p) * uint(NR_S4REC) + uint(r)) * 512u) / 4u + lane * 4u;
                         wr[p] = uvec4(wgt_u32[wb], wgt_u32[wb + 1u], wgt_u32[wb + 2u], wgt_u32[wb + 3u]);
                     }
                     for (int m = 0; m < NR_MF; ++m) NR_MG(m) {
                         const uint b = NR_LXB_ NR_SWI4_X4 + uint(m) * uint(NR_C * 2) + uint(r) * 128u + lane * 4u;
                         const uvec4 xr = uvec4(lds_y4[b], lds_y4[b + 1u], lds_y4[b + 2u], lds_y4[b + 3u]);
+#if NR_SILVER_DS128
+                        for (int p = 0; p < 4; ++p) {
+#elif NR_SILVER_DS256
+                        for (int p = 0; p < 2; ++p) {
+#else
                         for (int p = 0; p < NR_EXPAND_GROUP; ++p) {
+#endif
                             ia[p][m] = nr_s4mma(ia[p][m], wr[p].xy, xr.xy);
                             if (2 * r + 1 < NR_S4STEPS) ia[p][m] = nr_s4mma(ia[p][m], wr[p].zw, xr.zw);
                         }
                     }
                 }
                 // (scale, constant) as one f16 pair a row: half the live registers of two f32 (sci indexes u32).
+#if NR_SILVER_DS128
+                for (int p = 0; p < 4; ++p) {
+#elif NR_SILVER_DS256
+                for (int p = 0; p < 2; ++p) {
+#else
                 for (int p = 0; p < NR_EXPAND_GROUP; ++p) {
+#endif
                     uint sp_[8]; nr_s4q(sp_, sci + uint(g * NR_HGF + h + p) * 16u + 8u * (lane / 16u));
                     for (int m = 0; m < NR_MF; ++m) NR_MSK4(NR_MG(m)) for (int c = 0; c < 8; ++c) {
                         const vec2 sc_ = unpackHalf2x16(sp_[c]);
@@ -741,18 +1635,42 @@
                 }
             }
 #else
+#if NR_SILVER_DS128
+            for (int p = 0; p < 4; ++p)
+#elif NR_SILVER_DS256
+            for (int p = 0; p < 2; ++p)
+#else
             for (int p = 0; p < NR_EXPAND_GROUP; ++p)
+#endif
                 for (int m = 0; m < NR_MF; ++m) a[p][m] = NR_ACCZERO;
             for (int k = 0; k < NR_CF; ++k) {
                 NR_FRAG_B xbk[NR_MF];
                 for (int m = 0; m < NR_MF; ++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                     NR_LOAD_B(xbk[m], lds_x, NR_LXB_
                               uint(m * NR_CF + k) * 256u + NR_OPQ(1u + uint(h)), 16u);
+#elif NR_SILVER_DS128
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(1u + (k<2 ? 0u : uint(h))))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) xbk[m][z]=lds_x[win_i+uint(z)];}
+#elif NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(1u + uint(h)))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) xbk[m][z]=lds_x[win_i+uint(z)];}
+#else
+                    NR_WINDOW_LOAD_B(xbk[m], lds_x, NR_LXB_
+                              uint(m * NR_CF + k) * 256u +
+                              NR_OPQ(NR_PERSIST_DS != 0 && NR_C >= 128 && k < NR_CF / 4 ? 1u : 1u + uint(h)), 16u);
+#endif
 #if defined(NR_PACKED_EXPAND)
 #if NR_ACC_F16 != 0 || NR_F16_MMA
 #error "paired expansion weights require FP32 with FP8 operands"
 #endif
+#if NR_SILVER_DS128
+                for(int p=0;p<4;p+=2) {
+#elif NR_SILVER_DS256
+                for(int p=0;p<2;p+=2) {
+#else
                 for(int p=0;p<NR_EXPAND_GROUP;p+=2) {
+#endif
 #if NR_DIAG_WFOLD
                     const uint q=pc.e_off/4u + NR_WFOLD(uint((g*NR_HGF+h+p)/2)*uint(NR_CF)
                         + uint(k))*128u + lane*4u;
@@ -795,7 +1713,13 @@
 #endif
                 }
 #else
+#if NR_SILVER_DS128
+                for (int p = 0; p < 4; ++p) {
+#elif NR_SILVER_DS256
+                for (int p = 0; p < 2; ++p) {
+#else
                 for (int p = 0; p < NR_EXPAND_GROUP; ++p) {
+#endif
                     NR_OPA wf;
                     NR_LOAD_A(wf, NR_WARENA,
                               NR_TILE(pc.e_off, uint(g * NR_HGF + h + p) * 16u,
@@ -804,11 +1728,184 @@
                 }
 #endif
                 if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+#if NR_SILVER_DS128
+                    for (int p = 0; p < 4; ++p)
+#elif NR_SILVER_DS256
+                    for (int p = 0; p < 2; ++p)
+#else
                     for (int p = 0; p < NR_EXPAND_GROUP; ++p)
+#endif
                         for (int m = 0; m < NR_MF; ++m) NR_RND(a[p][m])
             }
 #endif
+#if NR_SILVER_DS128
+            for (int p = 0; p < 4; ++p)
+#elif NR_SILVER_DS256
+            for (int p = 0; p < 2; ++p)
+#else
             for (int p = 0; p < NR_EXPAND_GROUP; ++p)
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT
+                for(int c=0;c<8;c+=2) {
+                    const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[p][m][c],a[p][m][c+1]));
+                    eqg[m][h+p][c]=qp.x;eqg[m][h+p][c+1]=qp.y;
+                }
+#elif NR_ACT_F32
+                for (int c = 0; c < 8; c += 2) {
+                    const fe4m3vec2 qp = nr_quant_pair32(vec2(
+#if NR_SILVER_LINE
+                        fma(abs(a[p][m][c]),clamp(fma(0.20900346,abs(a[p][m][c]),0.30108083),0.0,1.0),a[p][m][c]), fma(abs(a[p][m][c + 1]),clamp(fma(0.20900346,abs(a[p][m][c + 1]),0.30108083),0.0,1.0),a[p][m][c + 1])));
+#elif NR_SILVER_UP128 || NR_SILVER_UP64
+#if NR_SMALL_STACK && NR_SILVER_UP128
+                        (a[p][m][c]*fma(clamp(a[p][m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[p][m][c],-4.0,4.0)),0.447265625),0.89453125)), (a[p][m][c+1]*fma(clamp(a[p][m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[p][m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+#else
+                        (a[p][m][c]*clamp(fma(a[p][m][c],0.16666666666666666,.5),0.,1.)), (a[p][m][c+1]*clamp(fma(a[p][m][c+1],0.16666666666666666,.5),0.,1.))));
+#endif
+#else
+                        NR_ACTP(a[p][m][c], c), NR_ACTP_B(a[p][m][c + 1], c + 1)));
+#endif
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+                }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+                NR_QBLOCK8(eqg[m][h + p], a[p][m])
+#else
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 v = nr_act2(NR_N2_EQ(a[p][m][c],
+                                                       a[p][m][c + 1]));
+#if NR_QUANT_PAIRED
+                    fe4m3vec2 qp = nr_quant_pair(v);
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+#else
+                    eqg[m][h + p][c]     = nr_quant_e4m3(v.x);
+                    eqg[m][h + p][c + 1] = nr_quant_e4m3(v.y);
+#endif
+                }
+#endif
+#else
+#if NR_QUANT_PAIRED
+                for (int c = 0; c < 8; c += 2) {
+                    fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                        NR_F16(nr_act(a[p][m][c])),
+                        NR_F16(nr_act(a[p][m][c + 1]))));
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+                }
+#else
+                for (int c = 0; c < 8; ++c)
+                    eqg[m][h + p][c] = nr_quant_e4m3(NR_F16(nr_act(a[p][m][c])));
+#endif
+#endif
+        }
+#if NR_SILVER_DS256
+        { const int h=2;
+            NR_ACCF a[2][NR_MF];
+#if NR_SWI4
+            {
+                // int4: X from lds_y4 (one 16-byte record a token tile and 64 channels), W from the record's
+                // weights; then acc = float(int) * s + c per hidden row.
+                const uint xq = pc.e_off / 4u, w4 = wgt_u32[xq + 2u], sci = wgt_u32[xq + 3u];
+                NR_FRAG_IACC ia[2][NR_MF];
+                for (int p = 0; p < 2; ++p) for (int m = 0; m < NR_MF; ++m) ia[p][m] = NR_IACC_ZERO;
+                // int4 steps, two a record
+#define NR_S4STEPS (NR_CF / 2)
+#define NR_S4REC ((NR_S4STEPS + 1) / 2)
+                for (int r = 0; r < NR_S4REC; ++r) {
+                    uvec4 wr[2];
+                    for (int p = 0; p < 2; ++p) {
+                        const uint wb = (w4 + (uint(g * NR_HGF + h + p) * uint(NR_S4REC) + uint(r)) * 512u) / 4u + lane * 4u;
+                        wr[p] = uvec4(wgt_u32[wb], wgt_u32[wb + 1u], wgt_u32[wb + 2u], wgt_u32[wb + 3u]);
+                    }
+                    for (int m = 0; m < NR_MF; ++m) NR_MG(m) {
+                        const uint b = NR_LXB_ NR_SWI4_X4 + uint(m) * uint(NR_C * 2) + uint(r) * 128u + lane * 4u;
+                        const uvec4 xr = uvec4(lds_y4[b], lds_y4[b + 1u], lds_y4[b + 2u], lds_y4[b + 3u]);
+                        for (int p = 0; p < 2; ++p) {
+                            ia[p][m] = nr_s4mma(ia[p][m], wr[p].xy, xr.xy);
+                            if (2 * r + 1 < NR_S4STEPS) ia[p][m] = nr_s4mma(ia[p][m], wr[p].zw, xr.zw);
+                        }
+                    }
+                }
+                // (scale, constant) as one f16 pair a row: half the live registers of two f32 (sci indexes u32).
+                for (int p = 0; p < 2; ++p) {
+                    uint sp_[8]; nr_s4q(sp_, sci + uint(g * NR_HGF + h + p) * 16u + 8u * (lane / 16u));
+                    for (int m = 0; m < NR_MF; ++m) NR_MSK4(NR_MG(m)) for (int c = 0; c < 8; ++c) {
+                        const vec2 sc_ = unpackHalf2x16(sp_[c]);
+                        a[p][m][c] = fma(float(ia[p][m][c]), sc_.x, sc_.y);
+                    }
+                }
+            }
+#else
+            for (int p = 0; p < 2; ++p)
+                for (int m = 0; m < NR_MF; ++m) a[p][m] = NR_ACCZERO;
+            for (int k = 0; k < NR_CF; ++k) {
+                NR_FRAG_B xbk[NR_MF];
+                for (int m = 0; m < NR_MF; ++m)
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(1u + (k<4?0u:uint(h))))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) xbk[m][z]=lds_x[win_i+uint(z)];}
+#if defined(NR_PACKED_EXPAND)
+#if NR_ACC_F16 != 0 || NR_F16_MMA
+#error "paired expansion weights require FP32 with FP8 operands"
+#endif
+                for(int p=0;p<2;p+=2) {
+#if NR_DIAG_WFOLD
+                    const uint q=pc.e_off/4u + NR_WFOLD(uint((g*NR_HGF+h+p)/2)*uint(NR_CF)
+                        + uint(k))*128u + lane*4u;
+#else
+                    const uint q=pc.e_off/4u + uint((g*NR_HGF+h+p)/2)*uint(NR_CF)*128u
+                        + uint(k)*128u + lane*4u;
+#endif
+                    const fe4m3vec4 w0=wexpand_pair4[q],w1=wexpand_pair4[q+1u];
+                    const fe4m3vec4 w2=wexpand_pair4[q+2u],w3=wexpand_pair4[q+3u];
+                    NR_OPA wf0,wf1;
+                    for(int v=0;v<4;++v) {
+                        wf0[v]=w0[v]; wf0[v+4]=w1[v];
+                        wf1[v]=w2[v]; wf1[v+4]=w3[v];
+                    }
+                    for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[p][m],wf0,xbk[m]);
+                    for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[p+1][m],wf1,xbk[m]);
+#ifdef NR_FRAGDUMP_OFF
+                    // diagnostic: real WMMA operand fragments of layer 0 for the
+                    // power probe. Weights (tag 1) from window (NR_FD_X, NR_FD_Y),
+                    // tokens (tag 2) from four windows below it; wave 0 only.
+                    if (nr_layer == 0u && wave == 0u && nr_wx == uint(NR_FD_X) &&
+                        nr_wy >= uint(NR_FD_Y) && nr_wy < uint(NR_FD_Y) + 4u) {
+                        for (int t = 0; t < 2 + NR_MF; ++t) {
+                            if (t < 2 && nr_wy != uint(NR_FD_Y)) continue;
+                            if (t >= 2 && p != 0) continue;
+                            uint slot = 0u;
+                            if (lane == 0u) slot = atomicAdd(nr_prof_u[uint(NR_FRAGDUMP_OFF)], 1u);
+                            slot = subgroupBroadcastFirst(slot);
+                            const uint wb = uint(NR_FRAGDUMP_OFF) + 64u + slot * 72u;
+                            if (lane == 0u) {
+                                nr_prof_u[wb] = (t < 2 ? 1u : 2u) | (uint(h + p + t % 2) << 8u) | (uint(k) << 16u) | (uint(max(t - 2, 0)) << 24u);
+                                nr_prof_u[wb + 1u] = nr_wx | (nr_wy << 16u);
+                                nr_prof_u[wb + 2u] = uint(g);
+                            }
+                            for (int v = 0; v < 8; ++v)
+                                act_e4m3[(wb + 8u) * 4u + lane * 8u + uint(v)] =
+                                    t == 0 ? wf0[v] : t == 1 ? wf1[v] : xbk[max(t - 2, 0)][v];
+                        }
+                    }
+#endif
+                }
+#else
+                for (int p = 0; p < 2; ++p) {
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.e_off, uint(g * NR_HGF + h + p) * 16u,
+                                      uint(k) * 16u, uint(NR_C)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MMA(a[p][m], wf, xbk[m]);
+                }
+#endif
+                if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                    for (int p = 0; p < 2; ++p)
+                        for (int m = 0; m < NR_MF; ++m) NR_RND(a[p][m])
+            }
+#endif
+            for (int p = 0; p < 2; ++p)
             for (int m = 0; m < NR_MF; ++m) NR_MG(m)
 #if NR_ACTIVATION_LUT
                 for(int c=0;c<8;c+=2) {
@@ -854,6 +1951,307 @@
 #endif
 #endif
         }
+        { const int h=4;
+            NR_ACCF a[2][NR_MF];
+#if NR_SWI4
+            {
+                // int4: X from lds_y4 (one 16-byte record a token tile and 64 channels), W from the record's
+                // weights; then acc = float(int) * s + c per hidden row.
+                const uint xq = pc.e_off / 4u, w4 = wgt_u32[xq + 2u], sci = wgt_u32[xq + 3u];
+                NR_FRAG_IACC ia[2][NR_MF];
+                for (int p = 0; p < 2; ++p) for (int m = 0; m < NR_MF; ++m) ia[p][m] = NR_IACC_ZERO;
+                // int4 steps, two a record
+#define NR_S4STEPS (NR_CF / 2)
+#define NR_S4REC ((NR_S4STEPS + 1) / 2)
+                for (int r = 0; r < NR_S4REC; ++r) {
+                    uvec4 wr[2];
+                    for (int p = 0; p < 2; ++p) {
+                        const uint wb = (w4 + (uint(g * NR_HGF + h + p) * uint(NR_S4REC) + uint(r)) * 512u) / 4u + lane * 4u;
+                        wr[p] = uvec4(wgt_u32[wb], wgt_u32[wb + 1u], wgt_u32[wb + 2u], wgt_u32[wb + 3u]);
+                    }
+                    for (int m = 0; m < NR_MF; ++m) NR_MG(m) {
+                        const uint b = NR_LXB_ NR_SWI4_X4 + uint(m) * uint(NR_C * 2) + uint(r) * 128u + lane * 4u;
+                        const uvec4 xr = uvec4(lds_y4[b], lds_y4[b + 1u], lds_y4[b + 2u], lds_y4[b + 3u]);
+                        for (int p = 0; p < 2; ++p) {
+                            ia[p][m] = nr_s4mma(ia[p][m], wr[p].xy, xr.xy);
+                            if (2 * r + 1 < NR_S4STEPS) ia[p][m] = nr_s4mma(ia[p][m], wr[p].zw, xr.zw);
+                        }
+                    }
+                }
+                // (scale, constant) as one f16 pair a row: half the live registers of two f32 (sci indexes u32).
+                for (int p = 0; p < 2; ++p) {
+                    uint sp_[8]; nr_s4q(sp_, sci + uint(g * NR_HGF + h + p) * 16u + 8u * (lane / 16u));
+                    for (int m = 0; m < NR_MF; ++m) NR_MSK4(NR_MG(m)) for (int c = 0; c < 8; ++c) {
+                        const vec2 sc_ = unpackHalf2x16(sp_[c]);
+                        a[p][m][c] = fma(float(ia[p][m][c]), sc_.x, sc_.y);
+                    }
+                }
+            }
+#else
+            for (int p = 0; p < 2; ++p)
+                for (int m = 0; m < NR_MF; ++m) a[p][m] = NR_ACCZERO;
+            for (int k = 0; k < NR_CF; ++k) {
+                NR_FRAG_B xbk[NR_MF];
+                for (int m = 0; m < NR_MF; ++m)
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(1u + uint(h)))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) xbk[m][z]=lds_x[win_i+uint(z)];}
+#if defined(NR_PACKED_EXPAND)
+#if NR_ACC_F16 != 0 || NR_F16_MMA
+#error "paired expansion weights require FP32 with FP8 operands"
+#endif
+                for(int p=0;p<2;p+=2) {
+#if NR_DIAG_WFOLD
+                    const uint q=pc.e_off/4u + NR_WFOLD(uint((g*NR_HGF+h+p)/2)*uint(NR_CF)
+                        + uint(k))*128u + lane*4u;
+#else
+                    const uint q=pc.e_off/4u + uint((g*NR_HGF+h+p)/2)*uint(NR_CF)*128u
+                        + uint(k)*128u + lane*4u;
+#endif
+                    const fe4m3vec4 w0=wexpand_pair4[q],w1=wexpand_pair4[q+1u];
+                    const fe4m3vec4 w2=wexpand_pair4[q+2u],w3=wexpand_pair4[q+3u];
+                    NR_OPA wf0,wf1;
+                    for(int v=0;v<4;++v) {
+                        wf0[v]=w0[v]; wf0[v+4]=w1[v];
+                        wf1[v]=w2[v]; wf1[v+4]=w3[v];
+                    }
+                    for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[p][m],wf0,xbk[m]);
+                    for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[p+1][m],wf1,xbk[m]);
+#ifdef NR_FRAGDUMP_OFF
+                    // diagnostic: real WMMA operand fragments of layer 0 for the
+                    // power probe. Weights (tag 1) from window (NR_FD_X, NR_FD_Y),
+                    // tokens (tag 2) from four windows below it; wave 0 only.
+                    if (nr_layer == 0u && wave == 0u && nr_wx == uint(NR_FD_X) &&
+                        nr_wy >= uint(NR_FD_Y) && nr_wy < uint(NR_FD_Y) + 4u) {
+                        for (int t = 0; t < 2 + NR_MF; ++t) {
+                            if (t < 2 && nr_wy != uint(NR_FD_Y)) continue;
+                            if (t >= 2 && p != 0) continue;
+                            uint slot = 0u;
+                            if (lane == 0u) slot = atomicAdd(nr_prof_u[uint(NR_FRAGDUMP_OFF)], 1u);
+                            slot = subgroupBroadcastFirst(slot);
+                            const uint wb = uint(NR_FRAGDUMP_OFF) + 64u + slot * 72u;
+                            if (lane == 0u) {
+                                nr_prof_u[wb] = (t < 2 ? 1u : 2u) | (uint(h + p + t % 2) << 8u) | (uint(k) << 16u) | (uint(max(t - 2, 0)) << 24u);
+                                nr_prof_u[wb + 1u] = nr_wx | (nr_wy << 16u);
+                                nr_prof_u[wb + 2u] = uint(g);
+                            }
+                            for (int v = 0; v < 8; ++v)
+                                act_e4m3[(wb + 8u) * 4u + lane * 8u + uint(v)] =
+                                    t == 0 ? wf0[v] : t == 1 ? wf1[v] : xbk[max(t - 2, 0)][v];
+                        }
+                    }
+#endif
+                }
+#else
+                for (int p = 0; p < 2; ++p) {
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.e_off, uint(g * NR_HGF + h + p) * 16u,
+                                      uint(k) * 16u, uint(NR_C)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MMA(a[p][m], wf, xbk[m]);
+                }
+#endif
+                if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                    for (int p = 0; p < 2; ++p)
+                        for (int m = 0; m < NR_MF; ++m) NR_RND(a[p][m])
+            }
+#endif
+            for (int p = 0; p < 2; ++p)
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT
+                for(int c=0;c<8;c+=2) {
+                    const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[p][m][c],a[p][m][c+1]));
+                    eqg[m][h+p][c]=qp.x;eqg[m][h+p][c+1]=qp.y;
+                }
+#elif NR_ACT_F32
+                for (int c = 0; c < 8; c += 2) {
+                    const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                        NR_ACTP(a[p][m][c], c), NR_ACTP_B(a[p][m][c + 1], c + 1)));
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+                }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+                NR_QBLOCK8(eqg[m][h + p], a[p][m])
+#else
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 v = nr_act2(NR_N2_EQ(a[p][m][c],
+                                                       a[p][m][c + 1]));
+#if NR_QUANT_PAIRED
+                    fe4m3vec2 qp = nr_quant_pair(v);
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+#else
+                    eqg[m][h + p][c]     = nr_quant_e4m3(v.x);
+                    eqg[m][h + p][c + 1] = nr_quant_e4m3(v.y);
+#endif
+                }
+#endif
+#else
+#if NR_QUANT_PAIRED
+                for (int c = 0; c < 8; c += 2) {
+                    fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                        NR_F16(nr_act(a[p][m][c])),
+                        NR_F16(nr_act(a[p][m][c + 1]))));
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+                }
+#else
+                for (int c = 0; c < 8; ++c)
+                    eqg[m][h + p][c] = nr_quant_e4m3(NR_F16(nr_act(a[p][m][c])));
+#endif
+#endif
+        }
+        { const int h=6;
+            NR_ACCF a[2][NR_MF];
+#if NR_SWI4
+            {
+                // int4: X from lds_y4 (one 16-byte record a token tile and 64 channels), W from the record's
+                // weights; then acc = float(int) * s + c per hidden row.
+                const uint xq = pc.e_off / 4u, w4 = wgt_u32[xq + 2u], sci = wgt_u32[xq + 3u];
+                NR_FRAG_IACC ia[2][NR_MF];
+                for (int p = 0; p < 2; ++p) for (int m = 0; m < NR_MF; ++m) ia[p][m] = NR_IACC_ZERO;
+                // int4 steps, two a record
+#define NR_S4STEPS (NR_CF / 2)
+#define NR_S4REC ((NR_S4STEPS + 1) / 2)
+                for (int r = 0; r < NR_S4REC; ++r) {
+                    uvec4 wr[2];
+                    for (int p = 0; p < 2; ++p) {
+                        const uint wb = (w4 + (uint(g * NR_HGF + h + p) * uint(NR_S4REC) + uint(r)) * 512u) / 4u + lane * 4u;
+                        wr[p] = uvec4(wgt_u32[wb], wgt_u32[wb + 1u], wgt_u32[wb + 2u], wgt_u32[wb + 3u]);
+                    }
+                    for (int m = 0; m < NR_MF; ++m) NR_MG(m) {
+                        const uint b = NR_LXB_ NR_SWI4_X4 + uint(m) * uint(NR_C * 2) + uint(r) * 128u + lane * 4u;
+                        const uvec4 xr = uvec4(lds_y4[b], lds_y4[b + 1u], lds_y4[b + 2u], lds_y4[b + 3u]);
+                        for (int p = 0; p < 2; ++p) {
+                            ia[p][m] = nr_s4mma(ia[p][m], wr[p].xy, xr.xy);
+                            if (2 * r + 1 < NR_S4STEPS) ia[p][m] = nr_s4mma(ia[p][m], wr[p].zw, xr.zw);
+                        }
+                    }
+                }
+                // (scale, constant) as one f16 pair a row: half the live registers of two f32 (sci indexes u32).
+                for (int p = 0; p < 2; ++p) {
+                    uint sp_[8]; nr_s4q(sp_, sci + uint(g * NR_HGF + h + p) * 16u + 8u * (lane / 16u));
+                    for (int m = 0; m < NR_MF; ++m) NR_MSK4(NR_MG(m)) for (int c = 0; c < 8; ++c) {
+                        const vec2 sc_ = unpackHalf2x16(sp_[c]);
+                        a[p][m][c] = fma(float(ia[p][m][c]), sc_.x, sc_.y);
+                    }
+                }
+            }
+#else
+            for (int p = 0; p < 2; ++p)
+                for (int m = 0; m < NR_MF; ++m) a[p][m] = NR_ACCZERO;
+            for (int k = 0; k < NR_CF; ++k) {
+                NR_FRAG_B xbk[NR_MF];
+                for (int m = 0; m < NR_MF; ++m)
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(1u + (k<4?4u:uint(h))))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) xbk[m][z]=lds_x[win_i+uint(z)];}
+#if defined(NR_PACKED_EXPAND)
+#if NR_ACC_F16 != 0 || NR_F16_MMA
+#error "paired expansion weights require FP32 with FP8 operands"
+#endif
+                for(int p=0;p<2;p+=2) {
+#if NR_DIAG_WFOLD
+                    const uint q=pc.e_off/4u + NR_WFOLD(uint((g*NR_HGF+h+p)/2)*uint(NR_CF)
+                        + uint(k))*128u + lane*4u;
+#else
+                    const uint q=pc.e_off/4u + uint((g*NR_HGF+h+p)/2)*uint(NR_CF)*128u
+                        + uint(k)*128u + lane*4u;
+#endif
+                    const fe4m3vec4 w0=wexpand_pair4[q],w1=wexpand_pair4[q+1u];
+                    const fe4m3vec4 w2=wexpand_pair4[q+2u],w3=wexpand_pair4[q+3u];
+                    NR_OPA wf0,wf1;
+                    for(int v=0;v<4;++v) {
+                        wf0[v]=w0[v]; wf0[v+4]=w1[v];
+                        wf1[v]=w2[v]; wf1[v+4]=w3[v];
+                    }
+                    for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[p][m],wf0,xbk[m]);
+                    for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[p+1][m],wf1,xbk[m]);
+#ifdef NR_FRAGDUMP_OFF
+                    // diagnostic: real WMMA operand fragments of layer 0 for the
+                    // power probe. Weights (tag 1) from window (NR_FD_X, NR_FD_Y),
+                    // tokens (tag 2) from four windows below it; wave 0 only.
+                    if (nr_layer == 0u && wave == 0u && nr_wx == uint(NR_FD_X) &&
+                        nr_wy >= uint(NR_FD_Y) && nr_wy < uint(NR_FD_Y) + 4u) {
+                        for (int t = 0; t < 2 + NR_MF; ++t) {
+                            if (t < 2 && nr_wy != uint(NR_FD_Y)) continue;
+                            if (t >= 2 && p != 0) continue;
+                            uint slot = 0u;
+                            if (lane == 0u) slot = atomicAdd(nr_prof_u[uint(NR_FRAGDUMP_OFF)], 1u);
+                            slot = subgroupBroadcastFirst(slot);
+                            const uint wb = uint(NR_FRAGDUMP_OFF) + 64u + slot * 72u;
+                            if (lane == 0u) {
+                                nr_prof_u[wb] = (t < 2 ? 1u : 2u) | (uint(h + p + t % 2) << 8u) | (uint(k) << 16u) | (uint(max(t - 2, 0)) << 24u);
+                                nr_prof_u[wb + 1u] = nr_wx | (nr_wy << 16u);
+                                nr_prof_u[wb + 2u] = uint(g);
+                            }
+                            for (int v = 0; v < 8; ++v)
+                                act_e4m3[(wb + 8u) * 4u + lane * 8u + uint(v)] =
+                                    t == 0 ? wf0[v] : t == 1 ? wf1[v] : xbk[max(t - 2, 0)][v];
+                        }
+                    }
+#endif
+                }
+#else
+                for (int p = 0; p < 2; ++p) {
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.e_off, uint(g * NR_HGF + h + p) * 16u,
+                                      uint(k) * 16u, uint(NR_C)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MMA(a[p][m], wf, xbk[m]);
+                }
+#endif
+                if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                    for (int p = 0; p < 2; ++p)
+                        for (int m = 0; m < NR_MF; ++m) NR_RND(a[p][m])
+            }
+#endif
+            for (int p = 0; p < 2; ++p)
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT
+                for(int c=0;c<8;c+=2) {
+                    const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[p][m][c],a[p][m][c+1]));
+                    eqg[m][h+p][c]=qp.x;eqg[m][h+p][c+1]=qp.y;
+                }
+#elif NR_ACT_F32
+                for (int c = 0; c < 8; c += 2) {
+                    const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                        NR_ACTP(a[p][m][c], c), NR_ACTP_B(a[p][m][c + 1], c + 1)));
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+                }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+                NR_QBLOCK8(eqg[m][h + p], a[p][m])
+#else
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 v = nr_act2(NR_N2_EQ(a[p][m][c],
+                                                       a[p][m][c + 1]));
+#if NR_QUANT_PAIRED
+                    fe4m3vec2 qp = nr_quant_pair(v);
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+#else
+                    eqg[m][h + p][c]     = nr_quant_e4m3(v.x);
+                    eqg[m][h + p][c + 1] = nr_quant_e4m3(v.y);
+#endif
+                }
+#endif
+#else
+#if NR_QUANT_PAIRED
+                for (int c = 0; c < 8; c += 2) {
+                    fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                        NR_F16(nr_act(a[p][m][c])),
+                        NR_F16(nr_act(a[p][m][c + 1]))));
+                    eqg[m][h + p][c] = qp.x;
+                    eqg[m][h + p][c + 1] = qp.y;
+                }
+#else
+                for (int c = 0; c < 8; ++c)
+                    eqg[m][h + p][c] = nr_quant_e4m3(NR_F16(nr_act(a[p][m][c])));
+#endif
+#endif
+        }
+#endif
 #else
         for (int h = 0; h < NR_HGF; ++h) {
             NR_ACCF a[NR_MF];
@@ -862,7 +2260,13 @@
 #if NR_HWAVES
                 NR_FRAG_B xbk[NR_MF];
                 for (int m = 0; m < NR_MF; ++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                     NR_LOAD_B(xbk[m], lds_x, NR_LXB_ uint(m * NR_CF + k) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                    {const uint win_i=((( uint(m * NR_CF + k) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) xbk[m][z]=lds_x[win_i+uint(z)];}
+#else
+                    NR_WINDOW_LOAD_B(xbk[m], lds_x, NR_LXB_ uint(m * NR_CF + k) * 256u, 16u);
+#endif
 #endif
                 // One weight fragment, NR_MF products: the point of widening M.
                 NR_OPA wf;
@@ -983,7 +2387,13 @@
 #endif
 #if NR_HWAVES
             for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                 NR_STORE_ACC_COL(mqf[m], lds_y, NR_LXB_ uint(m * NR_CF + nf) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                {const uint win_i=((( uint(m * NR_CF + nf) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) lds_y[win_i+uint(z)]=mqf[m][z];}
+#else
+                NR_WINDOW_STORE(mqf[m], lds_y, NR_LXB_ uint(m * NR_CF + nf) * 256u, 16u);
+#endif
 #endif
         }
     }
@@ -1004,6 +2414,7 @@
     NR_ACCF stream_contract[NR_CF][NR_MF];
     for(int n=0;n<NR_CF;++n) for(int m=0;m<NR_MF;++m)
         for(int c=0;c<8;c+=2) {
+#if NR_SILVER
 #ifdef NR_INPUT_F16
             const f16vec2 x=f16vec2(xh[m][n][c],xh[m][n][c+1]);
 #else
@@ -1011,6 +2422,25 @@
 #endif
             const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
             const f16vec2 residual=x*nr_residual_scale(off);
+#else
+#if NR_RESIDUAL_F32
+#ifdef NR_INPUT_F16
+            const vec2 x=vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const vec2 x=vec2(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+            const vec2 residual=x*vec2(wgt_f32[off],wgt_f32[off+1u]);
+#else
+#ifdef NR_INPUT_F16
+            const f16vec2 x=f16vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const f16vec2 x=NR_N2_XB(xb[m][n][c],xb[m][n][c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+            const f16vec2 residual=x*nr_residual_scale(off);
+#endif
+#endif
             stream_contract[n][m][c]=float(residual.x);
             stream_contract[n][m][c+1]=float(residual.y);
         }
@@ -1028,6 +2458,7 @@
     NR_OPA wpe[NR_WPF_SLOTS];
     NR_WPF_PRIME(wpe, NR_WPF_E_TOT, NR_WPF_E_ADDR)
 #endif
+#if NR_SILVER_ALT
     for (int h = 0; h < NR_HF; ++h) {
         NR_ACCF a[NR_MF];
         for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
@@ -1043,7 +2474,193 @@
             for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
             if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
                 for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+#elif NR_SILVER_DECODER
+    NR_ACCF nr_c32[NR_CF][NR_MF];
+        for(int n=0;n<NR_CF;++n) {
+
+        for (int m = 0; m < NR_MF; ++m) nr_c32[n][m] = NR_ACCZERO;
+#if NR_PTX_ACC
+        // PTX uses the rounded scaled residual as the MMA C operand.
+#if NR_NATIVE_RESIDUAL
+        for (int m=0;m<NR_MF;++m) for(int c=0;c<8;c+=2) {
+#if NR_RESIDUAL_F32
+#ifdef NR_INPUT_F16
+            const vec2 x=vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const vec2 x=vec2(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+            const vec2 residual=x*vec2(wgt_f32[off],wgt_f32[off+1u]);
+#else
+#ifdef NR_INPUT_F16
+            const f16vec2 x=f16vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const f16vec2 x=NR_N2_XB(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+#if NR_ABLATE_RESID
+            const f16vec2 scale=f16vec2(0.0hf);
+#else
+            const f16vec2 scale=nr_residual_scale(off);
+#endif
+            const f16vec2 residual=x*scale;
+#endif
+#if NR_F16_MMA
+            nr_c32[n][m][c]=residual.x;nr_c32[n][m][c+1]=residual.y;
+#else
+            nr_c32[n][m][c]=float(residual.x);nr_c32[n][m][c+1]=float(residual.y);
+#endif
         }
+#else
+        for (int m=0;m<NR_MF;++m) for(int c=0;c<8;++c) {
+#ifdef NR_INPUT_F16
+            const float x=float(xh[m][n][c]);
+#else
+            const float x=float(NR_XB(m,n)[c]);
+#endif
+            nr_c32[n][m][c]=nr_round_f16(x*wgt_f32[pc.rs_off+uint(n)*16u+rbase+uint(c)]);
+        }
+#endif
+#endif
+
+        }
+    for(int h=0;h<0+1;++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+#elif NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_DECODER || NR_SILVER_END || NR_SILVER_PAIR || NR_SILVER_POST || NR_SILVER_PRE)
+    for (int h = 0; h < NR_HF; ++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+#elif NR_SILVER_END
+
+#if NR_HWAVES || NR_C!=32 || NR_HF!=8 || NR_WPF || NR_STREAM_C32 || NR_ACC_F16 || NR_F16_MMA || !NR_ACT_F32
+#error "wrong projection tap pipeline"
+#endif
+for(int m=0;m<NR_MF;++m) NR_EQ(m,0)=NR_XB_MMA(m,0);
+for(int m=0;m<NR_MF;++m) NR_EQ(m,1)=NR_XB_MMA(m,1);
+{ NR_ACCF a[NR_MF]; for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,2u,0u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,0));
+    }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2(abs(a[m][c]),abs(a[m][c+1])));
+            NR_EQ(m,7)[c]=qp.x;
+            NR_EQ(m,7)[c+1]=qp.y;
+#elif NR_SILVER_PAIR
+    NR_ACCF nr_c32[NR_CF][NR_MF];
+        for(int n=0;n<NR_CF;++n) {
+
+        for (int m = 0; m < NR_MF; ++m) nr_c32[n][m] = NR_ACCZERO;
+#if NR_PTX_ACC
+#endif
+
+#elif NR_SILVER_POST
+#if NR_SMALL_POST
+        NR_ACCF z[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) z[m] = NR_ACCZERO;
+    for (int h = 0; h < 4; ++h) {
+#else
+    for (int h = 0; h < 6; ++h) {
+#endif
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+#elif NR_SILVER_PRE
+    for(int m=0;m<NR_MF;++m) {
+        [[dont_flatten]] if(NR_TOOB((tok0+uint(m)*16u)/16u))
+            for(int j=0;j<8;++j) image_features[m][j]=NR_F16(0.);
+    }
+    for(int m=0;m<NR_MF;++m) {
+        NR_EQ(m,0)=NR_XB_MMA(m,0);
+        NR_EQ(m,1)=NR_XB_MMA(m,1);
+    }
+    for(int h=2;h<3;++h) {
+        NR_ACCF a[NR_MF];
+        for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+        for(int k=0;k<2;++k) {
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+            for(int m=0;m<NR_MF;++m) NR_MG(m)
+                NR_MMA(a[m],wf,NR_XB_MMA(m,k));
+#else
+#if NR_STREAM_C32
+    [[unroll]]
+#endif
+    for (int h = 0; h < NR_HF; ++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+#endif
+        }
+#if NR_SILVER && !(NR_SILVER_DECODER || NR_SILVER_END || NR_SILVER_PAIR || NR_SILVER_POST || NR_SILVER_PRE)
         for (int m = 0; m < NR_MF; ++m) NR_MG(m)
 #if NR_ACTIVATION_LUT && NR_C == 32
             for(int c=0;c<8;c+=2) {
@@ -1100,13 +2717,1195 @@
             for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
         }
 #endif
+#elif NR_SILVER_DECODER
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    (a[m][c]*clamp(fma(a[m][c],0.16666666666666666,.5),0.,1.)), (a[m][c+1]*clamp(fma(a[m][c+1],0.16666666666666666,.5),0.,1.))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+#elif NR_SILVER_END
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,2u,1u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,1));
+#elif NR_SILVER_PAIR
+
+#if NR_HWAVES || NR_C!=32 || NR_HF!=8 || NR_WPF || NR_STREAM_C32 || NR_ACC_F16 || NR_F16_MMA || !NR_ACT_F32
+#error "wrong projection tap pipeline"
+#endif
+{ NR_ACCF a[NR_MF]; for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,0u,0u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,0));
+#elif NR_SILVER_POST
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+#if NR_SMALL_POST
+                vec2 x=vec2(a[m][c],a[m][c+1]);
+                vec2 r=abs(x);
+                vec2 u=clamp(fma(r,vec2(-.25),vec2(1.0)),vec2(0.),vec2(1.));
+                vec2 y=fma(r,fma(-u,u,vec2(1.0)),mix(x,vec2(0.),greaterThanEqual(ivec2(0,1)+h*16+int(rbase)+c,ivec2(63))));
+                fe4m3vec2 qp=nr_quant_pair32(y);
+                NR_EQ(m,h)[c]=qp.x;
+                NR_EQ(m,h)[c+1]=qp.y;
+#else
+if (h == 0 || h == 1 || h == 2 || h == 3) { const fe4m3vec2 qp = nr_quant_pair32(vec2(fma(abs(a[m][c]),fma(-clamp(fma(-0.25,abs(a[m][c]),1.0),0.0,1.0),clamp(fma(-0.25,abs(a[m][c]),1.0),0.0,1.0),1.0),a[m][c]),fma(abs(a[m][c + 1]),fma(-clamp(fma(-0.25,abs(a[m][c + 1]),1.0),0.0,1.0),clamp(fma(-0.25,abs(a[m][c + 1]),1.0),0.0,1.0),1.0),a[m][c + 1])));
+                    NR_EQ(m,h)[c] = qp.x;
+                    NR_EQ(m,h)[c+1] = qp.y; }
+                if (h == 4 || h == 5 || h == 6 || h == 7) { const fe4m3vec2 qp = nr_quant_pair32(vec2((abs(a[m][c])*fma(-clamp(fma(-0.25,abs(a[m][c]),1.0),0.0,1.0),clamp(fma(-0.25,abs(a[m][c]),1.0),0.0,1.0),1.0)),(abs(a[m][c + 1])*fma(-clamp(fma(-0.25,abs(a[m][c + 1]),1.0),0.0,1.0),clamp(fma(-0.25,abs(a[m][c + 1]),1.0),0.0,1.0),1.0))));
+                    NR_EQ(m,h)[c] = qp.x;
+                    NR_EQ(m,h)[c+1] = qp.y; }
+#endif
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+#if NR_SMALL_POST
+        { const int k = h;
+            NR_OPA wq;
+            NR_C32_WEIGHT(wq, NR_WB_CT, 0u, uint(k), uint(NR_KCF));
+            for (int m = 0; m < NR_MF; ++m) NR_MGA(m) NR_MMA(z[m], wq, NR_EQ(m, k));
+        }
+#endif
+#elif NR_SILVER_PRE
+        for(int m=0;m<NR_MF;++m) NR_MG(m) {
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_quant_pair32(vec2(clamp(a[m][c]*a[m][c],0.0,1.0),clamp(a[m][c+1]*a[m][c+1],0.0,1.0)));
+                NR_EQ(m,h)[c]=qp.x;
+                NR_EQ(m,h)[c+1]=qp.y;
+            }
+        }
+#else
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    NR_ACTP(a[m][c], c), NR_ACTP_B(a[m][c + 1], c + 1)));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+#endif
     }
+#if NR_SILVER_DECODER
+
+        for(int k=0; k<0+1; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+    for(int h=1;h<1+1;++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    (a[m][c]*clamp(fma(a[m][c],0.16666666666666666,.5),0.,1.)), (a[m][c+1]*clamp(fma(a[m][c+1],0.16666666666666666,.5),0.,1.))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+    }
+
+        for(int k=1; k<1+1; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+    for(int h=2;h<2+1;++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    (a[m][c]*clamp(fma(a[m][c],0.16666666666666666,.5),0.,1.)), (a[m][c+1]*clamp(fma(a[m][c+1],0.16666666666666666,.5),0.,1.))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+    }
+
+        for(int k=2; k<2+1; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+    for(int h=3;h<3+1;++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    (a[m][c]*clamp(fma(a[m][c],0.16666666666666666,.5),0.,1.)), (a[m][c+1]*clamp(fma(a[m][c+1],0.16666666666666666,.5),0.,1.))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+    }
+
+        for(int k=3; k<3+1; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+    for(int h=4;h<4+1;++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    (a[m][c]*clamp(fma(a[m][c],0.16666666666666666,.5),0.,1.)), (a[m][c+1]*clamp(fma(a[m][c+1],0.16666666666666666,.5),0.,1.))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+    }
+
+        for(int k=4; k<4+1; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+    for(int h=5;h<5+1;++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    (a[m][c]*clamp(fma(a[m][c],0.16666666666666666,.5),0.,1.)), (a[m][c+1]*clamp(fma(a[m][c+1],0.16666666666666666,.5),0.,1.))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+    }
+
+        for(int k=5; k<5+1; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+    for(int h=6;h<6+1;++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    (a[m][c]*clamp(fma(a[m][c],0.16666666666666666,.5),0.,1.)), (a[m][c+1]*clamp(fma(a[m][c+1],0.16666666666666666,.5),0.,1.))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+    }
+
+        for(int k=6; k<6+1; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+    for(int h=7;h<7+1;++h) {
+        NR_ACCF a[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+        for (int k = 0; k < NR_CF; ++k) {
+#if NR_MIXED_MLP
+#if NR_HWAVES || NR_C != 32 || NR_HF != 8 || NR_KCF != NR_HF || NR_WPF || NR_STREAM_C32
+#error "Unsupported mixed FFN layout"
+#endif
+            if ((k == 1 && (h == 2 || h == 3)) || (k == 0 && (h == 4 || h == 5))) continue;
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpe, h * NR_CF + k, NR_WPF_E_TOT, NR_WPF_E_ADDR)
+#define NR_WPF_WF_E NR_WPF_AT(wpe, h * NR_CF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_E,uint(h),uint(k),uint(NR_CF));
+#define NR_WPF_WF_E wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_E, NR_XB_MMA(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+        for (int m = 0; m < NR_MF; ++m) NR_MG(m)
+#if NR_ACTIVATION_LUT && NR_C == 32
+            for(int c=0;c<8;c+=2) {
+                const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[m][c],a[m][c+1]));
+                NR_EQ(m,h)[c]=qp.x;NR_EQ(m,h)[c+1]=qp.y;
+            }
+#elif NR_ACT_F32
+            // The accumulator is f32 and the converter takes f32, so the half
+            // hop in between buys nothing but two conversions each way. This
+            // evaluates the same polynomial in f32 and goes straight to e4m3.
+            // It is NOT the same function: NVIDIA's activation is a packed half
+            // FMA chain and rounds like one, so this changes the image. See
+            // nr_quant_pair32 for why the hop costs what it does.
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 qp = nr_quant_pair32(vec2(
+                    (a[m][c]*clamp(fma(a[m][c],0.16666666666666666,.5),0.,1.)), (a[m][c+1]*clamp(fma(a[m][c+1],0.16666666666666666,.5),0.,1.))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#elif NR_ACT_PACKED
+#if NR_QBATCH_ON
+            NR_QBLOCK8(NR_EQ(m,h), a[m])
+#else
+            for (int c = 0; c < 8; c += 2) {
+                const f16vec2 v = nr_act2(NR_N2_EQ(a[m][c], a[m][c + 1]));
+#if NR_QUANT_PAIRED
+                NR_QPAIR_T qp = NR_QP_EQ(v);
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+#else
+                NR_EQ(m,h)[c]     = nr_quant_e4m3(v.x);
+                NR_EQ(m,h)[c + 1] = nr_quant_e4m3(v.y);
+#endif
+            }
+#endif
+#else
+#if NR_QUANT_PAIRED
+            for (int c = 0; c < 8; c += 2) {
+                fe4m3vec2 qp = nr_quant_pair(f16vec2(
+                    NR_F16(nr_act(a[m][c])),
+                    NR_F16(nr_act(a[m][c + 1]))));
+                NR_EQ(m,h)[c] = qp.x;
+                NR_EQ(m,h)[c + 1] = qp.y;
+            }
+#else
+            for (int c = 0; c < 8; ++c)
+                NR_EQ(m,h)[c] = nr_quant_e4m3(NR_F16(nr_act(a[m][c])));
+#endif
+#endif
+#if NR_STREAM_C32
+        for(int n=0;n<NR_CF;++n) {
+            NR_OPA cw;
+            NR_C32_WEIGHT(cw,NR_WB_CT,uint(n),uint(h),uint(NR_HF));
+            for(int m=0;m<NR_MF;++m) NR_MMA(stream_contract[n][m],cw,stream_eq[m]);
+        }
+#endif
+    }
+
+        for(int k=7; k<7+1; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+#elif NR_SILVER_END
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2((a[m][c]*fma(clamp(a[m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c],-4.0,4.0)),0.447265625),0.89453125)),(a[m][c+1]*fma(clamp(a[m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+            NR_EQ(m,2)[c]=qp.x;
+            NR_EQ(m,2)[c+1]=qp.y;
+        }
+}
+{ NR_ACCF a[NR_MF]; for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,3u,0u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,0));
+    }
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,3u,1u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,1));
+    }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2((a[m][c]*fma(clamp(a[m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c],-4.0,4.0)),0.447265625),0.89453125)),(a[m][c+1]*fma(clamp(a[m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+            NR_EQ(m,3)[c]=qp.x;
+            NR_EQ(m,3)[c+1]=qp.y;
+        }
+}
+{ NR_ACCF a[NR_MF]; for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,4u,0u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,0));
+    }
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,4u,1u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,1));
+    }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2((a[m][c]*fma(clamp(a[m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c],-4.0,4.0)),0.447265625),0.89453125)),(a[m][c+1]*fma(clamp(a[m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+            NR_EQ(m,4)[c]=qp.x;
+            NR_EQ(m,4)[c+1]=qp.y;
+        }
+}
+{ NR_ACCF a[NR_MF]; for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,5u,0u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,0));
+    }
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,5u,1u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,1));
+    }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2((a[m][c]*fma(clamp(a[m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c],-4.0,4.0)),0.447265625),0.89453125)),(a[m][c+1]*fma(clamp(a[m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+            NR_EQ(m,5)[c]=qp.x;
+            NR_EQ(m,5)[c+1]=qp.y;
+        }
+}
+{ NR_ACCF a[NR_MF]; for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,6u,0u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,0));
+    }
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,6u,1u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,1));
+    }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2((a[m][c]*fma(clamp(a[m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c],-4.0,4.0)),0.447265625),0.89453125)),(a[m][c+1]*fma(clamp(a[m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+            NR_EQ(m,6)[c]=qp.x;
+            NR_EQ(m,6)[c+1]=qp.y;
+        }
+}
+#elif NR_SILVER_PAIR
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,0u,1u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,1));
+    }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2((a[m][c]*fma(clamp(a[m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c],-4.0,4.0)),0.447265625),0.89453125)),(a[m][c+1]*fma(clamp(a[m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+            NR_EQ(m,0)[c]=qp.x;
+            NR_EQ(m,0)[c+1]=qp.y;
+        }
+}
+
+        for(int k=0; k<2; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+                if(k==1 || k==7-n) continue;
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+for(int m=0;m<NR_MF;++m) NR_EQ(m,2)=NR_XB_MMA(m,0);
+for(int m=0;m<NR_MF;++m) NR_EQ(m,4)=NR_XB_MMA(m,1);
+{ NR_ACCF a[NR_MF]; for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,3u,0u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,0));
+    }
+NR_ACCF p[NR_MF]; for(int m=0;m<NR_MF;++m) NR_MG(m) p[m]=a[m];
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,5u,1u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,1));
+    }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2(clamp(p[m][c]*a[m][c],0.0,1.0),clamp(p[m][c+1]*a[m][c+1],0.0,1.0)));
+            NR_EQ(m,3)[c]=qp.x;
+            NR_EQ(m,3)[c+1]=qp.y;
+        }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2((a[m][c]*fma(clamp(a[m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c],-4.0,4.0)),0.447265625),0.89453125)),(a[m][c+1]*fma(clamp(a[m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+            NR_EQ(m,5)[c]=qp.x;
+            NR_EQ(m,5)[c+1]=qp.y;
+        }
+}
+
+        for(int k=2; k<6; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+                if(k==1 || k==7-n) continue;
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+{ NR_ACCF a[NR_MF]; for(int m=0;m<NR_MF;++m) a[m]=NR_ACCZERO;
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,6u,0u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,0));
+    }
+    {
+        NR_OPA wf;
+        NR_C32_WEIGHT(wf,NR_WB_E,6u,1u,uint(NR_CF));
+        for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(a[m],wf,NR_XB_MMA(m,1));
+    }
+
+    for(int m=0;m<NR_MF;++m) NR_MG(m)
+        for(int c=0;c<8;c+=2) {
+            const fe4m3vec2 qp=nr_quant_pair32(vec2((a[m][c]*fma(clamp(a[m][c],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c],-4.0,4.0)),0.447265625),0.89453125)),(a[m][c+1]*fma(clamp(a[m][c+1],-4.0,4.0),fma(-0.055908203125,abs(clamp(a[m][c+1],-4.0,4.0)),0.447265625),0.89453125))));
+            NR_EQ(m,6)[c]=qp.x;
+            NR_EQ(m,6)[c+1]=qp.y;
+        }
+}
+for(int m=0;m<NR_MF;++m) NR_EQ(m,7)=NR_EQ(m,6);
+
+        for(int k=6; k<8; ++k) {
+            for(int n=0;n<NR_CF;++n) {
+                if(k==1 || k==7-n) continue;
+                NR_OPA row;
+                NR_C32_WEIGHT(row,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+                for(int m=0;m<NR_MF;++m) NR_MG(m)
+                    NR_MMA(nr_c32[n][m],row,NR_EQ(m,k));
+            }
+        }
+#endif
 #define NR_CT_SRC(m, k) NR_EQ(m,k)
 #endif
 
 #if NR_ACTIVATION_LUT && NR_C == 32
     NR_BODY_BARRIER(); // All lookup readers retire before K/V overwrite the table.
 #endif
+#if NR_SILVER_POST
+#if !defined(NR_FUSED_IMAGE_OUTPUT) || !defined(NR_INPUT_F16) || !NR_IO_WMMA || NR_C != 32 || NR_HEADS != 1 \
+    || NR_HWAVES || NR_MF != 4 || NR_HF != 8 || NR_KCF != NR_HF || NR_STREAM_C32 || NR_WPF
+#error "NR_B70_HEAD: the one-wave C=32 fused post block only"
+#endif
+    // Direct output projection: z = (h Wq^T) * inv + xh Wx^T, then the window-local neighbour sum
+    const bool nr_io_lo = lane < 16u;
+    vec3 nr_io_o[NR_MF / 2];
+    for (int p = 0; p < NR_MF / 2; ++p) nr_io_o[p] = vec3(0.0);
+#ifdef NR_TEMPORAL_HISTORY
+    float nr_io_ow[NR_MF / 2];
+    for (int p = 0; p < NR_MF / 2; ++p) nr_io_ow[p] = 0.0;
+#endif
+
+    {
+#if !NR_SMALL_POST
+        NR_ACCF z[NR_MF];
+        for (int m = 0; m < NR_MF; ++m) z[m] = NR_ACCZERO;
+        for (int k = 0; k < 6; ++k) {
+            NR_OPA wq;
+            NR_C32_WEIGHT(wq, NR_WB_CT, 0u, uint(k), uint(NR_KCF));
+            for (int m = 0; m < NR_MF; ++m) NR_MGA(m) NR_MMA(z[m], wq, NR_EQ(m, k));
+        }
+#endif
+        // inv: a power of two per field (the e4m3 range of Wq), so the product is exact.
+        for (int c = 0; c < 8; ++c) {
+            const float inv = wgt_f32[pc.rs_off + rbase + uint(c)];
+            for (int m = 0; m < NR_MF; ++m) z[m][c] = z[m][c] * inv;
+        }
+        for (int k = 0; k < NR_CF; ++k) {
+            NR_FRAG_A16 wx;
+            NR_LOAD_A(wx, wgt_f16, NR_IMG_WOFF + uint(k) * 16u, 32u);
+            for (int m = 0; m < NR_MF; ++m) z[m] = coopMatMulAdd(wx, xh[m][k], z[m]);
+        }
+#if NR_SMALL_POST
+
+        uint q01[4] = uint[4](0u, 0u, 0u, 0u);
+        uint q23[4] = uint[4](0u, 0u, 0u, 0u);
+        if (!nr_io_lo) {
+            for (int m = 0; m < 4; ++m) {
+                float qn2 = fma(z[m][0], z[m][0], fma(z[m][1], z[m][1], fma(z[m][2], z[m][2], fma(z[m][3], z[m][3], 1.0))));
+                float kn2 = fma(z[m][4], z[m][4], fma(z[m][5], z[m][5], fma(z[m][6], z[m][6], fma(z[m][7], z[m][7], 1.0))));
+                float iq = inversesqrt(qn2);
+                float ik = inversesqrt(kn2) * 0.04686388233676553;
+                q01[m] = packHalf2x16(vec2(z[m][0], z[m][1]) * iq);
+                q23[m] = packHalf2x16(vec2(z[m][2], z[m][3]) * iq);
+                z[m][4] *= ik; z[m][5] *= ik; z[m][6] *= ik; z[m][7] *= ik;
+            }
+        }
+        f16vec4 pv[4];
+        for (int m = 0; m < 4; ++m) {
+            for (int c = 0; c < 4; ++c) {
+                float v = z[m][4 + c];
+                v += subgroupShuffleXor(v, 1u);
+                v += subgroupShuffleXor(v, 4u);
+                pv[m][c] = NR_F16(v);
+            }
+        }
+        if ((lane & 5u) == 0u) {
+            uint sub = ((lane & 8u) >> 2u) + ((lane & 2u) >> 1u);
+            if (nr_io_lo) {
+                for (int c = 0; c < 4; ++c)
+                    nr_vpool[4u * uint(c) + sub] = f16vec4(pv[0][c], pv[1][c], pv[2][c], pv[3][c]);
+            } else {
+                for (int m = 0; m < 4; ++m)
+                    nr_kpool[4u * uint(m) + sub] = pv[m];
+            }
+        }
+        subgroupMemoryBarrierShared();
+        NR_FRAG_A16 vpool;
+        for (int j = 0; j < 4; ++j) {
+            f16vec4 vp = nr_vpool[4u * (lane & 3u) + uint(j)];
+            f16vec2 p = nr_io_lo ? vp.xy : vp.zw;
+            vpool[j] = (lane&4u)!=0u ? NR_F16(1.0) : p.x;
+            vpool[j + 4] = (lane&4u)!=0u ? NR_F16(1.0) : p.y;
+        }
+        f16vec4 kp = nr_kpool[lane & 15u];
+        NR_FRAG_A16 kpool;
+        kpool[0] = !nr_io_lo ? kp.x : NR_F16(0.0);
+        kpool[1] = !nr_io_lo ? kp.y : NR_F16(0.0);
+        kpool[2] = !nr_io_lo ? kp.z : NR_F16(0.0);
+        kpool[3] = !nr_io_lo ? kp.w : NR_F16(0.0);
+        kpool[4] = NR_F16(0.0); kpool[5] = NR_F16(0.0); kpool[6] = NR_F16(0.0); kpool[7] = NR_F16(0.0);
+        for (int m = 0; m < 4; ++m) {
+            f16vec2 qa = unpackFloat2x16(q01[m]);
+            f16vec2 qb = unpackFloat2x16(q23[m]);
+            NR_FRAG_B16 qf;
+            qf[0] = qa.x; qf[1] = qa.y; qf[2] = qb.x; qf[3] = qb.y;
+            qf[4] = NR_F16(0.0); qf[5] = NR_F16(0.0); qf[6] = NR_F16(0.0); qf[7] = NR_F16(0.0);
+            const uvec4 bbits = nr_bias16[32u * uint(m) + lane];
+            NR_FRAG_ACC16 s;
+            for (int c = 0; c < 4; ++c) {
+                f16vec2 p = unpackFloat2x16(bbits[c]);
+                s[2 * c] = p.x;
+                s[2 * c + 1] = p.y;
+            }
+            s = coopMatMulAdd(kpool, qf, s);
+            f16vec2 ev[4];
+
+            NR_FRAG_B16 w;
+            for (int c=0; c<4; ++c) {
+                f16vec2 y = max(f16vec2(s[2*c],s[2*c+1]), f16vec2(1.03125hf));
+                f16vec2 pair = unpackFloat2x16((packFloat2x16(y)&0x03FF03FFu)<<5u);
+                w[2*c] = pair.x;
+                w[2*c+1] = pair.y;
+            }
+            NR_ACCF r = coopMatMulAdd(vpool, w, NR_ACCZERO);
+            float inv = 1.0/r[4];
+            for (int c=0;c<4;++c) z[m][c]=fma(r[c],inv,z[m][c]);
+
+        }
+        for (int p = 0; p < NR_MF / 2; ++p) {
+#else
+        // Lane l < 16 holds rows 0-7 (centre, vertical group) of token l, lane l + 16 rows 8-15 (horizontal,
+        // corners): the token is pixel (y, x) of the window, fragment m = the 4x4 tile (m >> 1, m & 1).
+        const uint hs = lane & 15u, hy = hs >> 2u, hx = hs & 3u;
+        for (int m = 0; m < NR_MF; ++m) {
+            const uint px = (uint(m >> 1) * 4u + hy) * 8u + uint(m & 1) * 4u + hx;
+            const uvec2 g_hi = uvec2(packFloat2x16(f16vec2(z[m][4], z[m][5])),
+                                     packFloat2x16(f16vec2(z[m][6], z[m][7])));
+            if (nr_io_lo) {
+                nr_h70_lds[px] = g_hi;
+            } else {
+                nr_h70_lds[64u + px] = uvec2(packFloat2x16(f16vec2(z[m][0], z[m][1])),
+                                             packFloat2x16(f16vec2(z[m][2], z[m][3])));
+                nr_h70_lds[128u + px] = g_hi;
+            }
+        }
+        subgroupMemoryBarrierShared();
+        // fit_rank.TAPS[1:] = up, left, right, down (groups 0 1 1 0), then the corners (group 2); (dx, dy).
+        const ivec2 nr_h70_d[8] = ivec2[8](ivec2(0, -1), ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1),
+                                          ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+        const uint nr_h70_g[8] = uint[8](0u, 64u, 64u, 0u, 128u, 128u, 128u, 128u);
+        for (int p = 0; p < NR_MF / 2; ++p) {
+            const int x = int(hx) + (nr_io_lo ? 0 : 4), y = int(hy) + 4 * p;
+#endif
+            vec4 o;
+            for (int c = 0; c < 4; ++c) {
+                const float odd = subgroupShuffleXor(z[2*p+1][c], 16u);
+                o[c] = nr_io_lo ? z[2*p][c] : odd;
+            }
+#if !NR_SMALL_POST
+            for (int t = 0; t < 8; ++t) {
+                const uvec2 v = nr_h70_lds[nr_h70_g[t] + uint(clamp(y + nr_h70_d[t].y, 0, 7)) * 8u
+                                           + uint(clamp(x + nr_h70_d[t].x, 0, 7))];
+                o += vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+            }
+#endif
+            nr_io_o[p] = o.xyz;
+#ifdef NR_TEMPORAL_HISTORY
+            nr_io_ow[p] = o.w;
+#endif
+        }
+    }
+#else
     // ---- stage 2: y = Ct . q(e or m) + rs * x -----------------------------
 #if NR_HWAVES
     // **No `yq` array at all.** The rows this wave owns go into `lds_x` at the
@@ -1165,7 +3964,13 @@
         const int n=nrhw_h*NR_DF+p;
         for(int m=0;m<NR_MF;++m) NR_MG(m) {
             NR_FRAG_B yr;
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             NR_LOAD_B(yr,lds_x, NR_LXB_ uint(m*NR_CF+n)*256u+NR_OPQ(80u),16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            {const uint win_i=((( uint(m*NR_CF+n)*256u+NR_OPQ(80u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) yr[z]=lds_x[win_i+uint(z)];}
+#else
+            NR_WINDOW_LOAD_B(yr,lds_x, NR_LXB_ uint(m*NR_CF+n)*256u+NR_OPQ(80u),16u);
+#endif
             for(int c=0;c<8;c+=2) {
                 const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
 #if NR_RESIDUAL_F32
@@ -1182,7 +3987,13 @@
     for(int k=0;k<NR_KCF;++k) {
         NR_FRAG_B ctx[NR_MF];
         for(int m=0;m<NR_MF;++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             NR_LOAD_B(ctx[m],lds_y, NR_LXB_ uint(m*NR_CF+k)*256u+NR_OPQ(64u),16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            {const uint win_i=((( uint(m*NR_CF+k)*256u+NR_OPQ(64u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) ctx[m][z]=lds_y[win_i+uint(z)];}
+#else
+            NR_WINDOW_LOAD_B(ctx[m],lds_y, NR_LXB_ uint(m*NR_CF+k)*256u+NR_OPQ(64u),16u);
+#endif
         NR_OPA wf0,wf1;
         NR_WEIGHT_PAIR(wf0,wf1,pc.ct_off,uint(nrhw_h*NR_DF),uint(k),uint(NR_KCF))
         for(int m=0;m<NR_MF;++m) NR_MG(m) NR_MMA(nr_contract_acc[0][m],wf0,ctx[m]);
@@ -1201,8 +4012,16 @@
         // same components, the register form indexed as xb[m][n].
         NR_FRAG_B xbk[NR_MF];
         for (int m = 0; m < NR_MF; ++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             NR_LOAD_B(xbk[m], lds_x, NR_LXB_
                       uint(m * NR_CF + n) * 256u + NR_OPQ(64u), 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            {const uint win_i=(((
+                      uint(m * NR_CF + n) * 256u + NR_OPQ(64u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) xbk[m][z]=lds_x[win_i+uint(z)];}
+#else
+            NR_WINDOW_LOAD_B(xbk[m], lds_x, NR_LXB_
+                      uint(m * NR_CF + n) * 256u + NR_OPQ(64u), 16u);
+#endif
         // This iteration's y only. It is written into `lds_x` below and read
         // back by the output projection; holding it in registers from here to
         // there was the live range ACO spilled.
@@ -1218,6 +4037,7 @@
         for(int m=0;m<NR_MF;++m) a[m]=nr_contract_acc[nn][m];
 #else
         NR_ACCF a[NR_MF];
+#if NR_SILVER_ALT
         for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
 #if NR_PTX_ACC
         // PTX uses the rounded scaled residual as the MMA C operand.
@@ -1281,6 +4101,263 @@
             if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
                 for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
         }
+#elif NR_SILVER_DECODER || NR_SILVER_PAIR
+        for(int m=0;m<NR_MF;++m) a[m]=nr_c32[n][m];
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+#if NR_PTX_ACC
+        // PTX uses the rounded scaled residual as the MMA C operand.
+#if NR_NATIVE_RESIDUAL
+        for (int m=0;m<NR_MF;++m) for(int c=0;c<8;c+=2) {
+#if NR_RESIDUAL_F32
+#ifdef NR_INPUT_F16
+            const vec2 x=vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const vec2 x=vec2(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+            const vec2 residual=x*vec2(wgt_f32[off],wgt_f32[off+1u]);
+#else
+#ifdef NR_INPUT_F16
+            const f16vec2 x=f16vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const f16vec2 x=NR_N2_XB(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+#if NR_ABLATE_RESID
+            const f16vec2 scale=f16vec2(0.0hf);
+#else
+            const f16vec2 scale=nr_residual_scale(off);
+#endif
+            const f16vec2 residual=x*scale;
+#endif
+#if NR_F16_MMA
+            a[m][c]=residual.x;a[m][c+1]=residual.y;
+#else
+            a[m][c]=float(residual.x);a[m][c+1]=float(residual.y);
+#endif
+        }
+#else
+        for (int m=0;m<NR_MF;++m) for(int c=0;c<8;++c) {
+#ifdef NR_INPUT_F16
+            const float x=float(xh[m][n][c]);
+#else
+            const float x=float(NR_XB(m,n)[c]);
+#endif
+            a[m][c]=nr_round_f16(x*wgt_f32[pc.rs_off+uint(n)*16u+rbase+uint(c)]);
+        }
+#endif
+#endif
+        for (int k = 0; k < NR_KCF; ++k) {
+#if NR_MIXED_MLP
+            if (k == 7 - n) continue;
+#endif
+#if NR_HWAVES
+            NR_FRAG_B ctk[NR_MF];
+            for (int m = 0; m < NR_MF; ++m)
+                {const uint win_i=(((
+                          uint(m * NR_CF + k) * 256u + NR_OPQ(1u + uint(nn)))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) ctk[m][z]=lds_y[win_i+uint(z)];}
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpct, n * NR_KCF + k, NR_WPF_CT_TOT, NR_WPF_CT_ADDR)
+#define NR_WPF_WF_CT NR_WPF_AT(wpct, n * NR_KCF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+#define NR_WPF_WF_CT wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_CT, NR_CT_SRC(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+#elif NR_SILVER_END
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+#if NR_PTX_ACC
+#endif
+        for (int k = 0; k < NR_KCF; ++k) {
+#if NR_MIXED_MLP
+            if (k == 7 - n) continue;
+#endif
+#if NR_HWAVES
+            NR_FRAG_B ctk[NR_MF];
+            for (int m = 0; m < NR_MF; ++m)
+                NR_LOAD_B(ctk[m], lds_y, NR_LXB_
+                          uint(m * NR_CF + k) * 256u + NR_OPQ(1u + uint(nn)), 16u);
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpct, n * NR_KCF + k, NR_WPF_CT_TOT, NR_WPF_CT_ADDR)
+#define NR_WPF_WF_CT NR_WPF_AT(wpct, n * NR_KCF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+#define NR_WPF_WF_CT wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_CT, NR_CT_SRC(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+#elif NR_SILVER_LINE || NR_SILVER_POST
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+#if NR_PTX_ACC
+        // PTX uses the rounded scaled residual as the MMA C operand.
+#if NR_NATIVE_RESIDUAL
+        for (int m=0;m<NR_MF;++m) for(int c=0;c<8;c+=2) {
+#if NR_RESIDUAL_F32
+#ifdef NR_INPUT_F16
+            const vec2 x=vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const vec2 x=vec2(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+            const vec2 residual=x*vec2(wgt_f32[off],wgt_f32[off+1u]);
+#else
+#ifdef NR_INPUT_F16
+            const f16vec2 x=f16vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const f16vec2 x=NR_N2_XB(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+#if NR_ABLATE_RESID
+            const f16vec2 scale=f16vec2(0.0hf);
+#else
+            const f16vec2 scale=nr_residual_scale(off);
+#endif
+            const f16vec2 residual=x*scale;
+#endif
+#if NR_F16_MMA
+            a[m][c]=residual.x;a[m][c+1]=residual.y;
+#else
+            a[m][c]=float(residual.x);a[m][c+1]=float(residual.y);
+#endif
+        }
+#else
+        for (int m=0;m<NR_MF;++m) for(int c=0;c<8;++c) {
+#ifdef NR_INPUT_F16
+            const float x=float(xh[m][n][c]);
+#else
+            const float x=float(NR_XB(m,n)[c]);
+#endif
+            a[m][c]=nr_round_f16(x*wgt_f32[pc.rs_off+uint(n)*16u+rbase+uint(c)]);
+        }
+#endif
+#endif
+        for (int k = 0; k < NR_KCF; ++k) {
+#if NR_MIXED_MLP
+            if (k == 7 - n) continue;
+#endif
+#if NR_HWAVES
+            NR_FRAG_B ctk[NR_MF];
+            for (int m = 0; m < NR_MF; ++m)
+                NR_LOAD_B(ctk[m], lds_y, NR_LXB_
+                          uint(m * NR_CF + k) * 256u + NR_OPQ(1u + uint(nn)), 16u);
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpct, n * NR_KCF + k, NR_WPF_CT_TOT, NR_WPF_CT_ADDR)
+#define NR_WPF_WF_CT NR_WPF_AT(wpct, n * NR_KCF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+#define NR_WPF_WF_CT wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_CT, NR_CT_SRC(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+#elif NR_SILVER_PRE
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+#if NR_PTX_ACC
+        NR_FRAG_A16 dw;
+        NR_LOAD_A(dw,wgt_f16,pc.e_off/2u+uint(n)*256u,16u);
+        for(int m=0;m<NR_MF;++m) NR_MG(m)
+            NR_MMA(a[m],dw,image_features[m]);
+#endif
+        for (int k = 0; k < 3; ++k) {
+#if NR_MIXED_MLP
+            if (k == 7 - n) continue;
+#endif
+#if NR_HWAVES
+            NR_FRAG_B ctk[NR_MF];
+            for (int m = 0; m < NR_MF; ++m)
+                NR_LOAD_B(ctk[m], lds_y, NR_LXB_
+                          uint(m * NR_CF + k) * 256u + NR_OPQ(1u + uint(nn)), 16u);
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpct, n * NR_KCF + k, NR_WPF_CT_TOT, NR_WPF_CT_ADDR)
+#define NR_WPF_WF_CT NR_WPF_AT(wpct, n * NR_KCF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+#define NR_WPF_WF_CT wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_CT, NR_CT_SRC(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+#else
+        for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
+#if NR_PTX_ACC
+        // PTX uses the rounded scaled residual as the MMA C operand.
+#if NR_NATIVE_RESIDUAL
+        for (int m=0;m<NR_MF;++m) for(int c=0;c<8;c+=2) {
+#if NR_RESIDUAL_F32
+#ifdef NR_INPUT_F16
+            const vec2 x=vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const vec2 x=vec2(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+            const vec2 residual=x*vec2(wgt_f32[off],wgt_f32[off+1u]);
+#else
+#ifdef NR_INPUT_F16
+            const f16vec2 x=f16vec2(xh[m][n][c],xh[m][n][c+1]);
+#else
+            const f16vec2 x=NR_N2_XB(NR_XB(m,n)[c],NR_XB(m,n)[c+1]);
+#endif
+            const uint off=pc.rs_off+uint(n)*16u+rbase+uint(c);
+#if NR_ABLATE_RESID
+            const f16vec2 scale=f16vec2(0.0hf);
+#else
+            const f16vec2 scale=nr_residual_scale(off);
+#endif
+            const f16vec2 residual=x*scale;
+#endif
+#if NR_F16_MMA
+            a[m][c]=residual.x;a[m][c+1]=residual.y;
+#else
+            a[m][c]=float(residual.x);a[m][c+1]=float(residual.y);
+#endif
+        }
+#else
+        for (int m=0;m<NR_MF;++m) for(int c=0;c<8;++c) {
+#ifdef NR_INPUT_F16
+            const float x=float(xh[m][n][c]);
+#else
+            const float x=float(NR_XB(m,n)[c]);
+#endif
+            a[m][c]=nr_round_f16(x*wgt_f32[pc.rs_off+uint(n)*16u+rbase+uint(c)]);
+        }
+#endif
+#endif
+        for (int k = 0; k < NR_KCF; ++k) {
+#if NR_HWAVES
+            NR_FRAG_B ctk[NR_MF];
+            for (int m = 0; m < NR_MF; ++m)
+                NR_WINDOW_LOAD_B(ctk[m], lds_y, NR_LXB_
+                          uint(m * NR_CF + k) * 256u + NR_OPQ(1u + uint(nn)), 16u);
+#endif
+#if NR_WPF
+            NR_WPF_STEP(wpct, n * NR_KCF + k, NR_WPF_CT_TOT, NR_WPF_CT_ADDR)
+#define NR_WPF_WF_CT NR_WPF_AT(wpct, n * NR_KCF + k)
+#else
+            NR_OPA wf;
+            NR_C32_WEIGHT(wf,NR_WB_CT,uint(n),uint(k),uint(NR_KCF));
+#define NR_WPF_WF_CT wf
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(a[m], NR_WPF_WF_CT, NR_CT_SRC(m, k));
+            if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
+        }
+#endif
 #endif
         // The residual is element-wise: `rs` is indexed by the accumulator's
         // row, which is its component, and `x` is already in registers with the
@@ -1349,7 +4426,13 @@
         for (int m = 0; m < NR_MF; ++m) NR_MG(m) {
             NR_FRAG_E4M3 yf;
             for (int c = 0; c < 8; ++c) yf[c] = NR_YQ(m, n)[c];
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             NR_STORE_ACC_COL(yf, lds_x, NR_LXB_ uint(m * NR_CF + n) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            {const uint win_i=((( uint(m * NR_CF + n) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) lds_x[win_i+uint(z)]=yf[z];}
+#else
+            NR_WINDOW_STORE(yf, lds_x, NR_LXB_ uint(m * NR_CF + n) * 256u, 16u);
+#endif
         }
 #if NR_SWQ4
         // The int4 copy of this fragment (lane: token l%16, channels 16nn + 8(l/16) + c of step h), one u32 a lane
@@ -1418,7 +4501,18 @@
 #endif
         const NR_F16 hscale = NR_F16(wgt_f32[pc.s_off + uint(hh)]);
         NR_QK_OPB qb[NR_MF][NR_DF];
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+#if !NR_PACKED_SWIN_MATH || NR_WIN!=64 || !NR_QUANT_PAIRED || !NR_BAKED_EXP_BIAS || NR_FIXP || !NR_PROB_BOUNDED
+#error Unsupported probability topology
+#endif
+
+#endif
 #if NR_HWAVES
+#if NR_SILVER && !(NR_SILVER_ALT)
+#if NR_C32_QK16 && (!NR_NORM_F32 || NR_SWQ4 || NR_EXP_NOHI_HEAD == 1 || NR_DF != 2)
+#error "11-deep-qk16: the FP32-norm, non-int4, NR_EXP_NOHI_HEAD != 1 body with two 16-row tiles a head only"
+#endif
+#endif
 #if !NR_PACKED_SWIN_MATH || !NR_QUANT_PAIRED || NR_ABLATE_NORM || NR_NORM_LATE_SHUFFLE
 #error "NR_HWAVES's QKV implements the shipping paired-quant path only; NR_ABLATE_NORM and NR_NORM_LATE_SHUFFLE are diagnostics it does not carry"
 #endif
@@ -1494,8 +4588,16 @@
             for (int k = 0; k < NR_CF; ++k) {
                 NR_FRAG_B yk[NR_MF];
                 for (int m = 0; m < NR_MF; ++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                     NR_LOAD_B(yk[m], lds_x, NR_LXB_
                               uint(m * NR_CF + k) * 256u + NR_OPQ(128u), 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(128u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) yk[m][z]=lds_x[win_i+uint(z)];}
+#else
+                    NR_WINDOW_LOAD_B(yk[m], lds_x, NR_LXB_
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(128u), 16u);
+#endif
 #if defined(NR_PACKED_QKV)
 #if NR_ACC_F16 != 0 || NR_QK_TOGETHER != 1 || NR_DF != 2
 #error "paired QKV weights require the FP32 Q/K-together head-split path"
@@ -1504,7 +4606,13 @@
                     NR_OPA wf0,wf1;
                     NR_WEIGHT_PAIR(wf0,wf1,pc.qkv_off,uint(hh*3*NR_DF+0+r),uint(k),uint(NR_CF))
                     for(int m=0;m<NR_MF;++m) NR_MGA(m) NR_MMA(acc[m][r],wf0,yk[m]);
+#if NR_SILVER && !(NR_SILVER_ALT)
+#if !NR_C32_QK16
                     for(int m=0;m<NR_MF;++m) NR_MGA(m) NR_MMA(acc[m][r+1],wf1,yk[m]);
+#endif
+#else
+                    for(int m=0;m<NR_MF;++m) NR_MGA(m) NR_MMA(acc[m][r+1],wf1,yk[m]);
+#endif
                 }
 #else
                 for (int r = 0; r < NR_QK_ROWS; ++r) {
@@ -1518,6 +4626,7 @@
                         for (int r = 0; r < NR_QK_ROWS; ++r) NR_RND(acc[m][r])
             }
 #endif
+#if NR_SILVER_ALT
             for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
 #if NR_NORM_F32
                 float sqp[4];
@@ -1672,6 +4781,836 @@
                 }
             }
             // ---- pass V: rows [hh*3*NR_DF + 2*NR_DF, +NR_DF) ----
+#elif NR_SILVER_DECODER || NR_SILVER_END || NR_SILVER_PAIR || NR_SILVER_PRE
+            for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
+#if NR_NORM_F32
+                float sqp[4];
+                for (int i = 0; i < 4; ++i) sqp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                        const float q = acc[m][d][c];
+                        sqp[c & 3] = fma(q, q, sqp[c & 3]);
+                    }
+                // The same narrowing and the same single exchange, on a pair
+                // whose second component is unused: `packFloat2x16` moves 32
+                // bits either way and the add is componentwise.
+#if NR_QK_SCALE_FAST == 5
+                float sq = (sqp[0]+sqp[1])+(sqp[2]+sqp[3]);
+                sq += subgroupShuffleXor(sq,16u);
+                const float nq = inversesqrt(max(sq,0.000062));
+#else
+                f16vec2 sq = f16vec2(vec2((sqp[0] + sqp[1]) + (sqp[2] + sqp[3]), 0.0));
+                sq = sq + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sq), 16u));
+                const NR_F16 nq =
+                    nr_norm_rsq(sq.x);
+#endif
+#else
+                // **The shipping f16 reduction, the q half of it.** The packed
+                // form below the `#else` of NR_PACKED_SWIN_MATH carries q and
+                // k in one `f16vec2` because both accumulators are live there;
+                // in the three-pass split they are not. A packed f16 op rounds
+                // its halves independently, so the pair is two independent
+                // scalar-f16 chains and taking one of them here is exact: the
+                // same square, the same d order, the same eight partial sums,
+                // the same 4/2/1 tree.
+                NR_F16 sq[8];
+                for (int c = 0; c < 8; ++c) {
+                    sq[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        // Preserve the packed path's contraction permission -
+                        // its comment says `precise` here changes the frame.
+                        const NR_F16 q = NR_F16(acc[m][d][c]);
+                        sq[c] = NR_F16(sq[c] + NR_F16(q * q));
+                    }
+                }
+                // **Four exchanges, not eight.** The packed form's shuffle
+                // carried one c of q and the same c of k; here two c's of the
+                // *same* chain share the 32 bits. The add after the shuffle is
+                // still componentwise f16, so each c gets exactly the partner
+                // lane's own sum for that c - the same value, half the moves.
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sq[c], sq[c + 1])), 16u));
+                    sq[c] = NR_F16(sq[c] + o.x);
+                    sq[c + 1] = NR_F16(sq[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sq[c] = NR_F16(sq[c] + sq[c + stride]);
+                const NR_F16 nq =
+                    nr_norm_rsq(sq[0]);
+#endif
+                for (int d = 0; d < NR_C32_SCORE_TILES; ++d)
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_qscale_fast(vec2(acc[m][d][c],acc[m][d][c+1]),nq,hscale);
+#else
+                        f16vec2 qv = NR_N2_Q(acc[m][d][c], acc[m][d][c + 1]);
+                        qv = (qv * f16vec2(nq)) * f16vec2(hscale);
+                        fe4m3vec2 qp = nr_quant_pair(qv);
+#endif
+                        qb[m][d][c] = qp.x;
+                        qb[m][d][c + 1] = qp.y;
+                    }
+            }
+#if !NR_QK_TOGETHER
+            // ---- pass K: rows [hh*3*NR_DF + NR_DF, +NR_DF) ----
+            for (int m = 0; m < NR_MF; ++m)
+                for (int d = 0; d < NR_DF; ++d) acc[m][d] = NR_ACCZERO;
+            for (int k = 0; k < NR_CF; ++k) {
+                NR_FRAG_B yk[NR_MF];
+                for (int m = 0; m < NR_MF; ++m)
+                    NR_LOAD_B(yk[m], lds_x, NR_LXB_
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(129u), 16u);
+                for (int r = 0; r < NR_DF; ++r) {
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.qkv_off,
+                                      uint(hh * 3 * NR_DF + NR_DF + r) * 16u,
+                                      uint(k) * 16u, uint(NR_C)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MMA(acc[m][r], wf, yk[m]);
+                }
+                if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                    for (int m = 0; m < NR_MF; ++m)
+                        for (int r = 0; r < NR_DF; ++r) NR_RND(acc[m][r])
+            }
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MGK(m) {
+#if NR_NORM_F32
+                float skp[4];
+                for (int i = 0; i < 4; ++i) skp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                        const float kk = acc[m][d + NR_QK_TOGETHER * NR_DF][c];
+                        skp[c & 3] = fma(kk, kk, skp[c & 3]);
+                    }
+#if NR_QK_SCALE_FAST == 5
+                float sk = (skp[0]+skp[1])+(skp[2]+skp[3]);
+                sk += subgroupShuffleXor(sk,16u);
+                const float nk = inversesqrt(max(sk,0.000062));
+#else
+                f16vec2 sk = f16vec2(vec2((skp[0] + skp[1]) + (skp[2] + skp[3]), 0.0));
+                sk = sk + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sk), 16u));
+                const NR_F16 nk =
+                    nr_norm_rsq(sk.x);
+#endif
+#else
+                // The k half of the same reduction; see the q pass above.
+                NR_F16 sk[8];
+                for (int c = 0; c < 8; ++c) {
+                    sk[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        const NR_F16 kk = NR_F16(acc[m][d + NR_QK_TOGETHER * NR_DF][c]);
+                        sk[c] = NR_F16(sk[c] + NR_F16(kk * kk));
+                    }
+                }
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sk[c], sk[c + 1])), 16u));
+                    sk[c] = NR_F16(sk[c] + o.x);
+                    sk[c + 1] = NR_F16(sk[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sk[c] = NR_F16(sk[c] + sk[c + stride]);
+                const NR_F16 nk =
+                    nr_norm_rsq(sk[0]);
+#endif
+                for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                    NR_FRAG_E4M3 kf;
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_kscale_fast(vec2(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                            acc[m][d + NR_QK_TOGETHER * NR_DF][c+1]),nk);
+#else
+                        f16vec2 kv = NR_N2_K(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                                             acc[m][d + NR_QK_TOGETHER * NR_DF][c + 1]);
+                        fe4m3vec2 qp = nr_quant_pair(kv * f16vec2(nk));
+#endif
+                        kf[c] = qp.x;
+                        kf[c + 1] = qp.y;
+                    }
+                    // The ColumnMajor store was the transpose; the component
+                    // copy is the same transpose with no memory behind it.
+                    for (int c = 0; c < 8; ++c) kreg[m][d][c] = kf[c];
+                }
+            }
+            // ---- pass V: rows [hh*3*NR_DF + 2*NR_DF, +NR_DF) ----
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_UP128 || NR_SILVER_UP256
+            for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
+#if NR_NORM_F32
+                float sqp[4];
+                for (int i = 0; i < 4; ++i) sqp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                        const float q = acc[m][d][c];
+                        sqp[c & 3] = fma(q, q, sqp[c & 3]);
+                    }
+                // The same narrowing and the same single exchange, on a pair
+                // whose second component is unused: `packFloat2x16` moves 32
+                // bits either way and the add is componentwise.
+#if NR_QK_SCALE_FAST == 5
+                float sq = (sqp[0]+sqp[1])+(sqp[2]+sqp[3]);
+                sq += subgroupShuffleXor(sq,16u);
+                const float nq = inversesqrt(max(sq,0.000062));
+#else
+                f16vec2 sq = f16vec2(vec2((sqp[0] + sqp[1]) + (sqp[2] + sqp[3]), 0.0));
+                sq = sq + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sq), 16u));
+                const NR_F16 nq =
+                    nr_norm_rsq(sq.x);
+#endif
+#else
+                // **The shipping f16 reduction, the q half of it.** The packed
+                // form below the `#else` of NR_PACKED_SWIN_MATH carries q and
+                // k in one `f16vec2` because both accumulators are live there;
+                // in the three-pass split they are not. A packed f16 op rounds
+                // its halves independently, so the pair is two independent
+                // scalar-f16 chains and taking one of them here is exact: the
+                // same square, the same d order, the same eight partial sums,
+                // the same 4/2/1 tree.
+                NR_F16 sq[8];
+                for (int c = 0; c < 8; ++c) {
+                    sq[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        // Preserve the packed path's contraction permission -
+                        // its comment says `precise` here changes the frame.
+                        const NR_F16 q = NR_F16(acc[m][d][c]);
+                        sq[c] = NR_F16(sq[c] + NR_F16(q * q));
+                    }
+                }
+                // **Four exchanges, not eight.** The packed form's shuffle
+                // carried one c of q and the same c of k; here two c's of the
+                // *same* chain share the 32 bits. The add after the shuffle is
+                // still componentwise f16, so each c gets exactly the partner
+                // lane's own sum for that c - the same value, half the moves.
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sq[c], sq[c + 1])), 16u));
+                    sq[c] = NR_F16(sq[c] + o.x);
+                    sq[c + 1] = NR_F16(sq[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sq[c] = NR_F16(sq[c] + sq[c + stride]);
+                const NR_F16 nq =
+                    nr_norm_rsq(sq[0]);
+#endif
+                for (int d = 0; d < NR_C32_SCORE_TILES; ++d)
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_qscale_fast(vec2(acc[m][d][c],acc[m][d][c+1]),nq,hscale);
+#else
+                        f16vec2 qv = NR_N2_Q(acc[m][d][c], acc[m][d][c + 1]);
+                        qv = (qv * f16vec2(nq)) * f16vec2(hscale);
+                        fe4m3vec2 qp = nr_quant_pair(qv);
+#endif
+                        qb[m][d][c] = qp.x;
+                        qb[m][d][c + 1] = qp.y;
+                    }
+            }
+#if !NR_QK_TOGETHER
+            // ---- pass K: rows [hh*3*NR_DF + NR_DF, +NR_DF) ----
+            for (int m = 0; m < NR_MF; ++m)
+                for (int d = 0; d < NR_DF; ++d) acc[m][d] = NR_ACCZERO;
+            for (int k = 0; k < NR_CF; ++k) {
+                NR_FRAG_B yk[NR_MF];
+                for (int m = 0; m < NR_MF; ++m)
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(129u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) yk[m][z]=lds_x[win_i+uint(z)];}
+                for (int r = 0; r < NR_DF; ++r) {
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.qkv_off,
+                                      uint(hh * 3 * NR_DF + NR_DF + r) * 16u,
+                                      uint(k) * 16u, uint(NR_C)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MMA(acc[m][r], wf, yk[m]);
+                }
+                if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                    for (int m = 0; m < NR_MF; ++m)
+                        for (int r = 0; r < NR_DF; ++r) NR_RND(acc[m][r])
+            }
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MGK(m) {
+#if NR_NORM_F32
+                float skp[4];
+                for (int i = 0; i < 4; ++i) skp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                        const float kk = acc[m][d + NR_QK_TOGETHER * NR_DF][c];
+                        skp[c & 3] = fma(kk, kk, skp[c & 3]);
+                    }
+#if NR_QK_SCALE_FAST == 5
+                float sk = (skp[0]+skp[1])+(skp[2]+skp[3]);
+                sk += subgroupShuffleXor(sk,16u);
+                const float nk = inversesqrt(max(sk,0.000062));
+#else
+                f16vec2 sk = f16vec2(vec2((skp[0] + skp[1]) + (skp[2] + skp[3]), 0.0));
+                sk = sk + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sk), 16u));
+                const NR_F16 nk =
+                    nr_norm_rsq(sk.x);
+#endif
+#else
+                // The k half of the same reduction; see the q pass above.
+                NR_F16 sk[8];
+                for (int c = 0; c < 8; ++c) {
+                    sk[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        const NR_F16 kk = NR_F16(acc[m][d + NR_QK_TOGETHER * NR_DF][c]);
+                        sk[c] = NR_F16(sk[c] + NR_F16(kk * kk));
+                    }
+                }
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sk[c], sk[c + 1])), 16u));
+                    sk[c] = NR_F16(sk[c] + o.x);
+                    sk[c + 1] = NR_F16(sk[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sk[c] = NR_F16(sk[c] + sk[c + stride]);
+                const NR_F16 nk =
+                    nr_norm_rsq(sk[0]);
+#endif
+                for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                    NR_FRAG_E4M3 kf;
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_kscale_fast(vec2(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                            acc[m][d + NR_QK_TOGETHER * NR_DF][c+1]),nk);
+#else
+                        f16vec2 kv = NR_N2_K(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                                             acc[m][d + NR_QK_TOGETHER * NR_DF][c + 1]);
+                        fe4m3vec2 qp = nr_quant_pair(kv * f16vec2(nk));
+#endif
+                        kf[c] = qp.x;
+                        kf[c + 1] = qp.y;
+                    }
+                    // The ColumnMajor store was the transpose; the component
+                    // copy is the same transpose with no memory behind it.
+                    for (int c = 0; c < 8; ++c) kreg[m][d][c] = kf[c];
+                }
+            }
+            // ---- pass V: rows [hh*3*NR_DF + 2*NR_DF, +NR_DF) ----
+#elif NR_SILVER_DS64 || NR_SILVER_UP64
+#if !NR_QK_TOGETHER || !NR_C32_QK16 || !NR_NORM_F32 || NR_QK_SCALE_FAST!=5 || NR_DF!=2 || !NR_K_REGS
+#error Unsupported norm
+#endif
+#if NR_LIVE==15
+            for(int m=0;m<NR_MF;++m) {
+                float sqp[4],skp[4];
+                for(int i=0;i<4;++i) {sqp[i]=0.0;skp[i]=0.0;}
+                for(int c=0;c<8;++c)
+                    for(int d=0;d<NR_C32_SCORE_TILES;++d) {
+                        const float q=acc[m][d][c], k=acc[m][d+NR_DF][c];
+                        sqp[c&3]=fma(q,q,sqp[c&3]);
+                        skp[c&3]=fma(k,k,skp[c&3]);
+                    }
+                vec2 sqk=vec2((sqp[0]+sqp[1])+(sqp[2]+sqp[3]),
+                               (skp[0]+skp[1])+(skp[2]+skp[3]));
+                sqk+=subgroupShuffleXor(sqk,16u);
+                const float nq=inversesqrt(max(sqk.x,0.000062));
+                const float nk=inversesqrt(max(sqk.y,0.000062));
+                for(int d=0;d<NR_C32_SCORE_TILES;++d)
+                    for(int c=0;c<8;c+=2) {
+                        fe4m3vec2 q=nr_qscale_fast(vec2(acc[m][d][c],acc[m][d][c+1]),nq,hscale);
+                        fe4m3vec2 k=nr_kscale_fast(vec2(acc[m][d+NR_DF][c],acc[m][d+NR_DF][c+1]),nk);
+                        qb[m][d][c]=q.x;qb[m][d][c+1]=q.y;
+                        kreg[m][d][c]=k.x;kreg[m][d][c+1]=k.y;
+                    }
+            }
+#else
+            for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
+#if NR_NORM_F32
+                float sqp[4];
+                for (int i = 0; i < 4; ++i) sqp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                        const float q = acc[m][d][c];
+                        sqp[c & 3] = fma(q, q, sqp[c & 3]);
+                    }
+                // The same narrowing and the same single exchange, on a pair
+                // whose second component is unused: `packFloat2x16` moves 32
+                // bits either way and the add is componentwise.
+#if NR_QK_SCALE_FAST == 5
+                float sq = (sqp[0]+sqp[1])+(sqp[2]+sqp[3]);
+                sq += subgroupShuffleXor(sq,16u);
+                const float nq = inversesqrt(max(sq,0.000062));
+#else
+                f16vec2 sq = f16vec2(vec2((sqp[0] + sqp[1]) + (sqp[2] + sqp[3]), 0.0));
+                sq = sq + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sq), 16u));
+                const NR_F16 nq =
+                    nr_norm_rsq(sq.x);
+#endif
+#else
+                // **The shipping f16 reduction, the q half of it.** The packed
+                // form below the `#else` of NR_PACKED_SWIN_MATH carries q and
+                // k in one `f16vec2` because both accumulators are live there;
+                // in the three-pass split they are not. A packed f16 op rounds
+                // its halves independently, so the pair is two independent
+                // scalar-f16 chains and taking one of them here is exact: the
+                // same square, the same d order, the same eight partial sums,
+                // the same 4/2/1 tree.
+                NR_F16 sq[8];
+                for (int c = 0; c < 8; ++c) {
+                    sq[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        // Preserve the packed path's contraction permission -
+                        // its comment says `precise` here changes the frame.
+                        const NR_F16 q = NR_F16(acc[m][d][c]);
+                        sq[c] = NR_F16(sq[c] + NR_F16(q * q));
+                    }
+                }
+                // **Four exchanges, not eight.** The packed form's shuffle
+                // carried one c of q and the same c of k; here two c's of the
+                // *same* chain share the 32 bits. The add after the shuffle is
+                // still componentwise f16, so each c gets exactly the partner
+                // lane's own sum for that c - the same value, half the moves.
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sq[c], sq[c + 1])), 16u));
+                    sq[c] = NR_F16(sq[c] + o.x);
+                    sq[c + 1] = NR_F16(sq[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sq[c] = NR_F16(sq[c] + sq[c + stride]);
+                const NR_F16 nq =
+                    nr_norm_rsq(sq[0]);
+#endif
+                for (int d = 0; d < NR_C32_SCORE_TILES; ++d)
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_qscale_fast(vec2(acc[m][d][c],acc[m][d][c+1]),nq,hscale);
+#else
+                        f16vec2 qv = NR_N2_Q(acc[m][d][c], acc[m][d][c + 1]);
+                        qv = (qv * f16vec2(nq)) * f16vec2(hscale);
+                        fe4m3vec2 qp = nr_quant_pair(qv);
+#endif
+                        qb[m][d][c] = qp.x;
+                        qb[m][d][c + 1] = qp.y;
+                    }
+            }
+#if !NR_QK_TOGETHER
+            // ---- pass K: rows [hh*3*NR_DF + NR_DF, +NR_DF) ----
+            for (int m = 0; m < NR_MF; ++m)
+                for (int d = 0; d < NR_DF; ++d) acc[m][d] = NR_ACCZERO;
+            for (int k = 0; k < NR_CF; ++k) {
+                NR_FRAG_B yk[NR_MF];
+                for (int m = 0; m < NR_MF; ++m)
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(129u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) yk[m][z]=lds_x[win_i+uint(z)];}
+                for (int r = 0; r < NR_DF; ++r) {
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.qkv_off,
+                                      uint(hh * 3 * NR_DF + NR_DF + r) * 16u,
+                                      uint(k) * 16u, uint(NR_C)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MMA(acc[m][r], wf, yk[m]);
+                }
+                if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                    for (int m = 0; m < NR_MF; ++m)
+                        for (int r = 0; r < NR_DF; ++r) NR_RND(acc[m][r])
+            }
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MGK(m) {
+#if NR_NORM_F32
+                float skp[4];
+                for (int i = 0; i < 4; ++i) skp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                        const float kk = acc[m][d + NR_QK_TOGETHER * NR_DF][c];
+                        skp[c & 3] = fma(kk, kk, skp[c & 3]);
+                    }
+#if NR_QK_SCALE_FAST == 5
+                float sk = (skp[0]+skp[1])+(skp[2]+skp[3]);
+                sk += subgroupShuffleXor(sk,16u);
+                const float nk = inversesqrt(max(sk,0.000062));
+#else
+                f16vec2 sk = f16vec2(vec2((skp[0] + skp[1]) + (skp[2] + skp[3]), 0.0));
+                sk = sk + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sk), 16u));
+                const NR_F16 nk =
+                    nr_norm_rsq(sk.x);
+#endif
+#else
+                // The k half of the same reduction; see the q pass above.
+                NR_F16 sk[8];
+                for (int c = 0; c < 8; ++c) {
+                    sk[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        const NR_F16 kk = NR_F16(acc[m][d + NR_QK_TOGETHER * NR_DF][c]);
+                        sk[c] = NR_F16(sk[c] + NR_F16(kk * kk));
+                    }
+                }
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sk[c], sk[c + 1])), 16u));
+                    sk[c] = NR_F16(sk[c] + o.x);
+                    sk[c + 1] = NR_F16(sk[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sk[c] = NR_F16(sk[c] + sk[c + stride]);
+                const NR_F16 nk =
+                    nr_norm_rsq(sk[0]);
+#endif
+                for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                    NR_FRAG_E4M3 kf;
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_kscale_fast(vec2(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                            acc[m][d + NR_QK_TOGETHER * NR_DF][c+1]),nk);
+#else
+                        f16vec2 kv = NR_N2_K(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                                             acc[m][d + NR_QK_TOGETHER * NR_DF][c + 1]);
+                        fe4m3vec2 qp = nr_quant_pair(kv * f16vec2(nk));
+#endif
+                        kf[c] = qp.x;
+                        kf[c + 1] = qp.y;
+                    }
+                    // The ColumnMajor store was the transpose; the component
+                    // copy is the same transpose with no memory behind it.
+                    for (int c = 0; c < 8; ++c) kreg[m][d][c] = kf[c];
+                }
+            }
+            // ---- pass V: rows [hh*3*NR_DF + 2*NR_DF, +NR_DF) ----
+#endif
+#elif NR_SILVER_LINE || NR_SILVER_POST
+            for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
+#if NR_NORM_F32
+                float sqp[4];
+                for (int i = 0; i < 4; ++i) sqp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                        const float q = acc[m][d][c];
+                        sqp[c & 3] = fma(q, q, sqp[c & 3]);
+                    }
+                // The same narrowing and the same single exchange, on a pair
+                // whose second component is unused: `packFloat2x16` moves 32
+                // bits either way and the add is componentwise.
+#if NR_QK_SCALE_FAST == 3
+                float sq = (sqp[0]+sqp[1])+(sqp[2]+sqp[3]);
+                sq += subgroupShuffleXor(sq,16u);
+                const float nq = inversesqrt(max(sq,0.000062));
+#else
+                f16vec2 sq = f16vec2(vec2((sqp[0] + sqp[1]) + (sqp[2] + sqp[3]), 0.0));
+                sq = sq + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sq), 16u));
+                const NR_F16 nq =
+                    nr_norm_rsq(sq.x);
+#endif
+#else
+                // **The shipping f16 reduction, the q half of it.** The packed
+                // form below the `#else` of NR_PACKED_SWIN_MATH carries q and
+                // k in one `f16vec2` because both accumulators are live there;
+                // in the three-pass split they are not. A packed f16 op rounds
+                // its halves independently, so the pair is two independent
+                // scalar-f16 chains and taking one of them here is exact: the
+                // same square, the same d order, the same eight partial sums,
+                // the same 4/2/1 tree.
+                NR_F16 sq[8];
+                for (int c = 0; c < 8; ++c) {
+                    sq[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        // Preserve the packed path's contraction permission -
+                        // its comment says `precise` here changes the frame.
+                        const NR_F16 q = NR_F16(acc[m][d][c]);
+                        sq[c] = NR_F16(sq[c] + NR_F16(q * q));
+                    }
+                }
+                // **Four exchanges, not eight.** The packed form's shuffle
+                // carried one c of q and the same c of k; here two c's of the
+                // *same* chain share the 32 bits. The add after the shuffle is
+                // still componentwise f16, so each c gets exactly the partner
+                // lane's own sum for that c - the same value, half the moves.
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sq[c], sq[c + 1])), 16u));
+                    sq[c] = NR_F16(sq[c] + o.x);
+                    sq[c + 1] = NR_F16(sq[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sq[c] = NR_F16(sq[c] + sq[c + stride]);
+                const NR_F16 nq =
+                    nr_norm_rsq(sq[0]);
+#endif
+                for (int d = 0; d < NR_C32_SCORE_TILES; ++d)
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_qscale_fast(vec2(acc[m][d][c],acc[m][d][c+1]),nq,hscale);
+#else
+                        f16vec2 qv = NR_N2_Q(acc[m][d][c], acc[m][d][c + 1]);
+                        qv = (qv * f16vec2(nq)) * f16vec2(hscale);
+                        fe4m3vec2 qp = nr_quant_pair(qv);
+#endif
+                        qb[m][d][c] = qp.x;
+                        qb[m][d][c + 1] = qp.y;
+                    }
+            }
+#if !NR_QK_TOGETHER
+            // ---- pass K: rows [hh*3*NR_DF + NR_DF, +NR_DF) ----
+            for (int m = 0; m < NR_MF; ++m)
+                for (int d = 0; d < NR_DF; ++d) acc[m][d] = NR_ACCZERO;
+            for (int k = 0; k < NR_CF; ++k) {
+                NR_FRAG_B yk[NR_MF];
+                for (int m = 0; m < NR_MF; ++m)
+                    NR_LOAD_B(yk[m], lds_x, NR_LXB_
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(129u), 16u);
+                for (int r = 0; r < NR_DF; ++r) {
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.qkv_off,
+                                      uint(hh * 3 * NR_DF + NR_DF + r) * 16u,
+                                      uint(k) * 16u, uint(NR_C)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MMA(acc[m][r], wf, yk[m]);
+                }
+                if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                    for (int m = 0; m < NR_MF; ++m)
+                        for (int r = 0; r < NR_DF; ++r) NR_RND(acc[m][r])
+            }
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MGK(m) {
+#if NR_NORM_F32
+                float skp[4];
+                for (int i = 0; i < 4; ++i) skp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                        const float kk = acc[m][d + NR_QK_TOGETHER * NR_DF][c];
+                        skp[c & 3] = fma(kk, kk, skp[c & 3]);
+                    }
+#if NR_QK_SCALE_FAST == 3
+                float sk = (skp[0]+skp[1])+(skp[2]+skp[3]);
+                sk += subgroupShuffleXor(sk,16u);
+                const float nk = inversesqrt(max(sk,0.000062));
+#else
+                f16vec2 sk = f16vec2(vec2((skp[0] + skp[1]) + (skp[2] + skp[3]), 0.0));
+                sk = sk + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sk), 16u));
+                const NR_F16 nk =
+                    nr_norm_rsq(sk.x);
+#endif
+#else
+                // The k half of the same reduction; see the q pass above.
+                NR_F16 sk[8];
+                for (int c = 0; c < 8; ++c) {
+                    sk[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        const NR_F16 kk = NR_F16(acc[m][d + NR_QK_TOGETHER * NR_DF][c]);
+                        sk[c] = NR_F16(sk[c] + NR_F16(kk * kk));
+                    }
+                }
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sk[c], sk[c + 1])), 16u));
+                    sk[c] = NR_F16(sk[c] + o.x);
+                    sk[c + 1] = NR_F16(sk[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sk[c] = NR_F16(sk[c] + sk[c + stride]);
+                const NR_F16 nk =
+                    nr_norm_rsq(sk[0]);
+#endif
+                for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+                    NR_FRAG_E4M3 kf;
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_kscale_fast(vec2(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                            acc[m][d + NR_QK_TOGETHER * NR_DF][c+1]),nk);
+#else
+                        f16vec2 kv = NR_N2_K(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                                             acc[m][d + NR_QK_TOGETHER * NR_DF][c + 1]);
+                        fe4m3vec2 qp = nr_quant_pair(kv * f16vec2(nk));
+#endif
+                        kf[c] = qp.x;
+                        kf[c + 1] = qp.y;
+                    }
+                    // The ColumnMajor store was the transpose; the component
+                    // copy is the same transpose with no memory behind it.
+                    for (int c = 0; c < 8; ++c) kreg[m][d][c] = kf[c];
+                }
+            }
+            // ---- pass V: rows [hh*3*NR_DF + 2*NR_DF, +NR_DF) ----
+#else
+#if NR_PERSIST_DF && NR_C == 64 && NR_LIVE == 15 && NR_NORM_F32 && NR_QK_SCALE_FAST == 5 && NR_QK_TOGETHER
+            for(int m=0;m<NR_MF;++m) {
+                float sqp[4],skp[4];
+                for(int i=0;i<4;++i) {sqp[i]=0.0;skp[i]=0.0;}
+                for(int c=0;c<8;++c)
+                    for(int d=0;d<NR_DF;++d) {
+                        const float q=acc[m][d][c], k=acc[m][d+NR_DF][c];
+                        sqp[c&3]=fma(q,q,sqp[c&3]);
+                        skp[c&3]=fma(k,k,skp[c&3]);
+                    }
+                vec2 sqk=vec2((sqp[0]+sqp[1])+(sqp[2]+sqp[3]),
+                               (skp[0]+skp[1])+(skp[2]+skp[3]));
+                f16vec2 halves = f16vec2(sqk);
+                halves += unpackFloat2x16(subgroupShuffleXor(packFloat2x16(halves), 16u));
+                const NR_F16 nq = nr_norm_rsq(halves.x);
+                const NR_F16 nk = nr_norm_rsq(halves.y);
+                for(int d=0;d<NR_DF;++d)
+                    for(int c=0;c<8;c+=2) {
+                        fe4m3vec2 q=nr_qscale_fast(vec2(acc[m][d][c],acc[m][d][c+1]),nq,hscale);
+                        fe4m3vec2 k=nr_kscale_fast(vec2(acc[m][d+NR_DF][c],acc[m][d+NR_DF][c+1]),nk);
+                        qb[m][d][c]=q.x;qb[m][d][c+1]=q.y;
+                        kreg[m][d][c]=k.x;kreg[m][d][c+1]=k.y;
+                    }
+            }
+#else
+            for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
+#if NR_NORM_F32
+                float sqp[4];
+                for (int i = 0; i < 4; ++i) sqp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_DF; ++d) {
+                        const float q = acc[m][d][c];
+                        sqp[c & 3] = fma(q, q, sqp[c & 3]);
+                    }
+                // The same narrowing and the same single exchange, on a pair
+                // whose second component is unused: `packFloat2x16` moves 32
+                // bits either way and the add is componentwise.
+#if NR_QK_SCALE_FAST == 3
+                float sq = (sqp[0]+sqp[1])+(sqp[2]+sqp[3]);
+                sq += subgroupShuffleXor(sq,16u);
+                const float nq = inversesqrt(max(sq,0.000062));
+#else
+                f16vec2 sq = f16vec2(vec2((sqp[0] + sqp[1]) + (sqp[2] + sqp[3]), 0.0));
+                sq = sq + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sq), 16u));
+                const NR_F16 nq =
+                    nr_norm_rsq(sq.x);
+#endif
+#else
+                // **The shipping f16 reduction, the q half of it.** The packed
+                // form below the `#else` of NR_PACKED_SWIN_MATH carries q and
+                // k in one `f16vec2` because both accumulators are live there;
+                // in the three-pass split they are not. A packed f16 op rounds
+                // its halves independently, so the pair is two independent
+                // scalar-f16 chains and taking one of them here is exact: the
+                // same square, the same d order, the same eight partial sums,
+                // the same 4/2/1 tree.
+                NR_F16 sq[8];
+                for (int c = 0; c < 8; ++c) {
+                    sq[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        // Preserve the packed path's contraction permission -
+                        // its comment says `precise` here changes the frame.
+                        const NR_F16 q = NR_F16(acc[m][d][c]);
+                        sq[c] = NR_F16(sq[c] + NR_F16(q * q));
+                    }
+                }
+                // **Four exchanges, not eight.** The packed form's shuffle
+                // carried one c of q and the same c of k; here two c's of the
+                // *same* chain share the 32 bits. The add after the shuffle is
+                // still componentwise f16, so each c gets exactly the partner
+                // lane's own sum for that c - the same value, half the moves.
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sq[c], sq[c + 1])), 16u));
+                    sq[c] = NR_F16(sq[c] + o.x);
+                    sq[c + 1] = NR_F16(sq[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sq[c] = NR_F16(sq[c] + sq[c + stride]);
+                const NR_F16 nq =
+                    nr_norm_rsq(sq[0]);
+#endif
+                for (int d = 0; d < NR_DF; ++d)
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_qscale_fast(vec2(acc[m][d][c],acc[m][d][c+1]),nq,hscale);
+#else
+                        f16vec2 qv = NR_N2_Q(acc[m][d][c], acc[m][d][c + 1]);
+                        qv = (qv * f16vec2(nq)) * f16vec2(hscale);
+                        fe4m3vec2 qp = nr_quant_pair(qv);
+#endif
+                        qb[m][d][c] = qp.x;
+                        qb[m][d][c + 1] = qp.y;
+                    }
+            }
+#if !NR_QK_TOGETHER
+            // ---- pass K: rows [hh*3*NR_DF + NR_DF, +NR_DF) ----
+            for (int m = 0; m < NR_MF; ++m)
+                for (int d = 0; d < NR_DF; ++d) acc[m][d] = NR_ACCZERO;
+            for (int k = 0; k < NR_CF; ++k) {
+                NR_FRAG_B yk[NR_MF];
+                for (int m = 0; m < NR_MF; ++m)
+                    NR_WINDOW_LOAD_B(yk[m], lds_x, NR_LXB_
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(129u), 16u);
+                for (int r = 0; r < NR_DF; ++r) {
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.qkv_off,
+                                      uint(hh * 3 * NR_DF + NR_DF + r) * 16u,
+                                      uint(k) * 16u, uint(NR_C)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MMA(acc[m][r], wf, yk[m]);
+                }
+                if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
+                    for (int m = 0; m < NR_MF; ++m)
+                        for (int r = 0; r < NR_DF; ++r) NR_RND(acc[m][r])
+            }
+#endif
+            for (int m = 0; m < NR_MF; ++m) NR_MGK(m) {
+#if NR_NORM_F32
+                float skp[4];
+                for (int i = 0; i < 4; ++i) skp[i] = 0.0;
+                for (int c = 0; c < 8; ++c)
+                    for (int d = 0; d < NR_DF; ++d) {
+                        const float kk = acc[m][d + NR_QK_TOGETHER * NR_DF][c];
+                        skp[c & 3] = fma(kk, kk, skp[c & 3]);
+                    }
+#if NR_QK_SCALE_FAST == 3
+                float sk = (skp[0]+skp[1])+(skp[2]+skp[3]);
+                sk += subgroupShuffleXor(sk,16u);
+                const float nk = inversesqrt(max(sk,0.000062));
+#else
+                f16vec2 sk = f16vec2(vec2((skp[0] + skp[1]) + (skp[2] + skp[3]), 0.0));
+                sk = sk + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(sk), 16u));
+                const NR_F16 nk =
+                    nr_norm_rsq(sk.x);
+#endif
+#else
+                // The k half of the same reduction; see the q pass above.
+                NR_F16 sk[8];
+                for (int c = 0; c < 8; ++c) {
+                    sk[c] = NR_F16(0.0);
+                    for (int d = 0; d < NR_DF; ++d) {
+                        const NR_F16 kk = NR_F16(acc[m][d + NR_QK_TOGETHER * NR_DF][c]);
+                        sk[c] = NR_F16(sk[c] + NR_F16(kk * kk));
+                    }
+                }
+                for (int c = 0; c < 8; c += 2) {
+                    const f16vec2 o = unpackFloat2x16(subgroupShuffleXor(
+                        packFloat2x16(f16vec2(sk[c], sk[c + 1])), 16u));
+                    sk[c] = NR_F16(sk[c] + o.x);
+                    sk[c + 1] = NR_F16(sk[c + 1] + o.y);
+                }
+                for (int stride = 4; stride > 0; stride /= 2)
+                    for (int c = 0; c < stride; ++c)
+                        sk[c] = NR_F16(sk[c] + sk[c + stride]);
+                const NR_F16 nk =
+                    nr_norm_rsq(sk[0]);
+#endif
+                for (int d = 0; d < NR_DF; ++d) {
+                    NR_FRAG_E4M3 kf;
+                    for (int c = 0; c < 8; c += 2) {
+#if NR_QK_SCALE_FAST
+                        fe4m3vec2 qp = nr_kscale_fast(vec2(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                            acc[m][d + NR_QK_TOGETHER * NR_DF][c+1]),nk);
+#else
+                        f16vec2 kv = NR_N2_K(acc[m][d + NR_QK_TOGETHER * NR_DF][c],
+                                             acc[m][d + NR_QK_TOGETHER * NR_DF][c + 1]);
+                        fe4m3vec2 qp = nr_quant_pair(kv * f16vec2(nk));
+#endif
+                        kf[c] = qp.x;
+                        kf[c + 1] = qp.y;
+                    }
+                    // The ColumnMajor store was the transpose; the component
+                    // copy is the same transpose with no memory behind it.
+                    for (int c = 0; c < 8; ++c) kreg[m][d][c] = kf[c];
+                }
+            }
+#endif
+            // ---- pass V: rows [hh*3*NR_DF + 2*NR_DF, +NR_DF) ----
+#endif
 #if NR_SWQ4
 #if !NR_V_SWAP
 #error "NR_SWQ4: the swapped V (register-resident) body"
@@ -1720,8 +5659,16 @@
                 // is the context product's V^T A operand component for component.
                 NR_FRAG_A yka[NR_MF];
                 for (int m = 0; m < NR_MF; ++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                     NR_LOAD_A(yka[m], lds_x, NR_LXB_
                               uint(m * NR_CF + k) * 256u + NR_OPQ(130u), 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(130u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) yka[m][z]=lds_x[win_i+uint(z)];}
+#else
+                    NR_WINDOW_LOAD_A(yka[m], lds_x, NR_LXB_
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(130u), 16u);
+#endif
                 for(int r=0;r<NR_DF;r+=2) {
                     NR_FRAG_B wb0,wb1;
                     NR_WEIGHT_PAIR(wb0,wb1,pc.qkv_off,uint(hh*3*NR_DF+2*NR_DF+r),uint(k),uint(NR_CF))
@@ -1731,8 +5678,16 @@
 #else
                 NR_FRAG_B yk[NR_MF];
                 for (int m = 0; m < NR_MF; ++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                     NR_LOAD_B(yk[m], lds_x, NR_LXB_
                               uint(m * NR_CF + k) * 256u + NR_OPQ(130u), 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                    {const uint win_i=(((
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(130u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) yk[m][z]=lds_x[win_i+uint(z)];}
+#else
+                    NR_WINDOW_LOAD_B(yk[m], lds_x, NR_LXB_
+                              uint(m * NR_CF + k) * 256u + NR_OPQ(130u), 16u);
+#endif
 #if defined(NR_PACKED_QKV)
 #if NR_ACC_F16 != 0 || NR_QK_TOGETHER != 1 || NR_DF != 2
 #error "paired QKV weights require the FP32 Q/K-together head-split path"
@@ -1784,8 +5739,16 @@
                     // stored ColumnMajor at stride 16 is read back ColumnMajor
                     // as an A operand that is [dim][token], which is what the
                     // context product wants. Nothing crosses a wave.
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                     NR_STORE_ACC_COL(vf, lds_y, NR_LXB_
                                      uint(m * NR_CF + hh * NR_DF + d) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                    {const uint win_i=(((
+                                     uint(m * NR_CF + hh * NR_DF + d) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) lds_y[win_i+uint(z)]=vf[z];}
+#else
+                    NR_WINDOW_STORE(vf, lds_y, NR_LXB_
+                                     uint(m * NR_CF + hh * NR_DF + d) * 256u, 16u);
+#endif
                 }
 #endif
         }
@@ -1807,6 +5770,14 @@
             NR_MGA(m)
             for (int k = 0; k < NR_CF; ++k) {
                 for (int r = 0; r < 3 * NR_DF; ++r) {
+#if NR_SILVER
+#if NR_C32_QK16
+                    if (r == 1 || r == 3) continue;
+#endif
+#if NR_C32_V16
+                    if (r == 5) continue;
+#endif
+#endif
 #if NR_WPF
                     NR_WPF_STEP(wpq, k * 3 * NR_DF + r, NR_WPF_Q_TOT, NR_WPF_Q_ADDR)
 #define NR_WPF_WF_Q NR_WPF_AT(wpq, k * 3 * NR_DF + r)
@@ -1869,7 +5840,11 @@
             float sqp[4], skp[4];
             for (int i=0;i<4;++i) { sqp[i]=0.0; skp[i]=0.0; }
             for (int c=0;c<8;++c)
+#if NR_SILVER
+                for (int d=0;d<NR_C32_SCORE_TILES;++d) {
+#else
                 for (int d=0;d<NR_DF;++d) {
+#endif
                     const float q = NR_QKVA(m, d)[c], k = NR_QKVA(m, NR_DF + d)[c];
                     sqp[c&3] = fma(q, q, sqp[c&3]);
                     skp[c&3] = fma(k, k, skp[c&3]);
@@ -1889,7 +5864,8 @@
             // never overflows, so without this the network does something
             // different on exactly the tensors the note is about. Narrowing
             // the f32 sum to f16 does the same thing at the same threshold.
-#if NR_QK_SCALE_FAST == 3
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+#if NR_QK_SCALE_FAST == 5
             vec2 sqk[1];
             sqk[0] = vec2((sqp[0]+sqp[1])+(sqp[2]+sqp[3]),
                           (skp[0]+skp[1])+(skp[2]+skp[3]));
@@ -1902,10 +5878,28 @@
                 subgroupShuffleXor(packFloat2x16(sqk[0]), 16u));
 #endif
 #else
+#if NR_QK_SCALE_FAST == 3
+            vec2 sqk[1];
+            sqk[0] = vec2((sqp[0]+sqp[1])+(sqp[2]+sqp[3]),
+                          (skp[0]+skp[1])+(skp[2]+skp[3]));
+            sqk[0] += subgroupShuffleXor(sqk[0],16u);
+#else
+            f16vec2 sqk[1];
+            sqk[0] = NR_N2_NORM((sqp[0]+sqp[1])+(sqp[2]+sqp[3]),
+                                (skp[0]+skp[1])+(skp[2]+skp[3]));
+            sqk[0] = sqk[0] + unpackFloat2x16(
+                subgroupShuffleXor(packFloat2x16(sqk[0]), 16u));
+#endif
+#endif
+#else
             f16vec2 sqk[8];
             for (int c=0;c<8;++c) {
                 sqk[c]=f16vec2(0.0hf);
+#if NR_SILVER
+                for (int d=0;d<NR_C32_SCORE_TILES;++d) {
+#else
                 for (int d=0;d<NR_DF;++d) {
+#endif
                     f16vec2 qk=NR_N2_NSQ(NR_QKVA(m, d)[c],NR_QKVA(m, NR_DF+d)[c]);
                     // Preserve the original scalar path's contraction permission.
                     // Adding precise changes the full-frame output on this driver.
@@ -1935,7 +5929,8 @@
             }
 #endif
 #endif
-#if NR_QK_SCALE_FAST == 3
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+#if NR_QK_SCALE_FAST == 5
             float nq=inversesqrt(max(sqk[0].x,0.000062));
             float nk=inversesqrt(max(sqk[0].y,0.000062));
 #elif NR_ABLATE_NORM == 1
@@ -1952,10 +5947,32 @@
             NR_F16 nk=nr_norm_rsq(sqk[0].y);
 #endif
 #else
+#if NR_QK_SCALE_FAST == 3
+            float nq=inversesqrt(max(sqk[0].x,0.000062));
+            float nk=inversesqrt(max(sqk[0].y,0.000062));
+#elif NR_ABLATE_NORM == 1
+            // Deletes the reduction *and* the per-value scaling, because a
+            // unit factor lets ACO fold the multiplies away too.
+            NR_F16 nq=NR_F16(1.0), nk=NR_F16(1.0);
+#elif NR_ABLATE_NORM == 2
+            // Deletes only the reduction: `hscale` is a runtime value ACO
+            // cannot fold, so every scaling multiply and its conversions stay.
+            // The difference between 1 and 2 is the norm *computation* alone.
+            NR_F16 nq=hscale, nk=hscale;
+#else
+            NR_F16 nq=nr_norm_rsq(sqk[0].x);
+            NR_F16 nk=nr_norm_rsq(sqk[0].y);
+#endif
+#endif
+#else
             NR_F16 sq[8], sk[8];
             for(int c=0;c<8;++c) {
                 sq[c]=NR_F16(0.0);sk[c]=NR_F16(0.0);
+#if NR_SILVER
+                for(int d=0;d<NR_C32_SCORE_TILES;++d) {
+#else
                 for(int d=0;d<NR_DF;++d) {
+#endif
                     NR_F16 q=NR_F16(NR_QKVA(m, d)[c]),k=NR_F16(NR_QKVA(m, NR_DF+d)[c]);
                     sq[c]=NR_F16(sq[c]+NR_F16(q*q));sk[c]=NR_F16(sk[c]+NR_F16(k*k));
                 }
@@ -1969,7 +5986,11 @@
             NR_F16 nk=nr_norm_rsq(sk[0]);
 #endif
             const uint t0 = tok0 + uint(m) * 16u;
+#if NR_SILVER
+            for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+#else
             for (int d = 0; d < NR_DF; ++d) {
+#endif
 #if NR_QBATCH_ON
 #define NR_QV_Q(c) (((NR_N2_Q(NR_QKVA(m, d)[c], NR_QKVA(m, d)[(c) + 1]))      \
                      * f16vec2(nq)) * f16vec2(hscale))
@@ -2030,6 +6051,10 @@
 #else
                 NR_STORE_ACC_COL(kf, lds_k, NR_WKB t0 * uint(NR_HD) + uint(d) * 16u, uint(NR_HD));
 #endif
+#if NR_SILVER
+            }
+            for (int d=0; d<NR_C32_VALUE_TILES; ++d) {
+#endif
                 NR_PV_STAGE_FRAG vf;
 #if NR_QBATCH_ON
 #define NR_QV_V(c) NR_N2_V(NR_QKVA(m, 2 * NR_DF + d)[c],                      \
@@ -2058,8 +6083,16 @@
                 // ColumnMajor at stride 16 is read back ColumnMajor as an A
                 // operand that is [dim][token], which is what the context
                 // product wants. Nothing crosses a wave, so no barrier.
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                 NR_STORE_ACC_COL(vf, lds_y, NR_LXB_
                                  uint(m * NR_CF + hh * NR_DF + d) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                {const uint win_i=(((
+                                 uint(m * NR_CF + hh * NR_DF + d) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) lds_y[win_i+uint(z)]=vf[z];}
+#else
+                NR_WINDOW_STORE(vf, lds_y, NR_LXB_
+                                 uint(m * NR_CF + hh * NR_DF + d) * 256u, 16u);
+#endif
 #elif NR_V_SWAP && !NR_V_REGS
                 NR_STORE_ACC_COL(vf, lds_v, NR_WKB NR_V_LDS_OFFSET + uint(d) * 16u * uint(NR_WIN) + t0, uint(NR_WIN));
 #elif !NR_V_SWAP
@@ -2093,7 +6126,7 @@
         // same order with the same A operand, the bias and the exponential are
         // the same calls on the same values, and `nr_swin_probability_sum`
         // reduces the same [NR_JF][4] array it was handed as `pq2[m]`.
-#if NR_EXP_NOHI_HEAD
+#if NR_EXP_NOHI_HEAD == 1
         // heads whose weights keep every exponent input under the upper clamp
         // (host audit, record word 22 bit h) take the copy without it.
         [[dont_flatten]] if (((subgroupBroadcastFirst(nr_hnohi) >> uint(hh)) & 1u) != 0u) {
@@ -2117,13 +6150,51 @@
         for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
             f16vec2 pq2[NR_JF][4];
             NR_ACCF lg[NR_JF];
+#if NR_BAKED_EXP_BIAS && NR_EXP_NOHI_HEAD == 2
+#if NR_SILVER && !(NR_SILVER_DS256)
+            uint nr_nhb[NR_JF][4];
+#define NR_NHB_PUT(v) (nr_nhb[j][c / 2] = packFloat2x16(v), f16vec2(0.0hf))
+#elif NR_SILVER_DS256
+            uint nr_nhb[NR_JF][4];
+            const NR_F16 st_hi=((subgroupBroadcastFirst(nr_hnohi)>>uint(hh))&1u)==0u
+                    ? 1.5693359375hf : NR_F16(uintBitsToFloat(0x7f800000u));
+#define NR_NHB_PUT(v) (nr_nhb[j][c / 2] = packFloat2x16(v), f16vec2(0.0hf))
+#else
+            const bool needUpper = ((subgroupBroadcastFirst(nr_hnohi) >> uint(hh)) & 1u) == 0u;
+#if NR_PERSIST_DS && NR_C == 256
+            const NR_F16 limit = needUpper ? 1.5693359375hf : NR_F16(uintBitsToFloat(0x7f800000u));
+#define NR_HEAD_CLAMP(x) min(max(x, f16vec2(1.03125hf)), f16vec2(limit))
+#else
+#define NR_HEAD_CLAMP(x) max(x, f16vec2(1.03125hf))
+#endif
+#endif
+#endif
 #if NR_BIAS_SEED
+#if NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            for (int j = 0; j < NR_JF; ++j) lg[j] = nr_swin_bias_seed(uint(hh),NR_WINDOW_TILE(uint(m)),NR_WINDOW_TILE(uint(j)),tok0);
+#else
             for (int j = 0; j < NR_JF; ++j) lg[j] = nr_swin_bias_seed(uint(hh),uint(m),uint(j),tok0);
+#endif
+#else
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+            for (int j = 0; j < NR_JF; ++j) {
+                NR_FRAG_ACC bf;
+                NR_LOAD_ACC_COL(bf, wgt_f32,
+                                pc.b_off + NR_BFOLD(uint(hh) * uint(NR_WIN * NR_WIN)
+                                + (tok0 + NR_WINDOW_TILE(uint(m)) * 16u) * uint(NR_WIN) + NR_WINDOW_TILE(uint(j)) * 16u),
+                                uint(NR_WIN));
+                lg[j]=bf;
+            }
 #else
             for (int j = 0; j < NR_JF; ++j) lg[j] = NR_ACCZERO;
 #endif
+#endif
             // One Q fragment, NR_JF products - Q amortises here as K did.
+#if NR_SILVER
+            for (int d = 0; d < NR_C32_SCORE_TILES; ++d)
+#else
             for (int d = 0; d < NR_DF; ++d)
+#endif
                 for (int j = 0; j < NR_JF; ++j) NR_MGJ(j) {
                     NR_QK_OPA kf = kreg[j][d];
                     NR_MMA(lg[j], kf, qb[m][d]);
@@ -2137,7 +6208,11 @@
                 NR_FRAG_ACC16 bhalf;
                 NR_LOAD_ACC_COL(bhalf, wgt_f16,
                                 pc.b_off + uint(hh) * uint(NR_WIN * NR_WIN)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                                 + (tok0 + uint(m) * 16u) * uint(NR_WIN) + uint(j) * 16u,
+#else
+                                + (tok0 + NR_WINDOW_TILE(uint(m)) * 16u) * uint(NR_WIN) + NR_WINDOW_TILE(uint(j)) * 16u,
+#endif
                                 uint(NR_WIN));
 #if NR_ABLATE_BIAS
                 NR_FRAG_ACC bf = NR_ACC_ZERO;
@@ -2153,7 +6228,7 @@
 #else
                 NR_LOAD_ACC_COL(bf, wgt_f32,
                                 pc.b_off + NR_BFOLD(uint(hh) * uint(NR_WIN * NR_WIN)
-                                + (tok0 + uint(m) * 16u) * uint(NR_WIN) + uint(j) * 16u),
+                                + (tok0 + NR_WINDOW_TILE(uint(m)) * 16u) * uint(NR_WIN) + NR_WINDOW_TILE(uint(j)) * 16u),
                                 uint(NR_WIN));
 #endif
 #endif
@@ -2162,16 +6237,84 @@
                     pq2[j][c / 2] =
 #if NR_BIAS_SEED
                         nr_swin_exp2(vec2(lg[j][c],lg[j][c+1]));
+#elif NR_BAKED_EXP_BIAS && NR_EXP_NOHI_HEAD == 2
+#if NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST
+                        NR_NHB_PUT(max(f16vec2(fma(vec2(lg[j][c],lg[j][c+1]),vec2(0.044921875),vec2(bf[c],bf[c+1]))),
+                            f16vec2(1.03125hf)));
+#elif NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_DS256 || NR_SILVER_LINE || NR_SILVER_POST)
+                        NR_NHB_PUT(max(unpackFloat2x16(packHalf2x16(vec2(lg[j][c],lg[j][c+1]))),
+                            f16vec2(1.03125hf)));
+#elif NR_SILVER_DS256
+                        NR_NHB_PUT(min(max(unpackFloat2x16(packHalf2x16(vec2(lg[j][c],lg[j][c+1]))),
+                            f16vec2(1.03125hf)),f16vec2(st_hi)));
+#else
+                        NR_HEAD_CLAMP(
+                            f16vec2(fma(vec2(lg[j][c], lg[j][c+1]), vec2(0.044921875), vec2(bf[c], bf[c+1]))));
+#undef NR_HEAD_CLAMP
+#endif
 #elif NR_BAKED_EXP_BIAS
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+                        ap_seeded_exp(vec2(lg[j][c],lg[j][c+1]));
+#else
                         nr_swin_exp_baked(vec2(lg[j][c],lg[j][c+1]),vec2(bf[c],bf[c+1]));
+#endif
 #else
                         nr_swin_exp2(vec2(lg[j][c] + bf[c], lg[j][c + 1] + bf[c + 1]));
 #endif
             }
+#if NR_BAKED_EXP_BIAS && NR_EXP_NOHI_HEAD == 2
+#if NR_SILVER && !(NR_SILVER_DS256)
+            [[dont_flatten]] if (((subgroupBroadcastFirst(nr_hnohi) >> uint(hh)) & 1u) == 0u)
+                for (int j = 0; j < NR_JF; ++j)
+                    for (int c = 0; c < 4; ++c)
+                        nr_nhb[j][c] = packFloat2x16(min(unpackFloat2x16(nr_nhb[j][c]), f16vec2(1.5693359375hf)));
+#elif NR_SILVER_DS256
+#else
+#if !NR_PERSIST_DS || NR_C != 256
+            [[dont_flatten]] if (needUpper)
+                for (int j = 0; j < NR_JF; ++j)
+                    for (int c = 0; c < 4; ++c)
+                        pq2[j][c] = min(pq2[j][c], f16vec2(1.5693359375hf));
+#endif
+#endif
+            for (int j = 0; j < NR_JF; ++j)
+                for (int c = 0; c < 4; ++c)
+#if NR_SILVER
+                    pq2[j][c] = unpackFloat2x16((nr_nhb[j][c] << 5u) + 0x7FF88000u);
+#else
+                    pq2[j][c] = unpackFloat2x16((packFloat2x16(pq2[j][c]) << 5u) + 0x7FF88000u);
+#endif
+#endif
+#if NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST
             NR_F16 sum = nr_swin_probability_sum(pq2);
             // The f32 spelling is what reaches the free converter - see the
             // packed-multiply note in the token-split path below.
             float inv = float(NR_F16(1.0 / float(max(sum, NR_F16(NR_SUM_FLOOR)))));
+#elif NR_SILVER_DECODER || NR_SILVER_END || NR_SILVER_PAIR || NR_SILVER_PRE
+            float inv=ap_recip(pq2);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            float inv=ap_recip(pq2,RC_VERTICAL);
+#else
+#ifdef NR_EDGE_TILE
+            // Restore physical key order before the original serial half reduction.
+            f16vec2 ordered[4][4];
+            for (int c = 0; c < 4; ++c) {
+                const f16vec2 a = pq2[0][c], d = pq2[3][c];
+                const f16vec2 b = vertical ? pq2[2][c] : pq2[1][c];
+                const f16vec2 e = vertical ? pq2[1][c] : pq2[2][c];
+                ordered[0][c] = firstTile == 2u ? e : firstTile == 1u ? b : a;
+                ordered[1][c] = firstTile == 2u ? d : firstTile == 1u ? a : b;
+                ordered[2][c] = firstTile == 2u ? a : firstTile == 1u ? d : e;
+                ordered[3][c] = firstTile == 2u ? b : firstTile == 1u ? e : d;
+            }
+            NR_F16 sum = nr_swin_probability_sum(ordered);
+#else
+            NR_F16 sum = nr_swin_probability_sum(pq2);
+#endif
+            // The f32 spelling is what reaches the free converter - see the
+            // packed-multiply note in the token-split path below.
+            float inv = float(NR_F16(1.0 / float(max(sum, NR_F16(NR_SUM_FLOOR)))));
+#endif
             for (int j = 0; j < NR_JF; ++j)
                 for (int c = 0; c < 4; ++c) {
                     float x = float(pq2[j][c].x) * inv;
@@ -2208,11 +6351,30 @@
         for (int j = 0; j < NR_JF; ++j) {
             NR_ACCF lg[NR_MF];
 #if NR_BIAS_SEED
+#if NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            for (int m = 0; m < NR_MF; ++m) lg[m] = nr_swin_bias_seed(uint(hh),NR_WINDOW_TILE(uint(m)),NR_WINDOW_TILE(uint(j)),tok0);
+#else
             for (int m = 0; m < NR_MF; ++m) lg[m] = nr_swin_bias_seed(uint(hh),uint(m),uint(j),tok0);
+#endif
+#else
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+            for (int m = 0; m < NR_MF; ++m) {
+                NR_FRAG_ACC bf;
+                NR_LOAD_ACC_COL(bf, wgt_f32,
+                                pc.b_off + NR_BFOLD(uint(hh) * uint(NR_WIN * NR_WIN)
+                                + (tok0 + NR_WINDOW_TILE(uint(m)) * 16u) * uint(NR_WIN) + NR_WINDOW_TILE(uint(j)) * 16u),
+                                uint(NR_WIN));
+                lg[m]=bf;
+            }
 #else
             for (int m = 0; m < NR_MF; ++m) lg[m] = NR_ACCZERO;
 #endif
+#endif
+#if NR_SILVER
+            for (int d = 0; d < NR_C32_SCORE_TILES; ++d) {
+#else
             for (int d = 0; d < NR_DF; ++d) {
+#endif
                 // One K fragment, NR_MF products - K amortises like a weight.
 #if NR_K_REGS
                 NR_QK_OPA kf = kreg[j][d];
@@ -2232,7 +6394,11 @@
                 NR_FRAG_ACC16 bhalf;
                 NR_LOAD_ACC_COL(bhalf, wgt_f16,
                                 pc.b_off + uint(hh) * uint(NR_WIN * NR_WIN)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                                 + (tok0 + uint(m) * 16u) * uint(NR_WIN) + uint(j) * 16u,
+#else
+                                + (tok0 + NR_WINDOW_TILE(uint(m)) * 16u) * uint(NR_WIN) + NR_WINDOW_TILE(uint(j)) * 16u,
+#endif
                                 uint(NR_WIN));
 #if NR_ABLATE_BIAS
                 NR_ACCF bf = NR_ACCZERO;
@@ -2250,7 +6416,11 @@
                 NR_FRAG_ACC bwide;
                 NR_LOAD_ACC_COL(bwide, wgt_f32,
                                 pc.b_off + uint(hh) * uint(NR_WIN * NR_WIN)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                                 + (tok0 + uint(m) * 16u) * uint(NR_WIN) + uint(j) * 16u,
+#else
+                                + (tok0 + NR_WINDOW_TILE(uint(m)) * 16u) * uint(NR_WIN) + NR_WINDOW_TILE(uint(j)) * 16u,
+#endif
                                 uint(NR_WIN));
                 NR_ACCF bf = NR_ACCF(bwide);
 #elif defined(NR_DIAG_BIAS_ONCE)
@@ -2265,7 +6435,7 @@
 #else
                 NR_LOAD_ACC_COL(bf, wgt_f32,
                                 pc.b_off + NR_BFOLD(uint(hh) * uint(NR_WIN * NR_WIN)
-                                + (tok0 + uint(m) * 16u) * uint(NR_WIN) + uint(j) * 16u),
+                                + (tok0 + NR_WINDOW_TILE(uint(m)) * 16u) * uint(NR_WIN) + NR_WINDOW_TILE(uint(j)) * 16u),
                                 uint(NR_WIN));
 #endif
 #endif
@@ -2275,7 +6445,11 @@
 #if NR_BIAS_SEED
                     f16vec2 e = nr_swin_exp2(vec2(lg[m][c],lg[m][c+1]));
 #elif NR_BAKED_EXP_BIAS
+#if NR_SILVER && !(NR_SILVER_ALT || NR_SILVER_LINE || NR_SILVER_POST)
+                    f16vec2 e = ap_seeded_exp(vec2(lg[m][c],lg[m][c+1]));
+#else
                     f16vec2 e = nr_swin_exp_baked(vec2(lg[m][c],lg[m][c+1]),vec2(bf[c],bf[c+1]));
+#endif
 #else
                     f16vec2 e = nr_swin_exp2(vec2(lg[m][c] + bf[c], lg[m][c+1] + bf[c+1]));
 #endif
@@ -2299,6 +6473,11 @@
         }
         for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
 #if NR_QUANT_PAIRED
+#if NR_SILVER_DECODER || NR_SILVER_END || NR_SILVER_PAIR || NR_SILVER_PRE
+            float inv=ap_recip(pq2[m]);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            float inv=ap_recip(pq2[m],RC_VERTICAL);
+#else
             NR_F16 sum=nr_swin_probability_sum(pq2[m]);
             // **Priced and rejected: the packed multiply that Q and K use
             // costs 63 instructions here.** `pq2` is already an `f16vec2` and
@@ -2319,6 +6498,7 @@
             // MODE writes are that fallback. **The f32 spelling is what reaches
             // the free converter.** Do not re-try it.
             float inv=float(NR_F16(1.0/float(max(sum,NR_F16(NR_SUM_FLOOR)))));
+#endif
             for (int j=0;j<NR_JF;++j) for (int c=0;c<4;++c) {
 #if NR_ATT_F16_PV
                 // **The packed multiply rejected above, for the reason given there.**
@@ -2391,10 +6571,14 @@
         for (int m = 0; m < NR_MF; ++m) for (int j = 0; j < NR_JF; ++j)
             NR_LOAD_B(pb[m][j], wgt_e4m3, pc.b_off * 4u + 16384u + (tok0 + uint(m) * 16u) * 64u + uint(j) * 16u, 64u);
 #endif
-#if !(NR_HWAVES && NR_EXP_NOHI_HEAD)
+#if !(NR_HWAVES && NR_EXP_NOHI_HEAD == 1)
         // ctx^T = V^T . P^T; this head's output occupies channel fragments
         // [hh*NR_DF, (hh+1)*NR_DF) of the concatenated C rows.
+#if NR_SILVER
+        for (int e = 0; e < NR_C32_VALUE_TILES; ++e) {
+#else
         for (int e = 0; e < NR_DF; ++e) {
+#endif
             NR_ACCF a[NR_MF];
             for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
             for (int j = 0; j < NR_JF; ++j) NR_MGJ(j) {
@@ -2436,8 +6620,16 @@
 #if NR_HWAVES
                 // Over this wave's own V tiles for dim fragment e, which the j
                 // loop above has finished with and no later e reads.
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                 NR_STORE_ACC_COL(out_context, lds_y, NR_LXB_
                                  uint(m * NR_CF + hh * NR_DF + e) * 256u, 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                {const uint win_i=(((
+                                 uint(m * NR_CF + hh * NR_DF + e) * 256u)-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) lds_y[win_i+uint(z)]=out_context[z];}
+#else
+                NR_WINDOW_STORE(out_context, lds_y, NR_LXB_
+                                 uint(m * NR_CF + hh * NR_DF + e) * 256u, 16u);
+#endif
 #else
                 NR_STORE_ACC_COL(out_context, lds_context,
                     (tok0+uint(m)*16u)*uint(NR_C)+uint(hh*NR_DF+e)*16u, uint(NR_C));
@@ -2575,7 +6767,13 @@
         const int n=nrhw_h*NR_DF+p;
         for(int m=0;m<NR_MF;++m) NR_MGA(m) {
             NR_FRAG_B yr;
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             NR_LOAD_B(yr,lds_x, NR_LXB_ uint(m*NR_CF+n)*256u+NR_OPQ(80u),16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            {const uint win_i=((( uint(m*NR_CF+n)*256u+NR_OPQ(80u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) yr[z]=lds_x[win_i+uint(z)];}
+#else
+            NR_WINDOW_LOAD_B(yr,lds_x, NR_LXB_ uint(m*NR_CF+n)*256u+NR_OPQ(80u),16u);
+#endif
             for(int c=0;c<8;c+=2) {
                 const uint off=pc.ars_off+uint(n)*16u+rbase+uint(c);
 #if NR_RESIDUAL_F32
@@ -2589,10 +6787,30 @@
             }
         }
     }
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64)
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64
+
+#if !NR_PERSIST_DS || NR_PACKED_DENSE!=7 || NR_DF!=2 || !NR_HWAVES
+#error Requires the packed encoder
+#endif
+    if(nr_ds_layer) barrier();
+#else
+#if NR_PERSIST_DS && defined(NR_WINDOW_INDEX)
+    // The pool writes fragment n over transposed residual fragment 4*k+m.
+    // All waves must finish reading before any wave reuses lds_x.
+    if (nr_ds_layer) barrier();
+#endif
+#endif
     for(int k=0;k<NR_CF;++k) {
         NR_FRAG_B ctx[NR_MF];
         for(int m=0;m<NR_MF;++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             NR_LOAD_B(ctx[m],lds_y, NR_LXB_ uint(m*NR_CF+k)*256u+NR_OPQ(64u),16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+            {const uint win_i=((( uint(m*NR_CF+k)*256u+NR_OPQ(64u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) ctx[m][z]=lds_y[win_i+uint(z)];}
+#else
+            NR_WINDOW_LOAD_B(ctx[m],lds_y, NR_LXB_ uint(m*NR_CF+k)*256u+NR_OPQ(64u),16u);
+#endif
         NR_OPA wf0,wf1;
         NR_WEIGHT_PAIR(wf0,wf1,pc.op_off,uint(nrhw_h*NR_DF),uint(k),uint(NR_CF))
         for(int m=0;m<NR_MF;++m) NR_MGA(m) NR_MMA(nr_project_acc[0][m],wf0,ctx[m]);
@@ -2602,6 +6820,7 @@
 #if NR_HWAVES
     for (int nn = 0; nn < NR_DF; ++nn) {
         const int n = nrhw_h * NR_DF + nn;
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
         // The attention skip's y, read back out of the rows this wave wrote in
         // stage 2 - nothing writes `lds_x` after that, and the store was
         // NR_STORE_ACC_COL of the same components NR_LOAD_B hands back, which
@@ -2612,6 +6831,33 @@
         for (int m = 0; m < NR_MF; ++m)
             NR_LOAD_B(yqr[m], lds_x, NR_LXB_
                       uint(m * NR_CF + n) * 256u + NR_OPQ(80u), 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64
+        // The attention skip's y, read back out of the rows this wave wrote in
+        // stage 2 - nothing writes `lds_x` after that, and the store was
+        // NR_STORE_ACC_COL of the same components NR_LOAD_B hands back, which
+        // is the round trip stage 1's staging already relies on. Same e4m3
+        // bytes, same `float()` widening, no register held across the
+        // attention.
+#elif NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+        // The attention skip's y, read back out of the rows this wave wrote in
+        // stage 2 - nothing writes `lds_x` after that, and the store was
+        // NR_STORE_ACC_COL of the same components NR_LOAD_B hands back, which
+        // is the round trip stage 1's staging already relies on. Same e4m3
+        // bytes, same `float()` widening, no register held across the
+        // attention.
+        NR_FRAG_B yqr[NR_MF];
+        for (int m = 0; m < NR_MF; ++m)
+            {const uint win_i=(((
+                      uint(m * NR_CF + n) * 256u + NR_OPQ(80u))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) yqr[m][z]=lds_x[win_i+uint(z)];}
+#else
+#if !(NR_PERSIST_DS && defined(NR_WINDOW_INDEX))
+        // The transposed downsample path consumed this residual before the barrier.
+        NR_FRAG_B yqr[NR_MF];
+        for (int m = 0; m < NR_MF; ++m)
+            NR_WINDOW_LOAD_B(yqr[m], lds_x, NR_LXB_
+                      uint(m * NR_CF + n) * 256u + NR_OPQ(80u), 16u);
+#endif
+#endif
 #else
 #if NR_IO_WMMA
     // NR_IO_WMMA: the 32 -> RGB(+history weight) projection as f16 WMMA with
@@ -2657,11 +6903,24 @@
         for (int m = 0; m < NR_MF; ++m) a[m] = a[m] + nr_ctxf[m][n];
 #else
         for (int k = 0; k < NR_CF; ++k) {
+#if NR_SILVER
+#if NR_C32_V16
+            if (k == 1) continue;
+#endif
+#endif
 #if NR_HWAVES
             NR_FRAG_B cqk[NR_MF];
             for (int m = 0; m < NR_MF; ++m)
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
                 NR_LOAD_B(cqk[m], lds_y, NR_LXB_
                           uint(m * NR_CF + k) * 256u + NR_OPQ(64u + uint(nn)), 16u);
+#elif NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64
+                {const uint win_i=(((
+                          uint(m * NR_CF + k) * 256u + NR_OPQ(64u + uint(nn)))-uint(m*NR_CF)*256u)*4u+uint(m)*256u+lane*8u); for(int z=0;z<8;++z) cqk[m][z]=lds_y[win_i+uint(z)];}
+#else
+                NR_WINDOW_LOAD_B(cqk[m], lds_y, NR_LXB_
+                          uint(m * NR_CF + k) * 256u + NR_OPQ(64u + uint(nn)), 16u);
+#endif
 #define NR_CQ(m, k) cqk[m]
 #else
 #define NR_CQ(m, k) cq[m][k]
@@ -2743,7 +7002,7 @@
 #else
             if (!NR_TOOB((tok0 + uint(m) * 16u) / 16u))
                 NR_STORE_ACC_COL(of, act_f16,
-                    pc.o_off / 2u + nr_tile_base((tok0 + uint(m) * 16u) / 16u)
+                    pc.o_off / 2u + nr_tile_base(NR_WINDOW_TILE((tok0 + uint(m) * 16u) / 16u))
                     + uint(n) * 256u, 16u);
 #endif
 #else
@@ -2787,7 +7046,11 @@
 #if NR_PERSIST_DS
             [[dont_flatten]] if (nr_ds_layer) {
 #endif
+#if NR_SILVER && !(NR_SILVER_DS128 || NR_SILVER_DS256 || NR_SILVER_DS64 || NR_SILVER_UP128 || NR_SILVER_UP256 || NR_SILVER_UP64)
             const uint q = (tok0 + uint(m)*16u)/16u;
+#else
+            const uint q = NR_WINDOW_TILE((tok0 + uint(m)*16u)/16u);
+#endif
             const int tx = 2*int(nr_wx)+pc.shift+int(q&1u);
             const int ty = 2*int(nr_wy)+pc.shift_y+int(q>>1u);
             const int px = tx*2 + int((lane%4u)/2u);
@@ -3082,7 +7345,7 @@
 #if NR_IMAGE
             if (!NR_TOOB((tok0 + uint(m) * 16u) / 16u))
             NR_STORE_ACC_COL(of, act_e4m3,
-                             pc.o_off + nr_tile_base((tok0 + uint(m) * 16u) / 16u)
+                             pc.o_off + nr_tile_base(NR_WINDOW_TILE((tok0 + uint(m) * 16u) / 16u))
                              + uint(n) * 256u, 16u);
 #else
             NR_STORE_ACC_COL(of, act_e4m3, pc.o_off + wbase
@@ -3092,6 +7355,7 @@
 #endif
         }
     }
+#endif // NR_SILVER_POST
 #ifdef NR_DS_PROJECT
     // The downsample's learned projection on the window's 16 pooled
     // pixels, out^T[n][px] = W[n][k] . pooled^T[k][px] - the same e4m3 inputs,
@@ -3205,4 +7469,8 @@
 #if NR_PERSIST_DS
     }
 #endif
+#endif
+#if NR_SILVER
+#else
+#undef NR_WINDOW_TILE
 #endif

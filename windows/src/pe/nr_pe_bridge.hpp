@@ -195,6 +195,17 @@ class Device {
     void bind_hand_over_locked(IUnknown* queue);
     uint64_t completed_locked(IUnknown* queue, bool* known);   // its shared fence's completed value (UINT64_MAX: gone)
     bool lost_{};
+    // Our Vulkan device itself lost (VK_ERROR_DEVICE_LOST; lost_ is set too). Under jobs_mutex_.
+    bool device_lost_{};
+    void device_lost_locked();   // (jobs_mutex_ held) both set, said once
+    // A lost device never signals the `done` values the D3D queues wait for: watch_lost (a thread of its own, from the
+    // first shared fence on) notices the loss and meets those waits from the CPU (release_lost_locked, sync_mutex_ held:
+    // true while some are still owed), then ends.
+    static DWORD WINAPI watch_lost(LPVOID device);
+    void watch_locked();
+    bool release_lost_locked();
+    bool watching_{};            // under sync_mutex_
+    HMODULE watch_module_{};     // this module, held while the watch runs
     bool import_image(HANDLE handle, VkExternalMemoryHandleTypeFlagBits type, uint32_t width, uint32_t height,
                       VkFormat format, bool storage, Image* out, std::string* why);
     bool external_ok(VkFormat format, VkImageUsageFlags usage, VkExternalMemoryHandleTypeFlagBits type,
@@ -238,6 +249,7 @@ class Device {
         IUnknown* fence{};   // ID3D12Fence or ID3D11Fence
         VkSemaphore semaphore{};
         uint64_t value{};
+        uint64_t owed{};     // the last `done` our queue took on (its submit went): what a lost device leaves unmet
     };
     std::mutex sync_mutex_;
     std::vector<Timeline> timelines_;

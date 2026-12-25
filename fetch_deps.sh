@@ -21,7 +21,14 @@ mkdir -p toolchain artifacts/ref/downloads
 # A git tree at one commit, without the history.
 repo() {  # <dir> <url> <commit>
     local dir=$1 url=$2 commit=$3
-    [[ -d "$dir" ]] && { echo "have $dir"; return; }
+    if [[ -d "$dir" ]]; then
+        if [[ "$dir" == toolchain/Vulkan-Headers && "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" != "$commit" ]]; then
+            echo "Outdated $dir. Move it aside and run fetch_deps.sh again to fetch $commit." >&2
+            exit 1
+        fi
+        echo "have $dir"
+        return
+    fi
     echo "fetch $dir"
     git init -q "$dir"
     git -C "$dir" fetch -q --depth 1 "$url" "$commit"
@@ -41,7 +48,7 @@ get() {  # <file> <url> <sha256>
 
 # ---- build tools ------------------------------------------------------------------------------
 repo toolchain/Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers.git \
-     e3b1eec08173d6b825cd3ac88c885a63b621504a                                      # v1.4.357
+     6802bb4733b63ed5efd3adb308a6c885ef180ea1                                      # v1.4.363
 # The shaders are only byte-identical to the tested ones with this exact glslang.
 get artifacts/ref/downloads/glslang-16.5.0-linux-x86_64-release.tar.gz \
     https://github.com/KhronosGroup/glslang/releases/download/16.5.0/glslang-16.5.0-linux-x86_64-release.tar.gz \
@@ -108,14 +115,14 @@ repo artifacts/ref/vort_Shaders https://github.com/vortigern11/vort_Shaders.git 
 # The Vulkan loader source is cloned by linux/build/build_vulkan_loader.sh itself.
 
 # ---- binaries the packages carry unmodified ---------------------------------------------------
-# ReShade 6.8.0 with add-on support: the DLLs come out of the official installer, which is a zip.
-get artifacts/ref/downloads/ReShade_Setup_6.8.0_Addon.exe \
-    https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe \
-    afe4c8f13048306307983b8b3d41d5bf00a86820440b0e57dea10950e1176445
-rs=artifacts/ref/reshade-6.8.0
+# ReShade 6.9.1 with add-on support: the DLLs come out of the official installer, which is a zip.
+get artifacts/ref/downloads/ReShade_Setup_6.9.1_Addon.exe \
+    https://reshade.me/downloads/ReShade_Setup_6.9.1_Addon.exe \
+    bbc176d567b1c4f68b91f1362fb24f3f607104a494f431d99427c2d819551f5a
+rs=artifacts/ref/reshade-6.9.1
 if [[ ! -f "$rs/ReShade64.dll" ]]; then
     mkdir -p "$rs"
-    python3 - artifacts/ref/downloads/ReShade_Setup_6.8.0_Addon.exe "$rs" <<'PY'
+    python3 - artifacts/ref/downloads/ReShade_Setup_6.9.1_Addon.exe "$rs" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
     for name in ("ReShade32.dll", "ReShade64.dll"):
@@ -123,10 +130,10 @@ with zipfile.ZipFile(sys.argv[1]) as z:
 PY
 fi
 sha256sum -c --quiet - <<EOF
-da430e0a9c6eecefa0d1b27d05e16c426fb5d04e808b194d914eaac4b31bc0f8  $rs/ReShade32.dll
-0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7  $rs/ReShade64.dll
+7010ea5137dc50973e03d355d201d02562a3ce07b9b09fa2a495203eb4f426a8  $rs/ReShade32.dll
+df86e94e6ed75c8cc19866a33064ca6467e6122f8bcdb595f8d234241540852b  $rs/ReShade64.dll
 EOF
-get "$rs/ReShade-LICENSE.md" https://raw.githubusercontent.com/crosire/reshade/v6.8.0/LICENSE.md \
+get "$rs/ReShade-LICENSE.md" https://raw.githubusercontent.com/crosire/reshade/v6.9.1/LICENSE.md \
     237ded5b8344f820113efab1e65e91e1f159d9202c5b4856606a0590d3ffdab0
 # OptiScaler (GPL-3.0), the OptiScaler route's host on Linux and Windows, shipped as released: the official nightly
 # the packages were tested with (OptiScaler v10.0.0-pre1, nightly-20261127), and its licence from its source tree at

@@ -215,26 +215,58 @@ VkCommandBuffer command_buffer(ID3D12GraphicsCommandList* list) {
     return cmd;
 }
 
-VkCommandBuffer begin_interop_recording(ID3D12Device* device, ID3D12GraphicsCommandList* list) {
-    if (!device || !list) return VK_NULL_HANDLE;
-    ID3D12DXVKInteropDevice1* interop = nullptr;
-    if (FAILED(device->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), reinterpret_cast<void**>(&interop))) ||
-        !interop)
+VkCommandBuffer CommandInterop::begin(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::string& error) {
+    const auto reject = [&](const char* step, HRESULT hr) -> VkCommandBuffer {
+        char text[160];
+        std::snprintf(text, sizeof text, "D3D12 interop failed at %s (0x%08lX)", step, (unsigned long)hr);
+        error = text;
         return VK_NULL_HANDLE;
+    };
+    if (!device || !list || active_) return reject("command list setup", E_INVALIDARG);
+    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(device_.ReleaseAndGetAddressOf()));
+    legacy_ = hr == E_NOINTERFACE;
+    if (legacy_) {
+        const VkCommandBuffer cmd = command_buffer(list);
+        if (!cmd) return reject("legacy GetVulkanHandle", E_FAIL);
+        static std::once_flag said;
+        std::call_once(said, [] {
+            log("[nr] ID3D12DXVKInteropDevice1 unavailable, using legacy vkd3d-proton command recording");
+        });
+        return cmd;
+    }
+    if (FAILED(hr) || !device_) return reject("ID3D12DXVKInteropDevice1 query", FAILED(hr) ? hr : E_POINTER);
+
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (test_fault("d12_interop") || FAILED(interop->BeginVkCommandBufferInterop(list, &cmd))) cmd = VK_NULL_HANDLE;
-    interop->Release();
+    hr = test_fault("d12_interop") ? E_FAIL : device_->BeginVkCommandBufferInterop(list, &cmd);
+    if (hr == E_INVALIDARG) {
+        // A proxy may forward extension queries even though its vtable is not vkd3d's.
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandListExt> ext;
+        hr = list->QueryInterface(IID_PPV_ARGS(ext.GetAddressOf()));
+        if (FAILED(hr) || !ext) return reject("proxy extension query", FAILED(hr) ? hr : E_POINTER);
+        hr = ext->QueryInterface(IID_PPV_ARGS(raw_.ReleaseAndGetAddressOf()));
+        if (FAILED(hr) || !raw_) return reject("proxy command list query", FAILED(hr) ? hr : E_POINTER);
+        if (raw_.Get() == list) return reject("proxy unwrap (same list)", E_INVALIDARG);
+        list = raw_.Get();
+        cmd = VK_NULL_HANDLE;
+        hr = device_->BeginVkCommandBufferInterop(list, &cmd);
+    }
+    if (FAILED(hr)) return reject(raw_ ? "BeginVkCommandBufferInterop on unwrapped list"
+                                      : "BeginVkCommandBufferInterop", hr);
+    active_ = list;
+    if (!cmd) {
+        end();
+        return reject("BeginVkCommandBufferInterop (null command buffer)", E_POINTER);
+    }
     return cmd;
 }
 
-void end_interop_recording(ID3D12Device* device, ID3D12GraphicsCommandList* list) {
-    if (!device || !list) return;
-    ID3D12DXVKInteropDevice1* interop = nullptr;
-    if (FAILED(device->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), reinterpret_cast<void**>(&interop))) ||
-        !interop)
-        return;
-    interop->EndVkCommandBufferInterop(list);
-    interop->Release();
+void CommandInterop::end() {
+    if (!active_) return;
+    const HRESULT hr = device_->EndVkCommandBufferInterop(active_);
+    active_ = nullptr;
+    raw_.Reset();
+    device_.Reset();
+    if (FAILED(hr)) log("[nr] D3D12 interop failed at EndVkCommandBufferInterop (0x%08lX)", (unsigned long)hr);
 }
 
 ResourceHandle resource_handle(ID3D12Device* device, ID3D12Resource* resource,

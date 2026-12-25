@@ -36,49 +36,32 @@ the routes; you can also name one after the folder:
 The earlier route names reshade, vulkan and dx9 are now reshade-feeder, reshade-feeder-vulkan and
 reshade-feeder-dx9.
 
-When it is done the script prints the line for the Steam launch options, for example:
+On the optiscaler route, choose a filename for OptiScaler.dll. Press Enter to keep dxgi.dll.
+Choose a DLL the game loads. To skip the prompt, use --optiscaler-dll winmm.dll, for example.
 
-    WINEDLLOVERRIDES="dxgi=n,b" %command%
+Copy the Steam launch options printed by the installer. For OptiScaler, the line uses the
+filename you chose. For example, choosing winmm.dll gives you
 
-On the optiscaler route this is the whole line; no Vulkan layer is needed (the NR plugin draws NR
-Control itself).
+    WINEDLLOVERRIDES="winmm=n,b" %command%
+
+When upgrading, replace the old launch options for this mod with the new line.
 
 Use the i686 package for 32-bit games and the x86_64 package for 64-bit games.
 
-Networks: all four are installed, named as in NVIDIA's DLL (CC_SMALL_FP8_OPTIMIZED and
-CC_SILVER_AARDWOLD_OPTIMIZED are this project's):
-    CC_SMALL_FP8                   the default network of 310.9.16 (default)
+Version 310.9.16 provides all four networks. With 310.8.0 alone, you can choose between
+CC_SILVER_AARDWOLD (default) and CC_SILVER_AARDWOLD_OPTIMIZED. The installer makes the
+OPTIMIZED networks from the models in your DLL.
+
+    CC_SMALL_FP8                   the default network of 310.9.16
     CC_SMALL_FP8_OPTIMIZED         CC_SMALL_FP8 made faster
     CC_SILVER_AARDWOLD             the network of 310.8.0 (also preset 1 of 310.9.16)
     CC_SILVER_AARDWOLD_OPTIMIZED   CC_SILVER_AARDWOLD made faster, its picture very close to it
-The installer asks once which one a game starts with (Enter = CC_SMALL_FP8; not asked when not run in
-a terminal), or give --model <name>. This only sets [Network] Model in dlssnr-amd.ini; the network can be
+Choose the starting network at the prompt or with --model <name>. Pressing Enter or installing
+without a terminal selects CC_SMALL_FP8 if present, otherwise CC_SILVER_AARDWOLD.
+This only sets [Network] Model in dlssnr-amd.ini. The network can be
 switched in game at any time: the drop-down in NR Control (End) or on the Add-ons page, or Ctrl+F11 to
 cycle. The new network is prepared in the background, and the current one keeps running until it is
 ready. A network that cannot run is greyed out in the drop-down with the reason.
-CC_SILVER_AARDWOLD_OPTIMIZED replaces CC_SILVER_AARDWOLD_INT4_MIXED of earlier versions. Optimized
-layers (in NR Control under the network, [CC_SILVER_AARDWOLD_OPTIMIZED] Layers) sets how many of its layers run in a faster form;
-it changes only how the network computes, not the resolution, and every level's picture stays very
-close to CC_SILVER_AARDWOLD's. Quality: none of them in int4, a little slower. Balanced: some of them
-in int4. Performance: also fixed attention on the first full-resolution layers. Ultra Performance
-(default): also more int4 layers, the fastest. Its weights are made at install (from
-CC_SILVER_AARDWOLD's model); if that fails the other networks are installed and it is greyed out in
-the menus.
-Balanced, Performance and Ultra Performance (the levels with int4 layers) need a Vulkan layer on the
-reshade-feeder routes: besides the main launch line the installer prints a second one with that layer
-(VK_ADD_LAYER_PATH and VK_INSTANCE_LAYERS added); use that line for them, and copy the whole line.
-When games start with CC_SILVER_AARDWOLD_OPTIMIZED, the main line is that one. Without the layer it
-runs at Quality. The optiscaler route needs no layer (the NR plugin adds the device extensions they
-need). The first time a level is used the network takes longer to build, and until then the picture
-goes without NR.
-CC_SMALL_FP8_OPTIMIZED replaces CC_SMALL_FP8_EXPERIMENTAL of earlier versions. Its Optimized layers
-(in NR Control under the network, [CC_SMALL_FP8_OPTIMIZED] Layers) has three levels: Quality (default; also for Balanced); Performance:
-fixed attention on the first full-resolution layer and, at 4K-class resolutions, fewer keys in some
-attention heads; Ultra Performance: also int4 layers in the middle of the network. Its weights are
-made at install too (from
-CC_SMALL_FP8's model), so it also needs the 310.9.16 nvngx_dlssnr.dll; without it, it is greyed out
-in the menus. Ultra Performance needs the same Vulkan layer line as CC_SILVER_AARDWOLD_OPTIMIZED's
-int4 levels.
 
 LumeniteFX (optional, reshade-feeder routes only): motion vectors from LumeniteFX Kernel (by Afzaal
 (Kaidō), https://github.com/umar-afzaal/LumeniteFX, AGNYA licence). It is not part of this project and
@@ -104,9 +87,9 @@ own copy of nvngx_dlssnr.dll, version 310.9.16 or 310.8.0:
     dlssnr-amd/CC_SILVER_AARDWOLD.bin  CC_SILVER_AARDWOLD (the network of 310.8.0; 310.9.16 has it too),
                                        also the source of CC_SILVER_AARDWOLD_OPTIMIZED
 
-- use 310.9.16 when you can: it already contains the 310.8.0 network, so with it both models are
-  extracted and installed; 310.8.0 gives CC_SILVER_AARDWOLD only (CC_SMALL_FP8 and
-  CC_SMALL_FP8_OPTIMIZED are then greyed out in the menus);
+- use 310.9.16 when you can. It contains both models. With 310.8.0 alone, you can use
+  CC_SILVER_AARDWOLD and CC_SILVER_AARDWOLD_OPTIMIZED. CC_SMALL_FP8 and
+  CC_SMALL_FP8_OPTIMIZED are greyed out.
 - give --dll either the DLL itself or a zip that contains exactly one nvngx_dlssnr.dll
   (it may sit in a subfolder of the zip);
 - a DLL of any other version is refused before anything is installed;
@@ -135,7 +118,7 @@ After installation the game folder has
                                  nr_present_probe.exe, which NR Control uses
     dlssnr-amd.ini               settings, written at install
     dlssnr-amd-install.txt       the installation record, which remove deletes by
-plus the route's own files: on the OptiScaler route dxgi.dll (that is OptiScaler.dll), OptiScaler.ini
+plus the route's own files: on the OptiScaler route the chosen DLL (default dxgi.dll), OptiScaler.ini
 and OptiScaler/ (the NR plugin is OptiScaler/plugins/dlssnr-amd.asi, OptiScaler's licences are in
 OptiScaler/Licenses/); on the ReShade routes ReShade's DLL, ini files and shaders.
 Files of the same name already in the game folder are first moved to dlssnr-amd-backup/ and put
@@ -247,8 +230,8 @@ reshade-feeder routes: Home opens ReShade; the NR settings are on the Add-ons pa
             HDR: scRGB (linear) and HDR10 (PQ) are supported; HLG pictures are not handled on these
             routes, set the game to SDR, scRGB or HDR10.
 
-Networks and other settings ([Network], [CC_SILVER_AARDWOLD_OPTIMIZED] and [CC_SMALL_FP8_OPTIMIZED] in dlssnr-amd.ini; in NR Control and on the Add-ons page under
-Network model and options):
+Networks and other settings ([Network] in dlssnr-amd.ini, or Network model and options in
+NR Control and on the Add-ons page):
   - Residency: what is kept of a network that is no longer running. The networks share one activation
     memory, so what is kept is mainly the weights.
         auto      only the weights stay in video memory, switching back is quick; when video memory
@@ -280,10 +263,6 @@ Network model and options):
     motion vector, depth not used, as NVIDIA's DLL does; 0 = with depth, the motion vector of whichever
     of the pixel and its four diagonal neighbours is nearest the camera. Only the edges of moving
     objects change; applied after a game restart.
-  - [CC_SILVER_AARDWOLD_OPTIMIZED] Layers (default 3): its level, 0 = Quality, 1 = Balanced,
-    2 = Performance, 3 = Ultra Performance (see the networks above).
-  - [CC_SMALL_FP8_OPTIMIZED] Layers (default 0): its level, 0 and 1 = Quality, 2 = Performance,
-    3 = Ultra Performance (see the networks above).
   - History Precision (default 16): the images NR keeps its previous result in. 16 = 16-bit, as
     NVIDIA's DLL keeps it, half the memory; 32 = 32-bit, as up to 0.0.8.1. With several passes the two
     can differ in fine detail. Applied at once (the previous result starts afresh).

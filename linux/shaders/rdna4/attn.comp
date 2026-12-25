@@ -522,7 +522,7 @@ NR_FRAG_IACC nr_a4mma(NR_FRAG_IACC c, uvec2 x, uvec2 w, const bool sw) {
 #ifndef NR_ATTN_KOFF
 #define NR_ATTN_KOFF 0
 #endif
-// NR_CONSTH (CC_SILVER_AARDWOLD_OPTIMIZED): heads whose probability matrix is 1/64 for every input. The host proves
+// NR_CONSTH: heads whose probability matrix is 1/64 for every input. The host proves
 // it per head at weight packing (nr_graph.cpp, const-heads.txt: every position-bias entry so low that every
 // exponential sits at the lower clamp 2^-14, so the row sum is 2^-8 and P = 2^-6 exactly, an e4m3 value, for any
 // content, padding or extent) and marks the head with 0x7FC00001 in its scale slot. Such a head computes only V
@@ -550,6 +550,7 @@ NR_FRAG_IACC nr_a4mma(NR_FRAG_IACC c, uvec2 x, uvec2 w, const bool sw) {
 #endif
 
 #define NR_TC_WBIND 2   // NR_TCHAIN reads its records from the weight buffer
+#define NR_TC_PARALLEL 1
 #include "nr_chain.glsl"
 layout(push_constant) uniform Push {
     uint x_off;     // input activations, e4m3 elements, tile-blocked [tok][C]
@@ -943,7 +944,10 @@ void main() {
         const uint nx = gl_NumWorkGroups.x, ny = gl_NumWorkGroups.y, nw = nx * ny;
         const uint lin = gl_WorkGroupID.x + nx * (gl_WorkGroupID.y + ny * gl_WorkGroupID.z);
         const uint G = uint(NR_ATTN_REMAP);
-        const uint w = (lin / G) % nw, h = lin % G + G * (lin / (G * nw));
+        const uint b=lin/(4u*G), x=lin%(4u*G);
+        const bool full=(b+1u)*4u<=nw;
+        const uint w=full ? b*4u+x%4u : lin/G;
+        const uint h=full ? x/4u : lin%G;
         nr_wgid = uvec3(w % nx, w / nx, h);
     }
 #endif
@@ -952,7 +956,7 @@ void main() {
     NR_TC_PROLOGUE
     // NR_TCHAIN: the window's in-image tiles of the input must be written.
     NR_TC_WAIT_BEGIN
-    for (uint nr_q = 0u; nr_q < 4u; ++nr_q) {
+    for (uint nr_q=gl_SubgroupInvocationID;nr_q<4u;nr_q+=gl_SubgroupSize) {
         const ivec2 nr_t = nr_tile(nr_q);
         if (all(greaterThanEqual(nr_t, ivec2(0))) && all(lessThan(nr_t, ivec2(pc.tiles_x, pc.tiles_y))))
             NR_TC_WAIT_TILE(uint(nr_t.y) * pc.tiles_x + uint(nr_t.x))
@@ -988,6 +992,10 @@ void main() {
     const uint pb = wave * uint(NR_IROWS * NR_PS);
     // The token block this wave projects, and the logit rows it owns.
     const uint mtok0 = (NR_SHARE_HEAD != 0) ? wave * uint(NR_MTOK) : 0u;
+#if !NR_ATTN_TRANSPOSE || !NR_ATTN_EDGE || !NR_ATTN_QKSWAP || !NR_SHARE_HEAD || NR_AM!=2 || NR_AWAVES!=2 || NR_ATTN_BPF
+#error Query forwarding requires the two-wave, two-tile program
+#endif
+    NR_FRAG_B pl_query[2][2];
     const uint i0beg = (NR_SHARE_HEAD != 0) ? wave * uint(NR_IROWS) : 0u;
     const uint i0inc = uint(NR_IROWS) * ((NR_SHARE_HEAD != 0) ? uint(NR_AWAVES) : 1u);
 
@@ -1438,22 +1446,50 @@ void main() {
         // accumulator components are already the B operands for V^T.P^T,
         // removing the probability LDS round trip. Keep the old FP32 sum
         // tree: four key tiles first, then key bits 0, 1, 2, 3.
+#if !NR_CONSTH || !NR_IMAGE || NR_AWAVES != 2 || !NR_SHARE_HEAD || NR_HD != 32 || NR_WIN != 64 || NR_IROWS != 16 || !NR_ATTN_VTRANS || !NR_ATTN_PAIR_QUANT
+#error context sharing requires the Exact C512 layout
+#endif
+        [[dont_flatten]] if (nr_consth) {
+            // All queries have the same four B fragments. Assign one 16-channel
+            // block to each wave and retain the original K tile order and casts.
+            NR_FRAG_B p;
+            for (int c = 0; c < 8; ++c) p[c] = NR_E4M3(NR_F16(0.015625));
+            NR_FRAG_ACC ctx = NR_ACC_ZERO;
+            for (uint j = 0u; j < 4u; ++j) {
+                NR_FRAG_A vf;
+                for(int u=0;u<8;++u) vf[u]=lds_v[((j)*512u+lane*16u+(wave)*8u)+uint(u)];
+                NR_MMA(ctx, vf, p);
+            }
+            NR_FRAG_E4M3 result;
+            for (int c = 0; c < 8; c += 2) {
+                const fe4m3vec2 q = nr_attn_quant(f16vec2(ctx[c], ctx[c + 1]));
+                result[c] = q.x;
+                result[c + 1] = q.y;
+            }
+            const uvec2 u = uvec2(nr_tile(0u));
+            const uint stride = 8192u;
+            const uint row = pc.o_off + (h*2u + wave)*256u + (u.y*pc.tiles_x + u.x)*stride;
+            const uint next = row + pc.tiles_x*stride;
+            if (u.y < pc.tiles_y) {
+                if (u.x < pc.tiles_x) { NR_STORE_ACC_COL(result, act_e4m3, row, 16u); }
+                if (u.x+1u < pc.tiles_x) { NR_STORE_ACC_COL(result, act_e4m3, row+stride, 16u); }
+            }
+            if (u.y+1u < pc.tiles_y) {
+                if (u.x < pc.tiles_x) { NR_STORE_ACC_COL(result, act_e4m3, next, 16u); }
+                if (u.x+1u < pc.tiles_x) { NR_STORE_ACC_COL(result, act_e4m3, next+stride, 16u); }
+            }
+        } else {
 #if NR_ATTN_BPF
         [[unroll]] for (int nr_it = 0; nr_it < NR_BPF_IT; ++nr_it) {
             const uint i0 = i0beg + uint(nr_it) * i0inc;
 #else
-        for (uint i0 = i0beg; i0 < uint(NR_WIN); i0 += i0inc) {
+        [[unroll]] for (int pl_row=0;pl_row<2;++pl_row) { const uint i0=mtok0+uint(pl_row)*16u;
 #endif
 #if NR_OOB_SKIP && NR_IMAGE
             // This query tile's context is never stored.
             if (nr_tile_oob(i0 / 16u)) continue;
 #endif
             NR_FRAG_B pf[4];
-#if NR_CONSTH
-            [[dont_flatten]] if (nr_consth) {
-                for (int n = 0; n < 4; ++n) for (int c = 0; c < 8; ++c) pf[n][c] = NR_E4M3(NR_F16(0.015625));
-            } else {
-#endif
             NR_FRAG_ACC lg[4];
 #if NR_ATTN_BIAS_SEED
             // The bias is the accumulator's starting value, so the sum
@@ -1468,11 +1504,10 @@ void main() {
 #endif
             for (uint d = 0u; d < uint(NR_HD); d += 16u) {
                 NR_FRAG_B qf;
-                NR_LOAD_B(qf, lds_q, qb + i0 * uint(NR_QS) + d, uint(NR_QS));
+                qf=pl_query[pl_row][d/16u];
                 for (int n = 0; n < 4; ++n) {
                     NR_FRAG_A kf;
-                    NR_LOAD_A(kf, lds_k, qb + uint(n) * 16u * uint(NR_QS) + d,
-                              uint(NR_QS));
+                    for(int u=0;u<8;++u) kf[u]=lds_k[((uint(n))*512u+lane*16u+(d/16u)*8u)+uint(u)];
                     NR_MMA(lg[n], kf, qf);
                 }
             }
@@ -1514,17 +1549,25 @@ void main() {
                               + ((den[4] + den[5]) + (den[6] + den[7]));
             sum = sum + subgroupShuffleXor(sum, 16u);
             const float inv = 1.0 / max(sum, float(NR_SUM_FLOOR));
+#ifndef NR_ATTN_PPAIR
+#define NR_ATTN_PPAIR 0
+#endif
+#if NR_ATTN_PPAIR
+            for (int n = 0; n < 4; ++n)
+                for (int c = 0; c < 8; c += 2) {
+                    const fe4m3vec2 nr_p2 = fe4m3vec2(f16vec2(NR_F16(lg[n][c] * inv), NR_F16(lg[n][c + 1] * inv)));
+                    pf[n][c] = nr_p2.x; pf[n][c + 1] = nr_p2.y;
+                }
+#else
             for (int n = 0; n < 4; ++n)
                 for (int c = 0; c < 8; ++c)
                     pf[n][c] = NR_E4M3(NR_F16(lg[n][c] * inv));
-#if NR_CONSTH
-            }
 #endif
             for (uint n = 0u; n < 2u; ++n) {
                 NR_FRAG_ACC ctx = NR_ACC_ZERO;
                 for (uint j = 0u; j < 4u; ++j) {
                     NR_FRAG_A vf;
-                    NR_LOAD_A(vf, lds_v, vb + NR_VINDEX(j * 16u, n * 16u), uint(NR_VS));
+                    for(int u=0;u<8;++u) vf[u]=lds_v[((j)*512u+lane*16u+(n)*8u)+uint(u)];
                     NR_MMA(ctx, vf, pf[j]);
                 }
                 NR_FRAG_E4M3 result;
@@ -1546,6 +1589,7 @@ void main() {
                     pc.o_off + (tok0 + i0) * pc.C + h * uint(NR_HD) + n * 16u, pc.C);
 #endif
             }
+        }
         }
 #else
         for (uint i0 = i0beg; i0 < uint(NR_WIN); i0 += i0inc) {

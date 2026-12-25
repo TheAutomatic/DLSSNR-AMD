@@ -17,3 +17,20 @@ par_wait() {
     _par_pids=()
     (( rc == 0 )) || { echo "a parallel build step failed (its messages above)" >&2; exit 1; }
 }
+
+# The three outer shader sets build alongside the network. Bound each set's compiler
+# count even on a large host. Capture diagnostics per invocation, including stderr.
+shader_jobs() {
+    local jobs=$(( $(nproc 2>/dev/null || echo 1) / 4 ))
+    (( jobs > 0 )) || jobs=1
+    (( jobs <= NR_JOBS )) || jobs=$NR_JOBS
+    NR_JOBS=${NR_SHADER_JOBS:-$jobs}
+    [[ $NR_JOBS =~ ^[1-9][0-9]*$ ]] || { echo "invalid shader job count: $NR_JOBS" >&2; exit 1; }
+}
+compile_shader() {
+    local message
+    if ! message=$("$@" 2>&1); then
+        printf '%s\n' "$message" >&2
+        return 1
+    fi
+}

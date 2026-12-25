@@ -6,34 +6,21 @@
 #include <cstdio>
 #include <string>
 #include "nr_path_u8.hpp"
+#ifdef _WIN32
+#include "nr_path_win.hpp"
+#endif
 
 namespace nr {
 // The networks a user picks, by the DLL's own codenames (dlssnr-amd.ini [Network] Model, NR Control, the log).
 // CC_SMALL_FP8_OPTIMIZED and CC_SILVER_AARDWOLD_OPTIMIZED are ours, not the DLL's: CC_SMALL_FP8 and CC_SILVER_AARDWOLD
-// made faster (ReLU, fixed attention on some decoder layers, ...), their weights fitted from the model's at install.
-// CC_SMALL_FP8_OPTIMIZED runs at three levels ([CC_SMALL_FP8_OPTIMIZED] Layers): Quality (kSmallFp8Optimized,
-// CC_SMALL_FP8_OPTIMIZED/; also for Balanced), Performance (kSmallFp8OptimizedPerformance,
-// CC_SMALL_FP8_OPTIMIZED-performance/): fixed attention on the pre block and, on 4K-class frames, pooled keys in some of
-// the ViT's attention heads, and Ultra Performance (kSmallFp8OptimizedUltra, CC_SMALL_FP8_OPTIMIZED-ultra/): Performance
-// with the ViT's int4 layers (at 1440p-class frames, whose ViT padding is all the image's
-// edge, only its later blocks', with tables of their own; none where that padding is columns only). One pack
-// (CC_SMALL_FP8_OPTIMIZED.bin; Performance and Ultra Performance read its "performance/" entries in place of some,
-// "performance-sink/" at 1440p-class extents with an edge-padded row), and two int4 packs for Ultra Performance
-// (CC_SMALL_FP8_OPTIMIZED_INT4.bin and _INT4_SINK.bin, made at install; "sink": at those extents a few ViT heads attend
-// almost only to the padding tokens, an attention sink, nr_graph.cpp g_vit_sink). CC_SILVER_AARDWOLD_OPTIMIZED runs at
-// one of four levels of its optimized layers ([CC_SILVER_AARDWOLD_OPTIMIZED] Layers:
-// Quality, Balanced, Performance, Ultra Performance; RDNA4, RDNA3 and RDNA3.5): four networks here (each built, kept and switched to as a
-// network), one in the lists. Quality: none of its layers in int4 (kSilverAardwoldOptimizedFp8); Balanced: some of them (kSilverAardwoldOptimized, CC_SILVER_AARDWOLD_OPTIMIZED-balanced/); Performance: Balanced with fixed attention on the first full-resolution
-// layers (kSilverAardwoldOptimizedPerformance, CC_SILVER_AARDWOLD_OPTIMIZED-performance/); Ultra Performance, the default: Performance with more
-// int4 layers (kSilverAardwoldOptimizedUltra, CC_SILVER_AARDWOLD_OPTIMIZED-ultra/). One FP8 pack for the four (CC_SILVER_AARDWOLD_OPTIMIZED.bin; Performance and
-// Ultra Performance read its "performance/" entries in place of some), one int4 pack for the three int4 levels
-// (CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin).
+// made faster, with weights derived at install. Both use a single preset on RDNA 4.
+// RDNA 3 and 3.5 keep the previous levels and INT4 packs.
 enum NetworkChoice : int {
     kSmallFp8 = 0, kSilverAardwold = 1, kSilverAardwoldOptimized = 2, kSmallFp8Optimized = 3,
     kSilverAardwoldOptimizedFp8 = 4, kSilverAardwoldOptimizedPerformance = 5, kSilverAardwoldOptimizedUltra = 6,
     kSmallFp8OptimizedPerformance = 7, kSmallFp8OptimizedUltra = 8, kNetworkChoices = 9
 };
-// [CC_SILVER_AARDWOLD_OPTIMIZED] Layers: 0 Quality, 1 Balanced, 2 Performance, 3 Ultra Performance (the default).
+// RDNA 3 / 3.5 only: [CC_SILVER_AARDWOLD_OPTIMIZED] Layers defaults to Ultra Performance.
 // [CC_SMALL_FP8_OPTIMIZED] Layers (its own level, the same values): Quality the default.
 inline constexpr int kLayersQuality = 0, kLayersBalanced = 1, kLayersPerformance = 2, kLayersUltra = 3,
                      kLayersDefault = kLayersUltra, kSmallFp8LayersDefault = kLayersQuality, kLayersCount = 4;
@@ -46,8 +33,31 @@ inline bool network_silver_aardwold_optimized(int n) {
 inline bool network_small_fp8_optimized(int n) {
     return n == kSmallFp8Optimized || n == kSmallFp8OptimizedPerformance || n == kSmallFp8OptimizedUltra;
 }
+// Installation fixes the network family for the lifetime of the game. The UI
+// can open before a device is known. The runtime independently checks the pack
+// for the actual adapter before building either the bridge or Direct plan.
+inline const char* silver_pack(bool rdna3) {
+    return rdna3 ? "CC_SILVER_AARDWOLD_OPTIMIZED.bin" : "CC_SILVER_AARDWOLD_OPTIMIZED_RDNA4.bin";
+}
+inline const char* small_pack(bool rdna3) {
+    return rdna3 ? "CC_SMALL_FP8_OPTIMIZED.bin" : "CC_SMALL_FP8_OPTIMIZED_RDNA4.bin";
+}
+inline bool optimized_has_levels() {
+#ifdef _WIN32
+    static const bool installed = [] {
+        std::error_code ec;
+        const auto data = nr::u8::path(nr::u8::module_file(nullptr)).parent_path() / "dlssnr-amd";
+        return std::filesystem::is_regular_file(data / silver_pack(true), ec) || std::filesystem::is_regular_file(data / small_pack(true), ec);
+    }();
+    return installed;
+#else
+    return false;
+#endif
+}
 // a network whose level its Layers key picks
-inline bool network_levelled(int n) { return network_silver_aardwold_optimized(n) || network_small_fp8_optimized(n); }
+inline bool network_levelled(int n) {
+    return (network_silver_aardwold_optimized(n) || network_small_fp8_optimized(n)) && optimized_has_levels();
+}
 // The optimized networks at a level of their optimized layers (other networks as they are), and the other way.
 // CC_SMALL_FP8_OPTIMIZED has three: Balanced runs Quality.
 inline int network_with_layers(int n, int level) {
@@ -61,6 +71,10 @@ inline int network_with_layers(int n, int level) {
 // The same with each optimized network's own level ([CC_SILVER_AARDWOLD_OPTIMIZED] Layers, [CC_SMALL_FP8_OPTIMIZED]
 // Layers).
 inline int network_with_levels(int n, int silver_aardwold_layers, int small_fp8_layers) {
+    if (!optimized_has_levels()) {
+        if (network_silver_aardwold_optimized(n)) return kSilverAardwoldOptimizedFp8;
+        if (network_small_fp8_optimized(n)) return kSmallFp8Optimized;
+    }
     return network_with_layers(n, network_small_fp8_optimized(n) ? small_fp8_layers : silver_aardwold_layers);
 }
 inline int network_layers(int n) {
@@ -102,6 +116,7 @@ inline const char* network_codename(int n) {
 }
 // The name shown where the optimized ones must be told apart (logs, the OSD, NR Control's tables).
 inline const char* network_label(int n) {
+    if (!network_levelled(n)) return network_codename(n);
     return n == kSilverAardwoldOptimizedFp8 ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: quality)"
          : n == kSilverAardwoldOptimized ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: balanced)"
          : n == kSilverAardwoldOptimizedPerformance ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: performance)"

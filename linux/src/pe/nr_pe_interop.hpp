@@ -14,6 +14,7 @@
 // the UUIDs are the ones vkd3d-proton publishes.
 #include <d3d11.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 #include <vulkan/vulkan.h>
 #include <functional>
 #include <string>
@@ -49,10 +50,7 @@ ID3D12DXVKInteropDevice : public IUnknown
     virtual HRESULT STDMETHODCALLTYPE UnlockCommandQueue(ID3D12CommandQueue* pCommandQueue) = 0;
 };
 
-// vkd3d-proton 2.13 and later (include/vkd3d_device_vkd3d_ext.idl): the same
-// resource query, plus the VkFormat vkd3d created the image with
-// (libs/vkd3d/device_vkd3d_ext.c: resource->format->vk_format). Only the first
-// method is called; the rest are listed so the vtable is the real one.
+// vkd3d-proton v2.14 and later. Keep the IDL order through EndVkCommandBufferInterop.
 MIDL_INTERFACE("902d8115-59eb-4406-9518-fe00f991ee65")
 ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice
 {
@@ -148,13 +146,22 @@ DeviceHandles device_handles(ID3D12Device* device);
 // The VkCommandBuffer the game's command list is recording into.
 VkCommandBuffer command_buffer(ID3D12GraphicsCommandList* list);
 
-// The same command buffer for raw Vulkan commands with the list's D3D12 state kept: vkd3d-proton's
-// BeginVkCommandBufferInterop (ID3D12DXVKInteropDevice1), which forgets what vkd3d bound in the command buffer
-// and re-emits the list's own pipeline, root signature, root arguments and descriptor heaps at its next draw or
-// dispatch. Null where this vkd3d-proton has no ID3D12DXVKInteropDevice1. end_interop_recording after the
-// commands.
-VkCommandBuffer begin_interop_recording(ID3D12Device* device, ID3D12GraphicsCommandList* list);
-void end_interop_recording(ID3D12Device* device, ID3D12GraphicsCommandList* list);
+// One recording on a vkd3d-proton list. Only E_NOINTERFACE on the device selects
+// legacy recording. Keep the same interop interface and any unwrapped list until End.
+class CommandInterop {
+    Microsoft::WRL::ComPtr<ID3D12DXVKInteropDevice1> device_;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> raw_;
+    ID3D12GraphicsCommandList* active_ = nullptr;
+    bool legacy_ = false;
+public:
+    CommandInterop() = default;
+    CommandInterop(const CommandInterop&) = delete;
+    CommandInterop& operator=(const CommandInterop&) = delete;
+    ~CommandInterop() { end(); }
+    VkCommandBuffer begin(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::string& error);
+    bool legacy() const { return legacy_; }
+    void end();
+};
 
 // The VkImage behind a D3D12 texture, and the layout vkd3d believes it is in
 // for a given D3D12 resource state. The layout matters: we barrier from it and

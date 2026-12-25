@@ -48,11 +48,9 @@ struct NetworkConfig {
     bool style_grade_accel = true;   // Style Grade Acceleration: that grade in closed form (false: step by step)
     bool memory_guard = false;  // Memory Guard (off by default since 0.0.8.3): a network only where its video memory is free (false: no such check)
     bool history_f16 = true;   // History Precision: 16 the history images RGBA16F (default), 32 RGBA32F
-    // [CC_SILVER_AARDWOLD_OPTIMIZED] Layers: its level (nr::kLayersQuality / Balanced / Performance / Ultra (default));
-    // `model` is already the one it picks (nr::network_with_layers)
-    int silver_aardwold_layers = 3;   // nr::kLayersDefault (Ultra Performance); a number: make_ini.py reads these defaults
-    // [CC_SMALL_FP8_OPTIMIZED] Layers: its level (Quality / Performance / Ultra; Balanced runs Quality)
-    int small_fp8_layers = 0;   // nr::kSmallFp8LayersDefault (Quality)
+    // Reserved for old configurations. Both optimized networks ignore these values.
+    int silver_aardwold_layers = 3;
+    int small_fp8_layers = 0;
 };
 void write_network(FILE* f, const NetworkConfig& n);
 const char* residency_name(int r);   // auto, resident, offload, minimal
@@ -269,7 +267,6 @@ class NetworkSwitch {
     void write_key(const char* section_name, const char* key, const std::string& value);
     int listed(int c) const;
     int next_available(int from) const;
-    int fallback(int n) const;
     std::string ini_;
     int want_ = -1;
     NetworkConfig file_{};

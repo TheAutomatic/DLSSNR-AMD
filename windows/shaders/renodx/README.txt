@@ -3,6 +3,7 @@ linux/build/build_renodx.sh the way RenoDX builds its own Vulkan path (Slang, RE
 RenoDX-style option ([RenoDX] in dlssnr-amd.ini, linux/src/core/nr_renodx.cpp).
 
 Changes (DLSSNR-AMD):
+  look_band.cs_5_1.hlsl      BoxMoments and Dilate process eight samples per iteration in the original order
   look_compose.cs_5_1.hlsl   the 3x3 clip's neighbour values computed once per pixel for the group's tile
   look_common.hlsli,         the Detail stability history's three words in an RG32_UINT and an R32_UINT image
   look_compose.cs_5_1.hlsl   (12 bytes a texel; the RGBA32_UINT image carried a spare word)

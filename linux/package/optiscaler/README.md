@@ -1,8 +1,8 @@
-# DLSS Neural Rendering on AMD, through OptiScaler
+# OptiScaler-NR fork and NGX backend (historical)
 
-> Since 0.0.8 the Linux packages use the official OptiScaler with this project's NR as an OptiScaler plugin
-> (`dlssnr-amd.asi`, see `docs/ARCHITECTURE.md`); of this folder only `patch_ini.py` is used. What follows describes
-> the NGX-core backend for the OptiScaler-NR fork, which the Windows package still uses (`windows/`).
+> Current [Linux](../README.txt) and [Windows](../../../windows/package/README.txt) packages use
+> the official OptiScaler with [`dlssnr-amd.asi`](../../../docs/ARCHITECTURE.md) as a plugin.
+> The files, settings and installation steps below describe the earlier fork.
 
 OptiScaler's DLSS-NR forks already know how to find a game's colour, depth and motion vectors, encode
 a display-referred proxy, run a Neural Rendering model over it and composite the answer back. What

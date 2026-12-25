@@ -122,28 +122,50 @@ layout(set = 0, binding = NR_TC_WBIND, std430) readonly buffer NrTChainW { uint 
     if (nr_tc_rec != 0xFFFFFFFFu) nr_tc_sig = nr_tc_w[nr_tc_rec + 3u];
 // Consumer: wave 0 waits for every tile named between BEGIN and END, then the
 // workgroup barrier and an acquire.
+#if NR_TC_PARALLEL
+#define NR_TC_POLL(i) atomicAdd(nr_tc_u[i], 0u)
+#if NR_SILVER
+#define NR_TC_TIMEOUT (nr_tb == 0u)
+#else
+#define NR_TC_TIMEOUT (nr_tb == 0u && true)
+#endif
+#define NR_TC_START gl_SubgroupInvocationID
+#define NR_TC_STEP gl_SubgroupSize
+#else
+#define NR_TC_POLL(i) subgroupBroadcastFirst(atomicAdd(nr_tc_u[i], 0u))
+#define NR_TC_TIMEOUT (nr_tb == 0u && subgroupElect())
+#define NR_TC_START 0u
+#define NR_TC_STEP 1u
+#endif
+#if NR_SILVER && !NR_TC_PARALLEL
+#define NR_TC_ADVANCE(i) ++i
+#define NR_TC_EPOCH(v) (v)
+#else
+#define NR_TC_ADVANCE(i) i += NR_TC_STEP
+#define NR_TC_EPOCH(v) (gl_SubgroupInvocationID == 0u ? (v) : 0u)
+#endif
 #define NR_TC_WAIT_BEGIN \
     if (nr_tc_rec != 0xFFFFFFFFu && nr_tc_w[nr_tc_rec + 2u] != 0xFFFFFFFFu) { \
         if (gl_SubgroupID == 0u) { \
             const uint nr_twt = nr_tc_w[nr_tc_rec], nr_ttb = nr_tc_w[nr_tc_rec + 2u]; \
-            const uint nr_te = subgroupBroadcastFirst(atomicAdd(nr_tc_u[nr_tc_w[nr_tc_rec + 4u]], 0u)); \
+            const uint nr_te = subgroupBroadcastFirst(NR_TC_EPOCH(atomicAdd(nr_tc_u[nr_tc_w[nr_tc_rec + 4u]], 0u))); \
             uint nr_tb = NR_TCHAIN_BOUND;
 // A table entry: the producer counter (low 20 bits) and how many producer units
 // a frame complete it (high 12 bits); ~0 = nothing to wait for.
 #define NR_TC_WAIT_TILE(nr_tile_id) { \
             const uint nr_tx = nr_tc_w[nr_ttb + uint(nr_tile_id)]; \
             if (nr_tx != 0xFFFFFFFFu) \
-                while (nr_tb != 0u && subgroupBroadcastFirst(atomicAdd(nr_tc_u[nr_twt + (nr_tx & 0xFFFFFu)], 0u)) \
+                while (nr_tb != 0u && NR_TC_POLL(nr_twt + (nr_tx & 0xFFFFFu)) \
                        < (nr_tx >> 20u) * nr_te) \
                     --nr_tb; }
 #define NR_TC_WAIT_END \
-            if (nr_tb == 0u && subgroupElect()) atomicMax(nr_tc_u[nr_tc_w[nr_tc_rec + 5u]], 1u); \
+            if NR_TC_TIMEOUT atomicMax(nr_tc_u[nr_tc_w[nr_tc_rec + 5u]], 1u); \
         } \
         barrier(); \
         memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire); \
     }
 #define nr_tchain_wait(nr_t0, nr_nt) { NR_TC_WAIT_BEGIN \
-    for (uint nr_ti = 0u; nr_ti < uint(nr_nt); ++nr_ti) NR_TC_WAIT_TILE(uint(nr_t0) + nr_ti) \
+    for (uint nr_ti = NR_TC_START; nr_ti < uint(nr_nt); NR_TC_ADVANCE(nr_ti)) NR_TC_WAIT_TILE(uint(nr_t0) + nr_ti) \
     NR_TC_WAIT_END }
 // Producer, per workgroup (a barrier): +1 on counter idx.
 #define nr_tchain_signal(nr_idx) { \

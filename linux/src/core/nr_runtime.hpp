@@ -207,19 +207,10 @@ struct RuntimeConfig {
     // The network: CC_SILVER_AARDWOLD (310.8, CC_SILVER_AARDWOLD.bin) or CC_SMALL_FP8 (310.9, CC_SMALL_FP8.bin).
     // Same shaders; the plan and the weights differ.
     // -1 = as DLSSNR_MODEL / dlssnr-amd.ini [Network] Model say (neither: CC_SMALL_FP8), 0 = CC_SILVER_AARDWOLD,
-    // 1 = CC_SMALL_FP8, 2 = CC_SMALL_FP8_OPTIMIZED (its own weights and shaders, CC_SMALL_FP8_OPTIMIZED.bin and
-    // CC_SMALL_FP8_OPTIMIZED/, CC_SMALL_FP8_OPTIMIZED-performance/ or CC_SMALL_FP8_OPTIMIZED-ultra/; without them,
-    // CC_SMALL_FP8), 3 = CC_SILVER_AARDWOLD_OPTIMIZED (CC_SILVER_AARDWOLD_OPTIMIZED.bin and CC_SILVER_AARDWOLD_OPTIMIZED/;
-    // without them, CC_SILVER_AARDWOLD).
-    // CC_SMALL_FP8 needs an installed tree with CC_SMALL_FP8.bin; without it, CC_SILVER_AARDWOLD.
+    // 1 = CC_SMALL_FP8, 2 = CC_SMALL_FP8_OPTIMIZED, 3 = CC_SILVER_AARDWOLD_OPTIMIZED.
+    // An explicit selection requires its installed weights and shaders.
     int network = -1;
-    // The optimized networks' level of optimized layers (networks 2 and 3, nr_ini_network.hpp): -1 = as dlssnr-amd.ini's
-    // Layers in the section of the network's codename says (network 3: also DLSSNR_INT4; neither: Ultra Performance).
-    // Network 3 (builds with the int4 layers only): 0 = Quality (no int4 layers), 1 = Balanced
-    // (CC_SILVER_AARDWOLD_OPTIMIZED-balanced/), 2 = Performance (CC_SILVER_AARDWOLD_OPTIMIZED-performance/), 3 = Ultra
-    // Performance (CC_SILVER_AARDWOLD_OPTIMIZED-ultra/); 1-3 when installed and the device has VK_KHR_pipeline_binary.
-    // Network 2: 0 / 1 = Quality, 2 = Performance (CC_SMALL_FP8_OPTIMIZED-performance/), 3 = Ultra Performance
-    // (CC_SMALL_FP8_OPTIMIZED-ultra/: int4 layers, the same needs as network 3's; without them Performance).
+    // Reserved for existing callers. Both RDNA 4 optimized networks ignore it.
     int layers = -1;
     // The game's motion vectors read with point sampling at the colour's coordinate, as NVIDIA's DLL binds them
     // (MIN_MAG_MIP_POINT, the colour's own sampler; launch capture 2026-10-18). Bilinear blends two surfaces'
@@ -526,9 +517,9 @@ public:
     uint32_t model_height() const;
     // The model this runtime runs (RuntimeConfig::network resolved).
     NetworkModel network() const;
-    // Whether it runs CC_SMALL_FP8_OPTIMIZED (network() is then NetworkModel::SmallFp8; layers() its level).
+    // Whether it runs CC_SMALL_FP8_OPTIMIZED (network() then returns SmallFp8).
     bool small_fp8_optimized() const;
-    // Whether it runs CC_SILVER_AARDWOLD_OPTIMIZED (network() is then NetworkModel::SilverAardwold; int4() says how).
+    // Whether it runs CC_SILVER_AARDWOLD_OPTIMIZED (network() is then NetworkModel::SilverAardwold).
     bool silver_aardwold_optimized() const;
     // What a runtime at width x height (the frame's extent, as RuntimeConfig::width/height) with this one's
     // configuration otherwise can take over from this one (RuntimeConfig::share): null when its working extent
@@ -539,8 +530,7 @@ public:
     // Its activation arena (shared with other networks when built with RuntimeConfig::act_arena), and its identity.
     std::shared_ptr<ActArenaRef> act_arena() const;
     const void* act_id() const;
-    // Why it runs another model or network than RuntimeConfig asked for (CC_SMALL_FP8's file missing, an optimized
-    // level without what it needs); empty when it runs what was asked.
+    // Diagnostic for implicit model selection on an incomplete installation.
     const std::string& network_note() const;
     // [Network] Motion Without Depth as this runtime read it at construction (true: the depth is not read).
     bool motion_without_depth() const;
@@ -576,12 +566,10 @@ public:
     std::shared_ptr<const RuntimeCore> with_slot_of(const std::shared_ptr<const RuntimeCore>& plan) const;
 
 #if NR_INT4
-    // Whether this runtime runs CC_SILVER_AARDWOLD_OPTIMIZED with int4 layers (asked for and everything they need
-    // present).
+    // Compatibility with older hosts that query INT4 support.
     bool int4() const;
 #endif
-    // The level an optimized network runs at (nr::kLayers*): CC_SILVER_AARDWOLD_OPTIMIZED's (Quality - also when its
-    // int4 layers could not run - in builds without them), CC_SMALL_FP8_OPTIMIZED's (Quality or Performance); 0 others.
+    // Always zero on RDNA 4.
     int layers() const;
     // Change the post block's history strength (TemporalConfig::history_strength)
     // between frames. Takes effect on the next recording; no-op without a

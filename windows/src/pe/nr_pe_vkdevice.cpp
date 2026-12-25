@@ -35,6 +35,7 @@ bool is_internal_vk_app(const VkInstanceCreateInfo* info) {
 
 std::mutex lock;
 DeviceHandles seen{};
+VkPhysicalDevice g_gpu = VK_NULL_HANDLE;   // note_gpu's (guarded by `lock`)
 nr::InstanceApiTracker instance_tracker;
 std::unordered_set<VkInstance> internal_instances;
 std::unordered_map<VkPhysicalDevice, VkInstance> internal_physicals;
@@ -373,6 +374,8 @@ void note_physical_devices(VkInstance instance, uint32_t count, const VkPhysical
 void forget_instance(VkInstance instance) {
     if (!instance) return;
     std::lock_guard<std::mutex> guard(lock);
+    if (instance_tracker.lookup(seen.physical).instance == instance) seen.physical = VK_NULL_HANDLE;
+    if (instance_tracker.lookup(g_gpu).instance == instance) g_gpu = VK_NULL_HANDLE;
     instance_tracker.forget_instance(instance);
     if (seen.instance == instance) seen.instance = VK_NULL_HANDLE;
 }
@@ -458,7 +461,11 @@ void uninstall() {
 
 DeviceHandles handles() {
     std::lock_guard<std::mutex> guard(lock);
-    return seen;
+    DeviceHandles h = seen;
+    // Enumeration on a second instance must not change the owner of a live physical device.
+    const auto owner = instance_tracker.lookup(h.physical);
+    if (owner.instance) h.instance = owner.instance;
+    return h;
 }
 
 void note_handles(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
@@ -476,9 +483,6 @@ void note_device(VkInstance instance, VkPhysicalDevice physical, VkDevice device
     requested_families = families;
 }
 
-namespace {
-VkPhysicalDevice g_gpu = VK_NULL_HANDLE;   // note_gpu's (guarded by `lock`)
-}
 void note_gpu(VkPhysicalDevice physical) {
     std::lock_guard<std::mutex> guard(lock);
     if (physical) g_gpu = physical;

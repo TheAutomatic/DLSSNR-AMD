@@ -43,7 +43,13 @@ float4 BoxMoments(int2 pixel, bool horizontal, uint box_radius) {
   const int lo = max(centre - radius, 0);
   const int hi = min(centre + radius, horizontal ? last.x : last.y);
   float4 sum = 0.0;
-  for (int i = lo; i <= hi; ++i) {
+  int i = lo;
+  for (; i + 7 <= hi; i += 8) {
+    [unroll] for (int j = 0; j < 8; ++j) {
+      sum += horizontal ? BandA[int2((i + j), pixel.y)] : BandB[int2(pixel.x, (i + j))];
+    }
+  }
+  for (; i <= hi; ++i) {
     sum += horizontal ? BandA[int2(i, pixel.y)] : BandB[int2(pixel.x, i)];
   }
   return sum / float(hi - lo + 1);
@@ -57,7 +63,15 @@ float2 Dilate(int2 pixel, bool horizontal, uint dilate_radius) {
   const int lo = max(centre - 2 * radius, 0);
   const int hi = min(centre + 2 * radius, horizontal ? last.x : last.y);
   float2 peak = -1e30;
-  for (int i = lo; i <= hi; ++i) {
+  int i = lo;
+  for (; i + 7 <= hi; i += 8) {
+    [unroll] for (int j = 0; j < 8; ++j) {
+      const float d = float((i + j) - centre);
+      peak = max(peak, (horizontal ? BandMaxA[int2((i + j), pixel.y)] : BandMaxB[int2(pixel.x, (i + j))])
+                           - k * d * d);
+    }
+  }
+  for (; i <= hi; ++i) {
     const float d = float(i - centre);
     peak = max(peak, (horizontal ? BandMaxA[int2(i, pixel.y)] : BandMaxB[int2(pixel.x, i)])
                          - k * d * d);

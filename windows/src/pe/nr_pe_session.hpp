@@ -84,12 +84,6 @@ class Session {
     // RuntimeConfig::motion_point: the game's motion vectors point-sampled as NVIDIA's DLL does. Set before the first
     // frame; the NGX (OptiScaler) route sets it.
     void set_motion_point(bool);
-    // The caller's D3D12 command-list state kept across our recording (the .asi route, nr_asi_main.cpp): the
-    // network goes in through vkd3d-proton's interop begin/end (begin_interop_recording), after which vkd3d
-    // re-emits the list's own bindings, instead of the nulled compute pipeline state and root signature and the
-    // invalidating clear the other routes leave behind - those are state the game and OptiScaler's root-signature
-    // restore see. Set before the first frame; where vkd3d-proton cannot, the old way (said once in the log).
-    void set_keep_caller_state(bool);
 
     // Run the network on `colour` and return the resource to hand the upscaler
     // in its place. Returns null when the pass could not run, in which case the
@@ -274,7 +268,7 @@ class Session {
     bool run_d3d12_queue(const D3D12QueueFrame& frame, const Controls& controls);
 
     // Raw Vulkan commands of a caller's own (the .asi's wilsjo2 style, nr_asi_wilsjo2.cpp) recorded into the game's
-    // command list as the network's are: through the same recording (set_keep_caller_state), between full memory
+    // command list as the network's are: through the same interop recording, between full memory
     // barriers, the list left as the network leaves it. `lookup` gives a D3D12 resource's Vulkan image in a state
     // (`colour`: by colour_handle, the frame formats; else resource_handle, a typeless single-channel or RGBA family
     // read as its float format); an image it cannot give comes back with format VK_FORMAT_UNDEFINED. The recorder's

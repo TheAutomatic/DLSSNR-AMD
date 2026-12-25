@@ -84,28 +84,19 @@ uint nr_at16(uint base, uint token, uint ch, uint C) {
     return base + token * C + (ch << 4u);
 }
 
-// The packed form of `nr_vit_exp`, **bit-identical** and half the instructions.
-// The scalar spelling is `((h << 4) + 0x4000) & 0xffff` on the clamped f16 bit
-// pattern, and that cannot be run two halves at a time as written: the low
-// half's `+ 0x4000` always overflows bit 16 and corrupts the high half. It does
-// not have to be written that way. The clamp pins `y` to
-// [1.439453125, 1.9775390625], so `h`'s sign and exponent are always 0x3C00,
-// and for any `h` whose bits 10 and 11 are set
-//
-//     (h*16 + 0x4000) mod 65536  ==  (h & 0x3ff) << 4
-//
-// - the `+ 0x4000` is precisely the carry that cancels the 0xC000 the shifted
-// exponent field leaves behind. Masking first bounds each half by 0x3E90, so
-// the packed shift cannot carry either. (NaN reaches the same answer by the
-// same identity: 0x7E00 also has both bits set.)
+// Shift the half grid so the upper bound is 1 and the FMA can saturate.
+// Each clamped half encodes the same index 450..1001 above 0x3817 as
+// the original encoded above 0x3c00. Subtract both bases after packing:
+// -(0x38173817u << 4) wraps to 0x7e8c7e90u. Neither index crosses lanes.
 f16vec2 nr_vit_exp2(vec2 x) {
-    const f16vec2 y = clamp(fma(f16vec2(x), f16vec2(NR_F16(0.08953857421875)),
-                                            f16vec2(NR_F16(1.708984375))),
-                            f16vec2(NR_F16(1.439453125)),
-                            f16vec2(NR_F16(1.9775390625)));
-    // (h<<4) + 0x3FFC4000 == (h & 0x03ff03ff) << 4 for exponent-15 halves:
-    // 0x3C00<<4 = 0x3C000 per half, and the high field wraps to 0xC0000000.
-    return unpackFloat2x16((packFloat2x16(y) << 4u) + 0x3FFC4000u);
+#if NR_SILVER
+    const f16vec2 y = clamp(unpackFloat2x16(packHalf2x16(x)), f16vec2(0.73095703125hf), f16vec2(1.0hf));
+#else
+    const f16vec2 y = max(clamp(fma(f16vec2(x),
+        f16vec2(0.044769287109375hf), f16vec2(0.86572265625hf)),
+        f16vec2(0.0hf), f16vec2(1.0hf)), f16vec2(0.73095703125hf));
+#endif
+    return unpackFloat2x16((packFloat2x16(y) << 4u) + 0x7e8c7e90u);
 }
 
 // **There is no output permutation.** An earlier probe read one - head h's dims
@@ -198,7 +189,7 @@ uint nr_out_ch(uint head, uint d) {
 #if NR_VKPOOL && !NR_VTRANS
 #error "NR_VKPOOL: the transposed (NR_VTRANS) key loop only"
 #endif
-// NR_VTAIL (CC_SMALL_FP8_OPTIMIZED): mode bits 20..31 = M / 16, the tokens the ViT computes when the raster ends in
+// NR_VTAIL: mode bits 20..31 = M / 16, the tokens the ViT computes when the raster ends in
 // rows of identical padding tokens (4K: 2160 tokens, the last 120 all zero at the first ViT block and equal to each
 // other at every later one). Queries stop at M (the host launches M / NR_QT tiles); the keys and values from M on are
 // read as token M - 1 - a padding token, bit for bit what they hold - by a fragment load with stride 0, so the sums
@@ -292,11 +283,14 @@ uint nr_out_ch(uint head, uint d) {
 #if NR_VKPERM && !(NR_VKMAN && NR_VSPLIT_TAIL && !NR_VPB16 && !NR_VLATE_SHUFFLE)
 #error "NR_VKPERM: the shipping full-chunk body (NR_VKMAN, split tail, e4m3 P copy)"
 #endif
-#if NR_VKPERM
+#if NR_VKPERM || NR_SILVER
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #endif
 #ifndef NR_VPB16
 #define NR_VPB16 0
+#endif
+#ifndef NR_VTAIL_RAW
+#define NR_VTAIL_RAW 0
 #endif
 #ifndef NR_VTRANS
 #define NR_VTRANS 0
@@ -415,8 +409,23 @@ void main() {
         memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
     }
 #endif
+#if NR_HEADS == 32 && NR_QT == 32 && NR_VWAVES == 1 && NR_TCHAIN
+    // Visit all heads of one query band before the next, short band first.
+    const uint index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    const uint lead=1u+((gl_NumWorkGroups.x-1u)&7u);
+    uint q0,head;
+    if(index<lead*32u) {
+        head=index/lead;
+        q0=(index-head*lead)*uint(NR_QT);
+    } else {
+        const uint slot=index-lead*32u;
+        head=(slot>>3u)&31u;
+        q0=(lead+((slot>>8u)<<3u)+(slot&7u))*uint(NR_QT);
+    }
+#else
     const uint q0 = gl_WorkGroupID.x * uint(NR_QT);
     const uint head = gl_WorkGroupID.y;
+#endif
     const uint lane = gl_LocalInvocationID.x;
     if (q0 >= pc.tokens) { nr_chain_signal() return; }
 
@@ -598,6 +607,10 @@ void main() {
 #endif
     }
 
+#if NR_SILVER
+    for (uint b = 0u; b < NR_QB; ++b)
+        den[b] += subgroupShuffleXor(den[b], 16u);
+#endif
     // The original subtracts exp(0) for padded keys after summation.
 #if !NR_VKMASK
     const uint pad_keys = ((NR_KTOK + uint(NR_KC)-1u)/uint(NR_KC))*uint(NR_KC)-NR_KTOK;

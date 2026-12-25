@@ -390,11 +390,16 @@ nr::pe::Session& the_session() {
 }
 
 void report(const std::string& status) {
-    // A background build's notice goes once the network it announced is in (the session's status is then empty).
-    if (status.empty() && last_status.rfind("building the network", 0) == 0) { last_status.clear(); return; }
+    // Clear transient notices when the session recovers.
+    if (status.empty() && (last_status.rfind("building the network", 0) == 0 ||
+                           last_status.rfind("D3D12 interop failed", 0) == 0)) {
+        last_status.clear();
+        return;
+    }
     if (status.empty() || status == last_status) return;
     last_status = status;
-    log("[nr] %s", status.c_str());
+    // Interop errors already went to the NR log and Diagnostics together.
+    if (status.rfind("D3D12 interop failed", 0) != 0) log("[nr] %s", status.c_str());
     reshade::log::message(reshade::log::level::info, ("nr: " + status).c_str());
 }
 
@@ -5623,10 +5628,13 @@ void on_render_technique(effect_runtime* rt, effect_technique t, command_list* c
 
 }  // namespace
 
+namespace ffxp { void uninstall(); }
+
 // ReShade calls this before its FreeLibrary of the add-on (addon_manager.cpp unload_addons), outside the loader lock:
 // the stall watcher, which holds this module while it runs, ends here, so the FreeLibrary unloads it as before (and
 // DLL_PROCESS_DETACH takes the vulkan-1 hooks with it, DIRT 5).
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE, HMODULE) {
+    ffxp::uninstall();
     // (Even frame pacing's and Anti-Latency's threads end here, outside the loader lock - they run this module's code)
     pace::shutdown();
     al::shutdown();
@@ -5667,7 +5675,9 @@ template <int S> int32_t destroy(void** ctx, const void* alloc) {
 std::mutex hook_m;
 std::set<HMODULE> hooked;
 int used = 0;
-PVOID cookie = nullptr;
+using Unregister = LONG(NTAPI*)(PVOID);
+Unregister unregister_notification = nullptr;
+std::atomic<PVOID> cookie{nullptr};
 void hook(HMODULE mod) {
     if (!mod) return;
     wchar_t path[MAX_PATH] = {};
@@ -5710,16 +5720,17 @@ void install() {
     for (const wchar_t* n : {L"amd_fidelityfx_dx12.dll", L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_framegeneration_dx12.dll"})
         hook(GetModuleHandleW(n));
     using Register = LONG(NTAPI*)(ULONG, VOID(NTAPI*)(ULONG, const LdrLoaded*, PVOID), PVOID, PVOID*);
-    const auto reg = reinterpret_cast<Register>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
-                                                                                       "LdrRegisterDllNotification")));
-    if (reg && reg(0, &loaded, nullptr, &cookie) != 0) cookie = nullptr;
+    const auto dll = GetModuleHandleW(L"ntdll.dll");
+    const auto reg = reinterpret_cast<Register>(reinterpret_cast<void*>(GetProcAddress(dll, "LdrRegisterDllNotification")));
+    unregister_notification = reinterpret_cast<Unregister>(reinterpret_cast<void*>(GetProcAddress(dll, "LdrUnregisterDllNotification")));
+    PVOID token = nullptr;
+    if (reg && unregister_notification && reg(0, &loaded, nullptr, &token) == 0) cookie.store(token);
 }
-void uninstall() {   // (before MinHook goes: the hooks go with it)
-    using Unregister = LONG(NTAPI*)(PVOID);
-    const auto unreg = reinterpret_cast<Unregister>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
-                                                                                           "LdrUnregisterDllNotification")));
-    if (cookie && unreg) unreg(cookie);
-    cookie = nullptr;
+void uninstall() {
+    // AddonUninit normally releases the registration outside the loader lock.
+    // FreeLibrary may also unload the add-on directly, even without any active hooks.
+    if (PVOID token = cookie.exchange(nullptr))
+        if (unregister_notification(token) != 0) cookie.store(token);
 }
 }  // namespace ffxp
 
@@ -5828,10 +5839,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
             (void)pq.stage.release();
             (void)inspect_fit.stage.release();
         }
+        if (!reserved) ffxp::uninstall();
         if (minhook_initialized && !reserved) {
             unhook_d3dcompile();
             if (vk_watch) nr::pe::vkdevice::uninstall();
-            ffxp::uninstall();
             MH_Uninitialize();
             minhook_initialized = false;
             vk_watch = false;
