@@ -1248,20 +1248,36 @@ bool colour_space_compatible(DXGI_COLOR_SPACE_TYPE space, DXGI_FORMAT format) {
     return true;
 }
 
-bool lookup_colour_space_locked(IDXGISwapChain* sc, HWND hwnd, DXGI_COLOR_SPACE_TYPE* out) {
+bool lookup_colour_space_locked(IDXGISwapChain* sc, HWND hwnd, DXGI_COLOR_SPACE_TYPE* out,
+                                bool* from_sc = nullptr, uint64_t* out_seq = nullptr) {
     const auto it = g_spaces.find(sc);
     if (it != g_spaces.end()) {
         *out = it->second.space;
+        if (from_sc) *from_sc = true;
+        if (out_seq) *out_seq = it->second.seq;
         return true;
     }
     if (hwnd) {
         const auto wit = g_window_spaces.find(hwnd);
         if (wit != g_window_spaces.end()) {
             *out = wit->second.space;
+            if (from_sc) *from_sc = false;
+            if (out_seq) *out_seq = wit->second.seq;
             return true;
         }
     }
     return false;
+}
+
+void evict_incompatible_locked(IDXGISwapChain* sc, HWND hwnd, DXGI_COLOR_SPACE_TYPE space, uint64_t seq, bool from_sc) {
+    if (!from_sc) return;
+    if (const auto it = g_spaces.find(sc); it != g_spaces.end() && it->second.seq == seq)
+        g_spaces.erase(it);
+    if (hwnd) {
+        if (const auto wit = g_window_spaces.find(hwnd);
+            wit != g_window_spaces.end() && wit->second.seq == seq && wit->second.space == space)
+            g_window_spaces.erase(wit);
+    }
 }
 
 // The swap chain's encoding: the colour space the game set if we saw it (and it matches the format), else DXGI's
@@ -1272,11 +1288,14 @@ Encoding encoding_of(IDXGISwapChain* sc, DXGI_FORMAT format, HWND hwnd = nullptr
     DXGI_COLOR_SPACE_TYPE space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     {
         std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        known = lookup_colour_space_locked(sc, hwnd, &space);
-    }
-    if (known && !colour_space_compatible(space, format)) {
-        known = false;
-        space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        bool from_sc = false;
+        uint64_t seq = 0;
+        known = lookup_colour_space_locked(sc, hwnd, &space, &from_sc, &seq);
+        if (known && !colour_space_compatible(space, format)) {
+            evict_incompatible_locked(sc, hwnd, space, seq, from_sc);
+            known = false;
+            space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        }
     }
     if (!known && format == DXGI_FORMAT_R16G16B16A16_FLOAT)
         space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
@@ -2371,13 +2390,14 @@ void install_now() {
             say(name + " could not be hooked");
             continue;
         }
-        if (bytes != here) say(name + " in " + path + " is already patched in this process (another hook); hooked over it");
-        if (MH_EnableHook(fn) != MH_OK) {
+        const MH_STATUS enabled = MH_EnableHook(fn);
+        if (enabled != MH_OK && enabled != MH_ERROR_ENABLED) {
             MH_RemoveHook(fn);
             *t->real[t->used] = nullptr;
             say(name + " could not be enabled");
             continue;
         }
+        if (bytes != here) say(name + " in " + path + " is already patched in this process (another hook); hooked over it");
         ++t->used;
         hooked.push_back(fn);
     }
@@ -2627,19 +2647,31 @@ void forget_colour_space(IDXGISwapChain* swap_chain, uint64_t before_epoch) {
 bool colour_space_of(IDXGISwapChain* swap_chain, int* space) {
     DXGI_COLOR_SPACE_TYPE found = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     bool hit = false;
+    bool from_sc = false;
+    uint64_t seq = 0;
+    bool any_window = false;
     {
         std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        hit = lookup_colour_space_locked(swap_chain, nullptr, &found);
+        hit = lookup_colour_space_locked(swap_chain, nullptr, &found, &from_sc, &seq);
+        any_window = !g_window_spaces.empty();
     }
-    DXGI_SWAP_CHAIN_DESC desc{};
-    const bool have_desc = swap_chain && SUCCEEDED(swap_chain->GetDesc(&desc));
-    if (!hit && have_desc && desc.OutputWindow) {
-        std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        hit = lookup_colour_space_locked(swap_chain, desc.OutputWindow, &found);
-    }
-    if (hit && (!have_desc || colour_space_compatible(found, desc.BufferDesc.Format))) {
-        *space = int(found);
-        return true;
+    if (hit || any_window) {
+        DXGI_SWAP_CHAIN_DESC desc{};
+        const bool have_desc = swap_chain && SUCCEEDED(swap_chain->GetDesc(&desc));
+        if (!hit && have_desc && desc.OutputWindow) {
+            std::lock_guard<std::mutex> lock(g_spaces_mutex);
+            hit = lookup_colour_space_locked(swap_chain, desc.OutputWindow, &found, &from_sc, &seq);
+        }
+        if (hit) {
+            if (!have_desc || colour_space_compatible(found, desc.BufferDesc.Format)) {
+                *space = int(found);
+                return true;
+            }
+            if (from_sc) {
+                std::lock_guard<std::mutex> lock(g_spaces_mutex);
+                evict_incompatible_locked(swap_chain, desc.OutputWindow, found, seq, true);
+            }
+        }
     }
     // NR_TEST_COLOUR_SPACE=<DXGI_COLOR_SPACE_TYPE> (tests): a swap chain the game set no colour space on is taken
     // as in that one (a test display whose surface refuses HDR colour spaces)

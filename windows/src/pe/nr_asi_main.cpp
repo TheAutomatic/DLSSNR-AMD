@@ -4852,7 +4852,15 @@ bool hook_slot(void* object, int slot, DetourKind kind) {
     }
     const MH_STATUS created = MH_CreateHook(fn, detour_of(kind, k), &g_detour_original[kind][k]);
     hooked[fn] = -1;
-    if (created == MH_ERROR_ALREADY_CREATED) {   // the system's Present, hooked by NR Control: the same place
+    if (created == MH_ERROR_ALREADY_CREATED) {   // hooked by NR Control already (e.g. SetColorSpace1): ensure live
+        if (kind == kDetourColourSpace) {
+            const MH_STATUS e = MH_EnableHook(fn);
+            if (e != MH_OK && e != MH_ERROR_ENABLED) {
+                log("[nr] Present layers: a DXGI function could not be enabled (slot %d, %s); %s",
+                    slot, MH_StatusToString(e), fail_tail);
+                return false;
+            }
+        }
         hooked[fn] = -2;
         return true;
     }
