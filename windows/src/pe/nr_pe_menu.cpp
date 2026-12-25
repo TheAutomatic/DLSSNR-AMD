@@ -1227,44 +1227,67 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
 struct Encoding { uint32_t mode; float scale; const char* name; };
 
+struct ColourSpaceRecord { DXGI_COLOR_SPACE_TYPE space; uint64_t seq; };
 std::mutex g_spaces_mutex;
-std::unordered_map<IDXGISwapChain*, DXGI_COLOR_SPACE_TYPE> g_spaces;   // what the game set (SetColorSpace1)
-// The last one set on any swap chain: the game's own swap chain (OptiScaler's wrapper, or frame generation's) passes
-// SetColorSpace1 to the one below, where it is seen - the menu drawn at the game's Present (draw_game) takes it
-int g_last_space = -1;
+uint64_t g_space_seq = 0;
+std::unordered_map<IDXGISwapChain*, ColourSpaceRecord> g_spaces;   // what the game set (SetColorSpace1)
+// Per-window fallback for wrapper swap chains whose SetColorSpace1 was only seen on the underlying chain.
+std::unordered_map<HWND, ColourSpaceRecord> g_window_spaces;
 
-// The swap chain's encoding: the colour space the game set if we saw it, else what its format and the display say
-// (a float swap chain is scRGB; a 10-bit one on an HDR display taken as HDR10).
-Encoding encoding_of(IDXGISwapChain* sc, DXGI_FORMAT format) {
+HWND swapchain_window(IDXGISwapChain* sc) {
+    if (!sc) return nullptr;
+    DXGI_SWAP_CHAIN_DESC d{};
+    return SUCCEEDED(sc->GetDesc(&d)) ? d.OutputWindow : nullptr;
+}
+
+bool colour_space_compatible(DXGI_COLOR_SPACE_TYPE space, DXGI_FORMAT format) {
+    if (space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+        return format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+        return format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    return true;
+}
+
+bool lookup_colour_space_locked(IDXGISwapChain* sc, HWND hwnd, DXGI_COLOR_SPACE_TYPE* out) {
+    const auto it = g_spaces.find(sc);
+    if (it != g_spaces.end()) {
+        *out = it->second.space;
+        return true;
+    }
+    if (hwnd) {
+        const auto wit = g_window_spaces.find(hwnd);
+        if (wit != g_window_spaces.end()) {
+            *out = wit->second.space;
+            return true;
+        }
+    }
+    return false;
+}
+
+// The swap chain's encoding: the colour space the game set if we saw it (and it matches the format), else DXGI's
+// default (a float swap chain is scRGB; R10G10B10A2_UNORM without SetColorSpace1 is SDR).
+Encoding encoding_of(IDXGISwapChain* sc, DXGI_FORMAT format, HWND hwnd = nullptr) {
     constexpr float kWhiteNits = 203.f;   // the menu's white in HDR (BT.2408's graphics white)
     bool known = false;
     DXGI_COLOR_SPACE_TYPE space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     {
         std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        const auto it = g_spaces.find(sc);
-        if (it != g_spaces.end()) { space = it->second; known = true; }
-        else if (g_last_space >= 0) { space = DXGI_COLOR_SPACE_TYPE(g_last_space); known = true; }
+        known = lookup_colour_space_locked(sc, hwnd, &space);
     }
-    if (!known) {
-        if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-            space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-        } else if (format == DXGI_FORMAT_R10G10B10A2_UNORM) {
-            IDXGIOutput* out = nullptr;
-            IDXGIOutput6* out6 = nullptr;
-            DXGI_OUTPUT_DESC1 d{};
-            if (SUCCEEDED(sc->GetContainingOutput(&out)) && out && SUCCEEDED(out->QueryInterface(IID_PPV_ARGS(&out6))) &&
-                out6 && SUCCEEDED(out6->GetDesc1(&d)) && d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-                space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-            release(out6);
-            release(out);
-        }
+    if (known && !colour_space_compatible(space, format)) {
+        known = false;
+        space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
-    if (space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) return {2, kWhiteNits / 80.f, "scRGB, white at 203 nits"};
-    if (space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return {3, kWhiteNits / 10000.f, "HDR10 (PQ), white at 203 nits"};
+    if (!known && format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+        space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    if (space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+        return {2, kWhiteNits / 80.f, known ? "scRGB, white at 203 nits" : "scRGB (FP16 default), white at 203 nits"};
+    if (space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+        return {3, kWhiteNits / 10000.f, "HDR10 (PQ), white at 203 nits"};
     switch (format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
             return {1, 1.f, "sRGB format"};
-        default: return {0, 1.f, "SDR"};
+        default: return {0, 1.f, known ? "SDR" : "SDR (default; no SetColorSpace1)"};
     }
 }
 
@@ -1456,7 +1479,7 @@ struct D3D11Overlay {
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
             // over the back buffer
             check(device->CreateRenderTargetView(back, nullptr, &rtv), "the back buffer's render target");
-            const Encoding enc = encoding_of(sc, desc.BufferDesc.Format);
+            const Encoding enc = encoding_of(sc, desc.BufferDesc.Format, desc.OutputWindow);
             const struct { uint32_t mode; float scale; uint32_t pad[2]; } push{enc.mode, enc.scale, {}};
             context->UpdateSubresource(constants, 0, nullptr, &push, 0, 0);
             context->OMSetRenderTargets(1, &rtv, nullptr);
@@ -1715,7 +1738,7 @@ struct D3D12Overlay {
         ImGui::SetCurrentContext(menu_ui.context);
         if (!menu_ui.input(w, h)) { trace("closed"); return; }
         if (!ensure_menu(w, h)) { trace("skipped: the menu image"); return; }
-        const Encoding enc = encoding_of(sc, desc.BufferDesc.Format);
+        const Encoding enc = encoding_of(sc, desc.BufferDesc.Format, desc.OutputWindow);
         ID3D12PipelineState* compose = pipeline(desc.BufferDesc.Format);
         if (!wait(done_at[frame])) { trace("skipped: the slot on the GPU"); return; }   // this slot's list is still on the GPU: no menu on this Present
         if (menu_ui.fonts_for(h)) {   // the old font texture may still be read by a frame on the GPU
@@ -2071,7 +2094,7 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
         sc->GetDesc(&desc);
         say(std::string("ready to draw over ") + (known ? "the game's own " : "a ") + api + " swap chain, " + std::to_string(desc.BufferDesc.Width) + "x" +
             std::to_string(desc.BufferDesc.Height) + ", DXGI format " + std::to_string(int(desc.BufferDesc.Format)) +
-            ": " + encoding_of(sc, desc.BufferDesc.Format).name);
+            ": " + encoding_of(sc, desc.BufferDesc.Format, desc.OutputWindow).name);
     };
     try {
         ID3D11Device* d11 = nullptr;
@@ -2137,7 +2160,7 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
         } else if (q12 && !menu_here) {
             if (const D3D12PresentHook hook = g_d3d12_hook.load()) {
                 DXGI_SWAP_CHAIN_DESC d{};
-                if (SUCCEEDED(sc->GetDesc(&d))) hook(sc, q12, int(encoding_of(sc, d.BufferDesc.Format).mode));
+                if (SUCCEEDED(sc->GetDesc(&d))) hook(sc, q12, int(encoding_of(sc, d.BufferDesc.Format, d.OutputWindow).mode));
             }
             if (const D3D12ShownHook shown = g_d3d12_shown.load()) shown(sc, q12);
             q12->Release();
@@ -2196,7 +2219,7 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
                 } } shown{sc, q12, !known};
                 if (const D3D12PresentHook hook = known ? nullptr : g_d3d12_hook.load()) {
                     DXGI_SWAP_CHAIN_DESC d{};
-                    if (SUCCEEDED(sc->GetDesc(&d))) hook(sc, q12, int(encoding_of(sc, d.BufferDesc.Format).mode));
+                    if (SUCCEEDED(sc->GetDesc(&d))) hook(sc, q12, int(encoding_of(sc, d.BufferDesc.Format, d.OutputWindow).mode));
                 }
                 g_api_name = "D3D12";
                 k.overlay->present(sc);
@@ -2257,11 +2280,7 @@ template <int N> HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain1* sc, UI
 }
 template <int N> HRESULT STDMETHODCALLTYPE colour_space_hook(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_TYPE space) {
     const HRESULT hr = g_colour_space[N](sc, space);
-    if (SUCCEEDED(hr)) {
-        std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        g_spaces[sc] = space;
-        g_last_space = int(space);
-    }
+    if (SUCCEEDED(hr)) nr::pe::menu::note_colour_space(sc, int(space));
     return hr;
 }
 
@@ -2341,12 +2360,18 @@ void install_now() {
         if (std::find(hooked.begin(), hooked.end(), fn) != hooked.end()) continue;   // the same class for both APIs
         char here[33] = {};
         for (int i = 0; i < 16; ++i) std::snprintf(here + 2 * i, 3, "%02x", static_cast<const unsigned char*>(fn)[i]);
-        if (bytes != here) say(name + " in " + path + " is already patched in this process (another hook); hooked over it");
-        if (MH_CreateHook(fn, t->detour[t->used], t->real[t->used]) != MH_OK) {
+        const MH_STATUS created = MH_CreateHook(fn, t->detour[t->used], t->real[t->used]);
+        if (created == MH_ERROR_ALREADY_CREATED && name == "SetColorSpace1") {
+            *t->real[t->used] = nullptr;
+            hooked.push_back(fn);
+            continue;
+        }
+        if (created != MH_OK) {
             *t->real[t->used] = nullptr;
             say(name + " could not be hooked");
             continue;
         }
+        if (bytes != here) say(name + " in " + path + " is already patched in this process (another hook); hooked over it");
         if (MH_EnableHook(fn) != MH_OK) {
             MH_RemoveHook(fn);
             *t->real[t->used] = nullptr;
@@ -2576,18 +2601,51 @@ void note_game_frame() {
 }
 void on_d3d11_present(D3D11PresentHook hook) { g_d3d11_hook.store(hook); }
 void on_execute(ExecuteObserver observer) { g_execute_observer.store(observer); }
-bool colour_space_of(IDXGISwapChain* swap_chain, int* space) {
+uint64_t colour_space_epoch() {
     std::lock_guard<std::mutex> lock(g_spaces_mutex);
-    const auto it = g_spaces.find(swap_chain);
-    if (it == g_spaces.end()) {
-        // NR_TEST_COLOUR_SPACE=<DXGI_COLOR_SPACE_TYPE> (tests): a swap chain the game set no colour space on is taken
-        // as in that one (a test display whose surface refuses HDR colour spaces)
-        static const int forced = [] { const char* e = std::getenv("NR_TEST_COLOUR_SPACE"); return e ? std::atoi(e) : -1; }();
-        if (forced < 0) return false;
-        *space = forced;
+    return g_space_seq;
+}
+void note_colour_space(IDXGISwapChain* swap_chain, int space) {
+    if (!swap_chain) return;
+    const HWND hwnd = swapchain_window(swap_chain);
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    const ColourSpaceRecord rec{DXGI_COLOR_SPACE_TYPE(space), ++g_space_seq};
+    g_spaces[swap_chain] = rec;
+    if (hwnd) g_window_spaces[hwnd] = rec;
+}
+void forget_colour_space(IDXGISwapChain* swap_chain, uint64_t before_epoch) {
+    if (!swap_chain) return;
+    const HWND hwnd = swapchain_window(swap_chain);
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    if (const auto it = g_spaces.find(swap_chain); it != g_spaces.end() && it->second.seq <= before_epoch)
+        g_spaces.erase(it);
+    if (hwnd) {
+        if (const auto wit = g_window_spaces.find(hwnd); wit != g_window_spaces.end() && wit->second.seq <= before_epoch)
+            g_window_spaces.erase(wit);
+    }
+}
+bool colour_space_of(IDXGISwapChain* swap_chain, int* space) {
+    DXGI_COLOR_SPACE_TYPE found = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    bool hit = false;
+    {
+        std::lock_guard<std::mutex> lock(g_spaces_mutex);
+        hit = lookup_colour_space_locked(swap_chain, nullptr, &found);
+    }
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const bool have_desc = swap_chain && SUCCEEDED(swap_chain->GetDesc(&desc));
+    if (!hit && have_desc && desc.OutputWindow) {
+        std::lock_guard<std::mutex> lock(g_spaces_mutex);
+        hit = lookup_colour_space_locked(swap_chain, desc.OutputWindow, &found);
+    }
+    if (hit && (!have_desc || colour_space_compatible(found, desc.BufferDesc.Format))) {
+        *space = int(found);
         return true;
     }
-    *space = int(it->second);
+    // NR_TEST_COLOUR_SPACE=<DXGI_COLOR_SPACE_TYPE> (tests): a swap chain the game set no colour space on is taken
+    // as in that one (a test display whose surface refuses HDR colour spaces)
+    static const int forced = [] { const char* e = std::getenv("NR_TEST_COLOUR_SPACE"); return e ? std::atoi(e) : -1; }();
+    if (forced < 0) return false;
+    *space = forced;
     return true;
 }
 

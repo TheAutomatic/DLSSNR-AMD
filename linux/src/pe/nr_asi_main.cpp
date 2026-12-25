@@ -3686,8 +3686,8 @@ bool d11_present_due();
 std::atomic<ULONGLONG> g_d11_top_ms{0};   // the game's own D3D11 swap chain served the layers then
 thread_local int t_creating = 0;
 
-enum DetourKind { kDetourPresent, kDetourPresent1, kDetourCreate, kDetourCreateHwnd, kDetourCreateCore, kDetourCreateComp,
-                  kDetourKinds };
+enum DetourKind { kDetourPresent, kDetourPresent1, kDetourColourSpace, kDetourCreate, kDetourCreateHwnd, kDetourCreateCore,
+                  kDetourCreateComp, kDetourKinds };
 constexpr int kDetoursPerKind = 8;   // functions of one kind: one per class of swap chain / factory the game makes
 void* g_detour_original[kDetourKinds][kDetoursPerKind] = {};   // never cleared: a hook is never removed
 int g_detours_used[kDetourKinds] = {};                         // g_sc_lock
@@ -3945,6 +3945,7 @@ void game_present_before(IDXGISwapChain* sc) {
 }
 
 void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc);
+void watch_colour_space(IDXGISwapChain* sc);
 
 // A frame-generation library: its own thread presents the game's frames and the generated ones to the swap chain under
 // its proxy. Present calls made from inside one are frame generation's, not the game's.
@@ -4337,14 +4338,26 @@ struct ScDetours {
         if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
         return hr;
     }
+    static HRESULT STDMETHODCALLTYPE colour_space(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_TYPE space) {
+        using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, DXGI_COLOR_SPACE_TYPE);
+        const HRESULT hr = original<Fn>(kDetourColourSpace)(sc, space);
+        if (SUCCEEDED(hr)) nr::pe::menu::note_colour_space(sc, int(space));
+        return hr;
+    }
     static HRESULT STDMETHODCALLTYPE create(IDXGIFactory* f, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
                                             IDXGISwapChain** out) {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+        const uint64_t space_epoch = nr::pe::menu::colour_space_epoch();
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreate)(f, device, desc, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
-        if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
+        if (SUCCEEDED(hr) && out && *out) {
+            note_queue(device, *out);
+            pace::latency_forget(*out);
+            nr::pe::menu::forget_colour_space(*out, space_epoch);
+            watch_colour_space(*out);
+        }
+        if (SUCCEEDED(hr) && out && *out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_hwnd(IDXGIFactory2* f, IUnknown* device, HWND hwnd,
@@ -4352,11 +4365,17 @@ struct ScDetours {
                                                  IDXGIOutput* output, IDXGISwapChain1** out) {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
                                                const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+        const uint64_t space_epoch = nr::pe::menu::colour_space_epoch();
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateHwnd)(f, device, hwnd, desc, fs, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
-        if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
+        if (SUCCEEDED(hr) && out && *out) {
+            note_queue(device, *out);
+            pace::latency_forget(*out);
+            nr::pe::menu::forget_colour_space(*out, space_epoch);
+            watch_colour_space(*out);
+        }
+        if (SUCCEEDED(hr) && out && *out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_core(IDXGIFactory2* f, IUnknown* device, IUnknown* window,
@@ -4364,28 +4383,41 @@ struct ScDetours {
                                                  IDXGISwapChain1** out) {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*,
                                                IDXGIOutput*, IDXGISwapChain1**);
+        const uint64_t space_epoch = nr::pe::menu::colour_space_epoch();
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateCore)(f, device, window, desc, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
-        if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
+        if (SUCCEEDED(hr) && out && *out) {
+            note_queue(device, *out);
+            pace::latency_forget(*out);
+            nr::pe::menu::forget_colour_space(*out, space_epoch);
+            watch_colour_space(*out);
+        }
+        if (SUCCEEDED(hr) && out && *out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_comp(IDXGIFactory2* f, IUnknown* device, const DXGI_SWAP_CHAIN_DESC1* desc,
                                                  IDXGIOutput* output, IDXGISwapChain1** out) {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*,
                                                IDXGISwapChain1**);
+        const uint64_t space_epoch = nr::pe::menu::colour_space_epoch();
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateComp)(f, device, desc, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
-        if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
+        if (SUCCEEDED(hr) && out && *out) {
+            note_queue(device, *out);
+            pace::latency_forget(*out);
+            nr::pe::menu::forget_colour_space(*out, space_epoch);
+            watch_colour_space(*out);
+        }
+        if (SUCCEEDED(hr) && out && *out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
     static void* of(DetourKind kind) {
         switch (kind) {
             case kDetourPresent: return reinterpret_cast<void*>(&present);
             case kDetourPresent1: return reinterpret_cast<void*>(&present1);
+            case kDetourColourSpace: return reinterpret_cast<void*>(&colour_space);
             case kDetourCreate: return reinterpret_cast<void*>(&create);
             case kDetourCreateHwnd: return reinterpret_cast<void*>(&create_hwnd);
             case kDetourCreateCore: return reinterpret_cast<void*>(&create_core);
@@ -4469,12 +4501,14 @@ bool hook_slot(void* object, int slot, DetourKind kind) {
     HMODULE owner = nullptr;
     std::wstring name;
     const bool in_place = system_function(fn, &owner, &name);
+    const char* const fail_tail = kind == kDetourColourSpace ? "colour space tracking relies on the DXGI probe"
+                                                             : "they run under OptiScaler's Present";
     if (const auto it = hooked.find(fn); it != hooked.end()) {
         if (in_place || it->second < 0) return it->second != -1;
         // the same function in another table (another class's, or an object's own copy): this slot to its detour too
         if (write_slot(entry, detour_of(kind, it->second))) return true;
-        log("[nr] Present layers: a DXGI function could not be hooked (slot %d, its vtable not writable); they run under "
-            "OptiScaler's Present", slot);
+        log("[nr] Present layers: a DXGI function could not be hooked (slot %d, its vtable not writable); %s",
+            slot, fail_tail);
         return false;
     }
     if (kind == kDetourPresent || kind == kDetourPresent1) {
@@ -4504,8 +4538,8 @@ bool hook_slot(void* object, int slot, DetourKind kind) {
         if (!write_slot(entry, detour_of(kind, k))) {
             g_detour_original[kind][k] = nullptr;
             hooked[fn] = -1;
-            log("[nr] Present layers: a DXGI function could not be hooked (slot %d, its vtable not writable); they run "
-                "under OptiScaler's Present", slot);
+            log("[nr] Present layers: a DXGI function could not be hooked (slot %d, its vtable not writable); %s",
+                slot, fail_tail);
             return false;
         }
         ++g_detours_used[kind];
@@ -4519,19 +4553,28 @@ bool hook_slot(void* object, int slot, DetourKind kind) {
         return true;
     }
     if (created != MH_OK) {
-        log("[nr] Present layers: a DXGI function could not be hooked (slot %d, %s); they run under OptiScaler's Present",
-            slot, MH_StatusToString(created));
+        log("[nr] Present layers: a DXGI function could not be hooked (slot %d, %s); %s",
+            slot, MH_StatusToString(created), fail_tail);
         return false;
     }
     ++g_detours_used[kind];   // this instance's original is set (MinHook wrote it) and stays this function's
     if (const MH_STATUS e = MH_EnableHook(fn); e != MH_OK) {
         MH_RemoveHook(fn);
-        log("[nr] Present layers: a DXGI function could not be hooked (slot %d, %s); they run under OptiScaler's Present",
-            slot, MH_StatusToString(e));
+        log("[nr] Present layers: a DXGI function could not be hooked (slot %d, %s); %s",
+            slot, MH_StatusToString(e), fail_tail);
         return false;
     }
     hooked[fn] = k;
     return true;
+}
+
+void watch_colour_space(IDXGISwapChain* sc) {
+    if (!sc) return;
+    IDXGISwapChain3* sc3 = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
+        hook_slot(sc3, 38, kDetourColourSpace);
+        sc3->Release();
+    }
 }
 
 // NR Control, drawn by this module over the game's swap chain (nr_pe_menu.hpp), once: from the game's first swap chain
@@ -4733,8 +4776,12 @@ HRESULT WINAPI hk_create_factory2(UINT flags, REFIID riid, void** out) {
 }
 
 // From InitializeASI: the factory creation of the dxgi.dll the game loads (OptiScaler itself when it is dxgi.dll).
-void hook_game_dxgi() {
-    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+void hook_game_dxgi(HMODULE preferred = nullptr) {
+    static std::mutex lock;
+    static bool hooked_once = false;
+    std::lock_guard<std::mutex> guard(lock);
+    if (hooked_once) return;
+    HMODULE dxgi = preferred ? preferred : GetModuleHandleW(L"dxgi.dll");
     if (!dxgi) {
         log("[nr] Present layers: no dxgi.dll loaded with OptiScaler; they run under OptiScaler's Present (after its "
             "frame generation)");
@@ -4749,6 +4796,7 @@ void hook_game_dxgi() {
         void* fn = reinterpret_cast<void*>(GetProcAddress(dxgi, name));
         if (fn && MH_CreateHook(fn, hk.first, hk.second) == MH_OK && MH_EnableHook(fn) == MH_OK) ++hooked;
     }
+    if (hooked > 0) hooked_once = true;
     log("[nr] Present layers: %d of 3 DXGI factory entry points hooked in the game's dxgi.dll", hooked);
 }
 
@@ -4842,6 +4890,7 @@ bool adopt_fg_proxy(void* context, IUnknown* proxy, ID3D12CommandQueue* queue, c
         d->Release();
     }
     bool hooked = hook_slot(sc, 8, kDetourPresent);
+    watch_colour_space(sc);
     IDXGISwapChain1* sc1 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
         hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
@@ -4932,6 +4981,7 @@ void xe_proxy(void* context,IUnknown* object) {
     if(!object || FAILED(object->QueryInterface(IID_PPV_ARGS(&sc))))return;
     IDXGISwapChain1* sc1=nullptr;sc->QueryInterface(IID_PPV_ARGS(&sc1));
     bool hooked=hook_slot(sc,8,kDetourPresent);
+    watch_colour_space(sc);
     if(sc1)hooked=hook_slot(sc1,22,kDetourPresent1) && hooked;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
@@ -5221,6 +5271,10 @@ VOID NTAPI fg_library_loaded(ULONG reason, const LdrLoaded* data, PVOID) {
     const std::wstring loaded_name(data->base_name->buffer,data->base_name->length/sizeof(wchar_t));
     if (reason==1 && _wcsicmp(loaded_name.c_str(),L"d3d12.dll")==0)
         nr::asi::hudcap::d3d12_module(static_cast<HMODULE>(data->base));
+    if (reason == 1 && _wcsicmp(loaded_name.c_str(), L"dxgi.dll") == 0) {
+        hook_game_dxgi(static_cast<HMODULE>(data->base));
+        return;
+    }
     if (!fg_library_name(std::wstring(data->base_name->buffer, data->base_name->length / sizeof(wchar_t)))) return;
     const auto lo = reinterpret_cast<uintptr_t>(data->base);
     if (reason == 2) { fg_range_set(lo, 0); return; }   // LDR_DLL_NOTIFICATION_REASON_UNLOADED
