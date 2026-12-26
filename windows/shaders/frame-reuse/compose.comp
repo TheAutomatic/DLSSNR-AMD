@@ -218,14 +218,15 @@ bool reconstruct_head(uint bank,vec2 p,vec2 q,out vec3 e,out Tail t) {
     if(pc.side!=0u && (pc.rebuild_flags&kContextWeight)!=0u)match_err=context_weight(bank,p,q);   // (MatchOut: the weight)
     direct=(1.0-uncovered_w)*(1.0-smoothstep(.01,.04,err));
     dbg.x=direct;dbg.y=uncovered_w;
-    halo_w*=near_edge(p);
+    float ne=near_edge(p);
+    halo_w*=ne;
     dbg.y=uncovered_w*(1.0-halo_w);   // the fill leaves what the halo fit took
     e=moved;
     if(direct==1.0)return true;
     // a deep edit on the pixel's own surface (source not nearer, no occluder edge close by): the moved edit, ratio-scaled,
     // in place of the donors (mixed in by the tail)
     float deep=smoothstep(kDeepLo,kDeepHi,-dot(edit(bank,q),vec3(.2126,.7152,.0722)));
-    t=Tail(q,zc,halo_e,halo_w,moved,deep*(1.0-uncovered_w)*(1.0-near_edge(p)),direct);
+    t=Tail(q,zc,halo_e,halo_w,moved,deep*(1.0-uncovered_w)*(1.0-ne),direct);
     return false;
 }
 struct Donors {vec3 total;float mass,top,absolute;};
@@ -281,7 +282,6 @@ vec3 reconstruct_tail(uint bank,vec2 p,Tail t) {
             float w=exp(logit-top);total+=w*edit(bank,v);mass+=w;
         }
     }
-    dbg.z=clamp(absolute/.05,0.0,1.0);
     rebuilt=mix(mass>0?total/mass:edit(bank,q),local_e,wl);
     }
     dbg.z=wl;
@@ -323,7 +323,6 @@ vec3 reconstruct_tail8(uint bank,vec2 p,Tail t,uint part) {
     }
     float top=subgroupClusteredMax(d.top,8u),share=exp(d.top-top);   // a lane without donors: share 0
     vec3 total=subgroupClusteredAdd(d.total*share,8u);float mass=subgroupClusteredAdd(d.mass*share,8u);
-    dbg.z=clamp(subgroupClusteredAdd(d.absolute,8u)/.05,0.0,1.0);
     rebuilt=mix(mass>0?total/mass:edit(bank,q),local_e,wl);
     }
     dbg.z=wl;
@@ -352,7 +351,6 @@ vec3 reconstruct_tail4(uint bank,vec2 p,Tail t,uint part) {
     }
     float top=subgroupClusteredMax(d.top,4u),share=exp(d.top-top);   // a lane without donors: share 0
     vec3 total=subgroupClusteredAdd(d.total*share,4u);float mass=subgroupClusteredAdd(d.mass*share,4u);
-    dbg.z=clamp(subgroupClusteredAdd(d.absolute,4u)/.05,0.0,1.0);
     rebuilt=mix(mass>0?total/mass:edit(bank,q),local_e,wl);
     }
     dbg.z=wl;
@@ -492,9 +490,11 @@ void main() {
         vec2 a=pc.valid!=0u?chain(vec2(q),pc.age):vec2(q);
         pool[2u*k]=a.x;pool[2u*k+1u]=a.y;
         vec3 c=fetch_clamp(Current,q).rgb;
-        vec2 mm=vec2(abs(luma(c-anchor(pc.bank,vec2(q)))),abs(luma(c-anchor(pc.bank,a))));
+        vec3 a0=anchor(pc.bank,vec2(q));
+        vec3 diff0=c-a0;
+        vec2 mm=vec2(abs(luma(diff0)),abs(luma(c-anchor(pc.bank,a))));
         pool[kMismatch+2u*k]=mm.x;pool[kMismatch+2u*k+1u]=mm.y;
-        vec3 d0=abs(c-anchor(pc.bank,vec2(q)));
+        vec3 d0=abs(diff0);
         pool[kFixed+k]=max(d0.r,max(d0.g,d0.b));
     }
     barrier();

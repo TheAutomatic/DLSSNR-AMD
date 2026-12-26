@@ -98,7 +98,8 @@ void main() {
     }
     imageStore(HistCur,ip,vec4(filtered,z));
 #ifdef FLOAT_OUTPUT
-    imageStore(Output,ip,vec4(texelFetch(Nr,ip,0).rgb+(filtered-E)/CODES,texelFetch(Nr,ip,0).a));
+    vec4 nr=texelFetch(Nr,ip,0);
+    imageStore(Output,ip,vec4(nr.rgb+(filtered-E)/CODES,nr.a));
 #else
     imageStore(Output,ip,vec4(roundEven(clamp(I+filtered,0,CODES))/CODES,texelFetch(Nr,ip,0).a));
 #endif

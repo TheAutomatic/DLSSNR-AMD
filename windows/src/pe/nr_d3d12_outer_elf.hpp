@@ -435,6 +435,41 @@ public:
 
     bool indirect_srd() const { return srd_data_ != 0 && srd_data_ != srd_cpu_; }
 
+    bool read_srv_srd(ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t out_srd[8],
+                      uint32_t most_detailed_mip = 0, uint32_t mip_levels = 1) const {
+        if (!device_ || !res || !out_srd || fmt == DXGI_FORMAT_UNKNOWN || !srd_cpu_ || !srd_data_) return false;
+        const D3D12_RESOURCE_DESC rd = res->GetDesc();
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.SampleDesc.Count != 1 ||
+            (rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)
+            return false;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = fmt;
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Texture2D.MostDetailedMip = most_detailed_mip;
+        d.Texture2D.MipLevels = mip_levels;
+        std::lock_guard<std::mutex> lock(srd_mutex_);
+        device_->CreateShaderResourceView(res, &d, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(srd_cpu_)});
+        std::memcpy(out_srd, reinterpret_cast<const void*>(srd_data_), 32u);
+        return true;
+    }
+
+    bool read_uav_srd(ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t out_srd[8], uint32_t mip_slice = 0) const {
+        if (!device_ || !res || !out_srd || fmt == DXGI_FORMAT_UNKNOWN || !srd_cpu_ || !srd_data_) return false;
+        const D3D12_RESOURCE_DESC rd = res->GetDesc();
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.SampleDesc.Count != 1 ||
+            (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)
+            return false;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+        d.Format = fmt;
+        d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        d.Texture2D.MipSlice = mip_slice;
+        std::lock_guard<std::mutex> lock(srd_mutex_);
+        device_->CreateUnorderedAccessView(res, nullptr, &d, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(srd_cpu_)});
+        std::memcpy(out_srd, reinterpret_cast<const void*>(srd_data_), 32u);
+        return true;
+    }
+
     void set_callbacks(CompletedFn completed, RetireFn retire) {
         completed_ = std::move(completed);
         retire_ = std::move(retire);
@@ -727,7 +762,7 @@ private:
     ID3D12DescriptorHeap* srd_heap_ = nullptr;
     uintptr_t srd_cpu_ = 0;
     uintptr_t srd_data_ = 0;
-    std::mutex srd_mutex_;
+    mutable std::mutex srd_mutex_;
     uint32_t slots_per_block_ = 512;
     uint32_t max_blocks_ = 64;
     size_t peak_blocks_ = 0;

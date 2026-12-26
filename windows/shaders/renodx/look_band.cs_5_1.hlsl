@@ -55,28 +55,86 @@ float4 BoxMoments(int2 pixel, bool horizontal, uint box_radius) {
   return sum / float(hi - lo + 1);
 }
 
-float2 Dilate(int2 pixel, bool horizontal, uint dilate_radius) {
+float4 BoxMomentsPair(int2 pixel, bool horizontal, uint r_narrow, uint r_wide, bool read_zw_for_wide) {
   const int2 last = int2(Size) - 1;
-  const int radius = int(dilate_radius);
-  const float k = kHaloPenalty / float(radius * radius);
+  const int rn = int(r_narrow);
+  const int rw = int(r_wide);
   const int centre = horizontal ? pixel.x : pixel.y;
-  const int lo = max(centre - 2 * radius, 0);
-  const int hi = min(centre + 2 * radius, horizontal ? last.x : last.y);
-  float2 peak = -1e30;
+  const int axis_last = horizontal ? last.x : last.y;
+  const int lo_n = max(centre - rn, 0);
+  const int hi_n = min(centre + rn, axis_last);
+  const int lo_w = max(centre - rw, 0);
+  const int hi_w = min(centre + rw, axis_last);
+  const int lo = min(lo_n, lo_w);
+  const int hi = max(hi_n, hi_w);
+  float2 sum_n = 0.0;
+  float2 sum_w = 0.0;
   int i = lo;
   for (; i + 7 <= hi; i += 8) {
     [unroll] for (int j = 0; j < 8; ++j) {
-      const float d = float((i + j) - centre);
-      peak = max(peak, (horizontal ? BandMaxA[int2((i + j), pixel.y)] : BandMaxB[int2(pixel.x, (i + j))])
-                           - k * d * d);
+      const int idx = i + j;
+      if (horizontal) {
+        const float2 v = BandA[int2(idx, pixel.y)].xy;
+        if (idx >= lo_n && idx <= hi_n) sum_n += v;
+        if (idx >= lo_w && idx <= hi_w) sum_w += v;
+      } else {
+        const float4 v = BandB[int2(pixel.x, idx)];
+        if (idx >= lo_n && idx <= hi_n) sum_n += v.xy;
+        if (idx >= lo_w && idx <= hi_w) sum_w += read_zw_for_wide ? v.zw : v.xy;
+      }
     }
   }
   for (; i <= hi; ++i) {
-    const float d = float(i - centre);
-    peak = max(peak, (horizontal ? BandMaxA[int2(i, pixel.y)] : BandMaxB[int2(pixel.x, i)])
-                         - k * d * d);
+    if (horizontal) {
+      const float2 v = BandA[int2(i, pixel.y)].xy;
+      if (i >= lo_n && i <= hi_n) sum_n += v;
+      if (i >= lo_w && i <= hi_w) sum_w += v;
+    } else {
+      const float4 v = BandB[int2(pixel.x, i)];
+      if (i >= lo_n && i <= hi_n) sum_n += v.xy;
+      if (i >= lo_w && i <= hi_w) sum_w += read_zw_for_wide ? v.zw : v.xy;
+    }
   }
-  return peak;
+  const float2 avg_n = sum_n / float(hi_n - lo_n + 1);
+  const float2 avg_w = sum_w / float(hi_w - lo_w + 1);
+  return read_zw_for_wide ? float4(avg_w, avg_n) : float4(avg_n, avg_w);
+}
+
+float2 DilatePair(int2 pixel, bool horizontal, uint r_max, uint r_min) {
+  const int2 last = int2(Size) - 1;
+  const int rm = int(r_max);
+  const int rn = int(r_min);
+  const float km = kHaloPenalty / float(rm * rm);
+  const float kn = kHaloPenalty / float(rn * rn);
+  const int centre = horizontal ? pixel.x : pixel.y;
+  const int axis_last = horizontal ? last.x : last.y;
+  const int lo_m = max(centre - 2 * rm, 0);
+  const int hi_m = min(centre + 2 * rm, axis_last);
+  const int lo_n = max(centre - 2 * rn, 0);
+  const int hi_n = min(centre + 2 * rn, axis_last);
+  const int lo = min(lo_m, lo_n);
+  const int hi = max(hi_m, hi_n);
+  float peak_m = -1e30;
+  float peak_n = -1e30;
+  int i = lo;
+  for (; i + 7 <= hi; i += 8) {
+    [unroll] for (int j = 0; j < 8; ++j) {
+      const int idx = i + j;
+      const float2 v = horizontal ? BandMaxA[int2(idx, pixel.y)] : BandMaxB[int2(pixel.x, idx)];
+      const float d = float(idx - centre);
+      const float d2 = d * d;
+      if (idx >= lo_m && idx <= hi_m) peak_m = max(peak_m, v.x - km * d2);
+      if (idx >= lo_n && idx <= hi_n) peak_n = max(peak_n, v.y - kn * d2);
+    }
+  }
+  for (; i <= hi; ++i) {
+    const float2 v = horizontal ? BandMaxA[int2(i, pixel.y)] : BandMaxB[int2(pixel.x, i)];
+    const float d = float(i - centre);
+    const float d2 = d * d;
+    if (i >= lo_m && i <= hi_m) peak_m = max(peak_m, v.x - km * d2);
+    if (i >= lo_n && i <= hi_n) peak_n = max(peak_n, v.y - kn * d2);
+  }
+  return float2(peak_m, peak_n);
 }
 
 [numthreads(8, 8, 1)]
@@ -103,23 +161,17 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     BandMaxA[pixel] = float2(peak, -trough);
   } else if (Mode == 1u) {
     BandB[pixel] = BoxMoments(pixel, true, Radius);
-    const float2 dilated = Dilate(pixel, true, Radius);
-    const float2 dilated_min = Dilate(pixel, true, MinRadius);
-    BandMaxB[pixel] = float2(dilated.x, dilated_min.y);
+    BandMaxB[pixel] = DilatePair(pixel, true, Radius, MinRadius);
   } else if (Mode == 2u) {
     const float4 m = BoxMoments(pixel, false, Radius);
     const float variance = max(m.z - m.x * m.x, 0.0);
     const float covariance = m.w - m.x * m.y;
     const float slope = covariance / (variance + GfEps);
     BandA[pixel] = float4(slope, m.y - slope * m.x, 0.0, 0.0);
-    const float2 dilated = Dilate(pixel, false, Radius);
-    const float2 dilated_min = Dilate(pixel, false, MinRadius);
-    BandMaxA[pixel] = float2(dilated.x, dilated_min.y);
+    BandMaxA[pixel] = DilatePair(pixel, false, Radius, MinRadius);
   } else if (Mode == 3u) {
-    BandB[pixel] = float4(BoxMoments(pixel, true, Radius).xy,
-                          BoxMoments(pixel, true, MidRadius).xy);
+    BandB[pixel] = BoxMomentsPair(pixel, true, Radius, MidRadius, false);
   } else {
-    BandA[pixel] = float4(BoxMoments(pixel, false, MidRadius).zw,
-                          BoxMoments(pixel, false, Radius).xy);
+    BandA[pixel] = BoxMomentsPair(pixel, false, Radius, MidRadius, true);
   }
 }

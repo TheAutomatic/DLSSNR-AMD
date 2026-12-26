@@ -73,12 +73,18 @@ void main() {
         if (s_coarse != 0u) imageAtomicAdd(u1, ivec2(1, 0), s_coarse);
     }
 #elif defined(HUD_COMPOSE)
+    if (gl_LocalInvocationIndex == 0u) {
+        s_hud = (cb.HudMode == 2u || cb.HudMode == 5u) ? imageLoad(u1, ivec2(0, 0)).x : 0u;
+        s_coarse = (cb.HudMode == 2u && s_hud > cb.HudLimit && cb.Residual != 0u && cb.Residual != 2u)
+            ? imageLoad(u1, ivec2(1, 0)).x : 0u;
+    }
+    barrier();
     if (!inside) return;
     // HudMode 5 (the chain capture's pick, before the layers): u0 = the copy t1 where its HUD count against the frame t0
     // (u1.x, HUD_COUNT HudMode 2) is within HudLimit, else the frame - the layers never run on a copy that is not the
     // frame without its HUD
     if (cb.HudMode == 5u) {
-        imageStore(u0, p, imageLoad(u1, ivec2(0, 0)).x > cb.HudLimit ? texelFetch(t0, p, 0) : texelFetch(t1, p, 0));
+        imageStore(u0, p, s_hud > cb.HudLimit ? texelFetch(t0, p, 0) : texelFetch(t1, p, 0));
         return;
     }
     const vec4 back = texelFetch(t0, p, 0);
@@ -86,17 +92,21 @@ void main() {
     const vec4 enhanced = texelFetch(t2, p, 0);
     vec4 result;
     if (cb.HudMode == 2u) {
-        const bool hud = differs(back.rgb, hudless.rgb, cb.Epsilon);
-        const bool coarse = differs(back.rgb, hudless.rgb, kGrainTolerance);
-        if (imageLoad(u1, ivec2(0, 0)).x > cb.HudLimit) {
+        bool hud = false;
+        if (s_hud > cb.HudLimit) {
             if (cb.Residual == 2u)
                 result = vec4(enhanced.rgb, back.a);
-            else if (cb.Residual != 0u && imageLoad(u1, ivec2(1, 0)).x <= cb.HudLimit)
-                result = coarse ? back : vec4(back.rgb + (enhanced.rgb - hudless.rgb), back.a);
+            else if (cb.Residual != 0u && s_coarse <= cb.HudLimit)
+                result = differs(back.rgb, hudless.rgb, kGrainTolerance) ? back : vec4(back.rgb + (enhanced.rgb - hudless.rgb), back.a);
             else
                 result = back;
         } else {
+            hud = differs(back.rgb, hudless.rgb, cb.Epsilon);
             result = hud ? back : vec4(enhanced.rgb, back.a);
+        }
+        if (cb.ShowMask != 0u) {
+            if (s_hud > cb.HudLimit) hud = differs(back.rgb, hudless.rgb, cb.Epsilon);
+            result = hud ? vec4(1.0) : vec4(vec3(0.0), 1.0);
         }
     } else {
         const vec4 ui = texelFetch(t3, p, 0);
@@ -104,8 +114,6 @@ void main() {
         result = alpha >= 1.0 ? back : vec4(back.rgb + (1.0 - alpha) * (enhanced.rgb - hudless.rgb), back.a);
         if (cb.ShowMask != 0u) result = vec4(vec3(alpha), 1.0);
     }
-    if (cb.ShowMask != 0u && cb.HudMode == 2u)
-        result = differs(back.rgb, hudless.rgb, cb.Epsilon) ? vec4(1.0) : vec4(vec3(0.0), 1.0);
     imageStore(u0, p, result);
 #endif
 }
