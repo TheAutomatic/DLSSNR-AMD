@@ -101,7 +101,7 @@ template <class T> void release(T*& p) {
 
 nr::control::Shared* shared() { return nr::pe::control::page(); }
 
-std::filesystem::path game_dir() { return std::filesystem::path(nr::pe::module_folder()); }
+std::filesystem::path game_dir() { return nr::u8::path(nr::pe::module_folder()); }
 // The menus' language files (nr_lang.hpp)
 std::string lang_folder() { return std::string(nr::pe::module_folder()) + "\\dlssnr-amd\\lang"; }
 

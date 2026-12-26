@@ -4810,8 +4810,12 @@ HRESULT WINAPI hk_create_factory2(UINT flags, REFIID riid, void** out) {
 }
 
 // From InitializeASI: the factory creation of the dxgi.dll the game loads (OptiScaler itself when it is dxgi.dll).
-void hook_game_dxgi() {
-    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+void hook_game_dxgi(HMODULE preferred = nullptr) {
+    static std::mutex lock;
+    static bool hooked_once = false;
+    std::lock_guard<std::mutex> guard(lock);
+    if (hooked_once) return;
+    HMODULE dxgi = preferred ? preferred : GetModuleHandleW(L"dxgi.dll");
     if (!dxgi) {
         log("[nr] Present layers: no dxgi.dll loaded with OptiScaler; they run under OptiScaler's Present (after its "
             "frame generation)");
@@ -4826,6 +4830,7 @@ void hook_game_dxgi() {
         void* fn = reinterpret_cast<void*>(GetProcAddress(dxgi, name));
         if (fn && MH_CreateHook(fn, hk.first, hk.second) == MH_OK && MH_EnableHook(fn) == MH_OK) ++hooked;
     }
+    if (hooked > 0) hooked_once = true;
     log("[nr] Present layers: %d of 3 DXGI factory entry points hooked in the game's dxgi.dll", hooked);
 }
 
@@ -5300,6 +5305,10 @@ VOID NTAPI fg_library_loaded(ULONG reason, const LdrLoaded* data, PVOID) {
     const std::wstring loaded_name(data->base_name->buffer,data->base_name->length/sizeof(wchar_t));
     if (reason==1 && _wcsicmp(loaded_name.c_str(),L"d3d12.dll")==0)
         nr::asi::hudcap::d3d12_module(static_cast<HMODULE>(data->base));
+    if (reason == 1 && _wcsicmp(loaded_name.c_str(), L"dxgi.dll") == 0) {
+        hook_game_dxgi(static_cast<HMODULE>(data->base));
+        return;
+    }
     if (!fg_library_name(std::wstring(data->base_name->buffer, data->base_name->length / sizeof(wchar_t)))) return;
     const auto lo = reinterpret_cast<uintptr_t>(data->base);
     if (reason == 2) { fg_range_set(lo, 0); return; }   // LDR_DLL_NOTIFICATION_REASON_UNLOADED
