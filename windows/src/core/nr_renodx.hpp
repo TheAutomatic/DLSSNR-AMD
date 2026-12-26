@@ -144,6 +144,7 @@ struct Settings {
                                         // DLL's; off: seed 0 every frame (Controls::seed_fixed)
     bool pre_history = true;            // NRPreHistory (ours): the network's pre block reads its history (Controls::pre_history)
     float post_history = 1.0f;          // NRPostHistory (ours) 0..1: the post block's history blend (Controls::history_strength)
+    uint32_t history_antighost = 0;     // NRHistoryAntiGhost (ours): 0 off (upstream), 1 Delta+BasePrev+Depth
     uint32_t debug_view = 0;            // not a key: NR Control's [Inspect] DebugView for the layer it chose
                                         // (renodx_debug.comp: 1 the network's input, 2 its answer, 3 its change x20)
     // NRSkinIndependent: with the Character mask on, Structure is sent at most 1 and a "stock" Skin as 1, so a

@@ -67,6 +67,7 @@ struct D3d12NetControls {
     uint32_t reversible = 0;       // reversible_of(Controls): part of the input domain a history was made under
     float history_strength = -1.0f;   // Controls::history_strength (< 0: the session's, 1)
     bool pre_history = true;   // Controls::pre_history (a layer's Pre history; Post history is history_strength)
+    uint32_t history_antighost = 0; // Controls::history_antighost (0 off, 1 Delta+BasePrev+Depth)
     bool noise_every_frame = false;
     bool seed_fixed = false;       // Controls::seed_fixed, including temporal frames
     bool no_grade = false;         // this call without the Style grade (Passes (fast) Interleaved's plain pass)

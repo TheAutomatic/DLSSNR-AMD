@@ -2116,7 +2116,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 if (!exposure_1x1.res) { record_ok_ = false; return 0; }
             }
         }
-        const bool net_wants_depth_pre = have_motion && f.depth && !f.motion_without_depth;
+        const bool net_wants_depth_pre = have_motion && f.depth && (!f.motion_without_depth || (s.history_antighost != 0u && !il_on));
         const uint64_t depth_bytes_need = uint64_t(lin_pitch(NW, 16)) * NH * 16;
         if (net_wants_depth_pre && (!lin_depth || lin_depth->GetDesc().Width < depth_bytes_need)) {
             if (ID3D12Resource* nd = make_buffer(depth_bytes_need, nullptr)) { drop_buf(lin_depth); lin_depth = nd; }
@@ -2371,7 +2371,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
     } guide_restore{*this, cmd};
 
     const bool lin_mv_ready = !direct_mv && have_motion && lin_mv && lin_mv->GetDesc().Width >= uint64_t(lin_pitch(NW, 8)) * NH * 8;
-    const bool net_wants_depth = have_motion && f.depth && !f.motion_without_depth;
+    const bool net_wants_depth = have_motion && f.depth && (!f.motion_without_depth || (s.history_antighost != 0u && !il_on));
     const bool have_depth = net_wants_depth && lin_depth && lin_depth->GetDesc().Width >= uint64_t(lin_pitch(NW, 16)) * NH * 16;
 
     // The network's guides, onto the network's extent (once a frame): Direct-MV reads f.motion via hardware SRD;
@@ -2834,6 +2834,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 ck.automatic_mask = own ? s.pass_auto_mask[ki - 1] : s.auto_mask;
                 ck.seed_fixed = !s.noise_every_frame;
                 ck.pre_history = s.pre_history;
+                ck.history_antighost = s.history_antighost;
                 if (s.skin_independent && ck.automatic_mask) {
                     ck.local_structure = std::min(ck.local_structure, 1.0f);
                     if (ck.skin_structure < 0.0f) ck.skin_structure = 1.0f;
@@ -2910,7 +2911,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                                 tex_direct_io ? 1u : 0u);
                 }
             }
-            if (raw) { ck.intensity = 1.f; ck.no_grade = true; }   // (Interleaved composes each pass's Intensity and Style itself)
+            if (raw) { ck.intensity = 1.f; ck.no_grade = true; ck.history_antighost = 0; }   // (Interleaved composes each pass's Intensity and Style itself)
             rs_outer_bound_ = false;
             cmd_touched_ = true;
             const bool net_ok_here = net(kk, nt.feature, ck, nt, lin_proxy, lin_neural);

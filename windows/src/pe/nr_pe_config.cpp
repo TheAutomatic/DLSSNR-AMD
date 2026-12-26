@@ -630,6 +630,7 @@ void* renodx_field(RenoDXConfig& r, int index) {
         case 131: return &v.frame_reuse_mode;
         case 132: return &v.frame_reuse_frames;
         case 133: return &v.frame_reuse_pacing;
+        case 134: return &v.history_antighost;
         default: return nullptr;
     }
 }
@@ -671,6 +672,7 @@ bool parse_renodx_key(RenoDXConfig& r, const std::string& key, const std::string
     else if (key == "nrnoiseeveryframe") { if (auto b = parse_bool(value)) v.noise_every_frame = *b; }
     else if (key == "nrprehistory") { if (auto b = parse_bool(value)) v.pre_history = *b; }
     else if (key == "nrposthistory") v.post_history = renodx_float(value, d.post_history, 0.0f, 1.0f);
+    else if (key == "nrhistoryantighost") v.history_antighost = renodx_enum(value, d.history_antighost, 0, 1);
     else if (key == "nrpass2transfer") v.pass_transfer[0] = renodx_float(value, d.pass_transfer[0], 0.0f, 1.0f);
     else if (key == "nrpass2color") v.pass_color[0] = renodx_float(value, d.pass_color[0], 0.0f, 1.0f);
     else if (key == "nrpass2intensity") v.pass_intensity[0] = renodx_float(value, d.pass_intensity[0], 0.0f, 2.0f);
@@ -876,6 +878,8 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         "NRPostHistory = %.2f\n"
         "; ours. 0 .. 1: how much the network's output block blends its previous answer into this one; 1 = as NVIDIA's original (default), 0 = off\n"
         "; Without motion vectors there is no history either way.\n"
+        "NRHistoryAntiGhost = %u\n"
+        "; ours. Network pre/post history anti-ghosting (RDNA4/RDNA3, bypassed in Interleaved): 0 = off (upstream), 1 = Delta+BasePrev+Depth.\n"
         "\n"
         "; settings of passes 2, 3 and 4 (passes after 4 use pass 4's):\n"
         "; Transfer / Color: how strongly this pass is put back, as NRTransferStrength / NRColorStrength, 0 .. 1, default 1;\n"
@@ -1115,7 +1119,7 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         v.fast_passes[0], v.fast_halo_limit[0] ? 1 : 0, v.fast_fine[0], v.fast_passes[1], v.fast_halo_limit[1] ? 1 : 0,
         v.fast_fine[1], v.fast_passes[2], v.fast_halo_limit[2] ? 1 : 0, v.fast_fine[2], double(v.fast_edit_strength), v.fast_interleaved_passes, v.fast_interleaved_preset, fast::kDefaultInterleavedPreset,
         v.fast_interleaved_depth_disocclusion ? 1 : 0, v.passes,
-        v.unlock_passes ? 1 : 0, v.chained_history ? 1 : 0, v.noise_every_frame ? 1 : 0, v.pre_history ? 1 : 0, double(v.post_history), v.pass_transfer[0], v.pass_color[0], v.pass_intensity[0],
+        v.unlock_passes ? 1 : 0, v.chained_history ? 1 : 0, v.noise_every_frame ? 1 : 0, v.pre_history ? 1 : 0, double(v.post_history), v.history_antighost, v.pass_transfer[0], v.pass_color[0], v.pass_intensity[0],
         v.pass_follow[0] ? 1 : 0, v.pass_style[0], v.pass_local_tone[0], v.pass_local_structure[0],
         v.pass_skin_structure[0], v.pass_auto_mask[0] ? 1 : 0, v.pass_transfer[1], v.pass_color[1],
         v.pass_intensity[1], v.pass_follow[1] ? 1 : 0, v.pass_style[1], v.pass_local_tone[1],

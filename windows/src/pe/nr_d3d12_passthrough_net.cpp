@@ -135,17 +135,17 @@ void rdna3_bindings(const std::vector<uint8_t>& spv, std::set<uint32_t>* e4m3, s
 // NOISE: the seed-0 noise table (binding 5 of the pre kernels, image_input.glsl; g_noisefield writes it).
 // PRE_PARAMS: the temporal pre's own copy of PARAMS (nr_runtime.cpp Temporal::pre_params): its gate is Pre history's.
 enum Res { ACT, WGT, NOISE, PARAMS, PRE_PARAMS };
-// TEX_IN, FLOW, HIST, DEPTH: combined image + sampler (48 bytes); SURF0, SURF1, HIST_STORE: storage images (32).
-enum Img { TEX_IN, SURF0, SURF1, FLOW, HIST, HIST_STORE, DEPTH };
+// TEX_IN, FLOW, HIST, DEPTH, BASE_PREV: combined image + sampler (48 bytes); SURF0, SURF1, HIST_STORE, BASE_STORE: storage images (32).
+enum Img { TEX_IN, SURF0, SURF1, FLOW, HIST, HIST_STORE, DEPTH, BASE_PREV, BASE_STORE };
 struct Family { std::vector<Res> buffers; std::vector<Img> images; };
 bool family_of(std::string k, Family* f) {
     if (k.size() > 12 && k.compare(k.size() - 12, 12, "_grade_accel") == 0) k.resize(k.size() - 12);
     if (k.size() > 6 && k.compare(k.size() - 6, 6, "_grade") == 0) k.resize(k.size() - 6);
     auto w = [&](std::initializer_list<Res> b) { f->buffers.assign(b); };
     // nr_runtime.cpp's temporal pre / post: {act, act, wgt, wgt, wgt, noise_buf, params} {tex_in, flow0_sampled,
-    // hist(c), depth}; {act, act, wgt, wgt, wgt, params} {surf0, hist_store[c ^ 1], tex_in, flow0_sampled, hist(c)}.
+    // hist(c), depth}; {act, act, wgt, wgt, wgt, params} {surf0, hist_store[c ^ 1], tex_in, flow0_sampled, hist(c), base_prev, base_store, depth}.
     if (k.rfind("temporal_pre", 0) == 0) { w({ACT, ACT, WGT, WGT, WGT, NOISE, PRE_PARAMS}); f->images = {TEX_IN, FLOW, HIST, DEPTH}; }
-    else if (k.rfind("temporal_post", 0) == 0) { w({ACT, ACT, WGT, WGT, WGT, PARAMS}); f->images = {SURF0, HIST_STORE, TEX_IN, FLOW, HIST}; }
+    else if (k.rfind("temporal_post", 0) == 0) { w({ACT, ACT, WGT, WGT, WGT, PARAMS}); f->images = {SURF0, HIST_STORE, TEX_IN, FLOW, HIST, BASE_PREV, BASE_STORE, DEPTH}; }
     else if (k.rfind("fswindsp", 0) == 0) w({ACT, ACT, WGT, WGT, WGT, ACT});
     else if (k == "fswinimagepreds32" || k == "fswinimagepreds32nh") { w({ACT, ACT, WGT, WGT, WGT, NOISE}); f->images = {TEX_IN}; }
     else if (k == "fswinimagepost32") { w({ACT, ACT, WGT, WGT, WGT}); f->images = {SURF0, SURF1, TEX_IN}; }
@@ -244,15 +244,17 @@ void transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* r, D3D12_RESOURC
 // D3D12 zeroes a new committed resource: a fresh feature's history is cleared as the runtime clears it.
 struct FeatureState {
     ID3D12Resource* hist[2]{};
+    ID3D12Resource* base_prev[2]{};
     bool f16 = false;              // the history images are RGBA16F (else RGBA32F)
     uint32_t hcur = 0;
     bool latch = false;
     uint32_t seed = 0;
     uint32_t domain = 0;
+    uint32_t ag_mode = 0;
     uint64_t used = 0;
     int64_t last_frame = -1;
     nr::gpu::Uses gpu;
-    ~FeatureState() { release(hist[0]); release(hist[1]); }
+    ~FeatureState() { release(hist[0]); release(hist[1]); release(base_prev[0]); release(base_prev[1]); }
 };
 
 // One lowered network at one extent, everything it runs with (the Vulkan runtime's session + GraphSlot).
@@ -1223,10 +1225,12 @@ public:
             return e && e[0] && e[0] != '0';
         }();
         if (temporal_.have_motion) {
+            const bool ag_changed = fs->latch && ((fs->ag_mode != 0u) != (controls_.history_antighost != 0u));
             const bool domain_changed = fs->latch && fs->domain != controls_.reversible;
-            gate = fs->latch && !temporal_.reset && !domain_changed;
-            if (!fs->latch || temporal_.reset || domain_changed) fs->seed = 0;
+            gate = fs->latch && !temporal_.reset && !domain_changed && !ag_changed;
+            if (!fs->latch || temporal_.reset || domain_changed || ag_changed) fs->seed = 0;
             fs->domain = controls_.reversible;
+            fs->ag_mode = controls_.history_antighost;
             pre_seed = fs->seed++;
             if (controls_.seed_fixed || diag_seed0) pre_seed = 0;
         } else {
@@ -1280,9 +1284,22 @@ public:
         // (Passes (fast) Interleaved: the pass's history as it made it, read in place of the feature's; with external
         // history, HIST_STORE binds the 1x1 sink: the post block's stores outside it are dropped, its pixel (0, 0) lands
         // there - never in the stand, whose 1x1 is the missing depth read through a clamping sampler by every pixel)
+        const bool need_bp = !ext_hist && controls_.history_antighost != 0u;
+        if (need_bp && (!fs->base_prev[0] || !fs->base_prev[1])) {
+            nr::vram::Scope s_bp(nr::vram::kUnset, b->net);
+            const uint64_t bp_bytes = uint64_t(lin_pitch(b->w, 8)) * b->h * 8;
+            for (auto& bp : fs->base_prev) {
+                if (!bp) {
+                    bp = buffer(device_, D3D12_HEAP_TYPE_DEFAULT, bp_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+                    nr::vram::track_d3d12(device_, bp, nr::vram::kUnset);
+                }
+            }
+        }
         const uint64_t hist_va = temporal_.history_va ? temporal_.history_va
                                : (ext_hist || !fs->hist[fs->hcur] ? stand_va : fs->hist[fs->hcur]->GetGPUVirtualAddress());
         const uint64_t store_va = (ext_hist || !fs->hist[fs->hcur ^ 1u]) ? sink_va : fs->hist[fs->hcur ^ 1u]->GetGPUVirtualAddress();
+        const uint64_t base_prev_va = (need_bp && fs->base_prev[fs->hcur]) ? fs->base_prev[fs->hcur]->GetGPUVirtualAddress() : stand_va;
+        const uint64_t base_store_va = (need_bp && fs->base_prev[fs->hcur ^ 1u]) ? fs->base_prev[fs->hcur ^ 1u]->GetGPUVirtualAddress() : sink_va;
         NetControlsPatch patch = g_patch.load();
         // [Network] Style Grade as the caller last said (style_grade), the plan's ini value before that (the Vulkan
         // runtime's style_grade && style_grade_on)
@@ -1484,8 +1501,8 @@ public:
             std::memset(t, 0, kTableBytes);
             size_t at = 0;
             const auto put_res = [&](uint32_t* d, Res r, bool twin) {   // twin: RDNA3's e4m3 view (the arena's / weights' twin)
-                if (r == PARAMS) put_buf(d, params_va, 48);
-                else if (r == PRE_PARAMS) put_buf(d, params_va + kPreParamsAt, 48);
+                if (r == PARAMS) put_buf(d, params_va, 64);
+                else if (r == PRE_PARAMS) put_buf(d, params_va + kPreParamsAt, 64);
                 else if (r == NOISE) put_buf(d, noise_va, noise_size);
                 else if (twin && r == ACT) put_buf(d, act_e_va, b->plan.act_total * 2);
                 else if (twin && r == WGT) put_buf(d, wgt_e_va, b->wgt_e->GetDesc().Width);
@@ -1532,9 +1549,17 @@ public:
                     if (temporal_.depth_va) put_img(d, temporal_.depth_va, b->w, b->h, kFormatRgba32f);
                     else put_img(d, stand_va, 1, 1, kFormatRgba32f);
                     break;
+                case BASE_PREV:
+                    if (need_bp && fs->base_prev[fs->hcur]) put_img(d, base_prev_va, b->w, b->h, kFormatRgba16f);
+                    else put_img(d, stand_va, 1, 1, kFormatRgba16f);
+                    break;
+                case BASE_STORE:
+                    if (need_bp && fs->base_prev[fs->hcur ^ 1u]) put_img(d, base_store_va, b->w, b->h, kFormatRgba16f);
+                    else put_img(d, sink_va, 1, 1, kFormatRgba16f);
+                    break;
                 }
                 if (m == TEX_IN) { put_mirror_nearest_sampler(d + 8); at += 48; }
-                else if (m == FLOW || m == HIST || m == DEPTH) {
+                else if (m == FLOW || m == HIST || m == DEPTH || m == BASE_PREV) {
                     if (b->rdna3) put_linear_clamp_sampler_gfx11(d + 8); else put_linear_clamp_sampler(d + 8);
                     at += 48;
                 } else at += 32;
@@ -1611,11 +1636,15 @@ public:
             const float mr1 = (!b->rdna3 && temporal_.motion_use_srd) ? temporal_.motion_region[1] : 1.0f;
             const float mr2 = (!b->rdna3 && temporal_.motion_use_srd) ? temporal_.motion_region[2] : 0.0f;
             const float mr3 = (!b->rdna3 && temporal_.motion_use_srd) ? temporal_.motion_region[3] : 0.0f;
-            float params[12] = {gate && hs > 0.f ? 1.0f : 0.0f, temporal_.motion_scale_x, temporal_.motion_scale_y,
+            const bool post_have_depth = temporal_.have_depth && temporal_.depth_va != 0;
+            float params[16] = {gate && hs > 0.f ? 1.0f : 0.0f, temporal_.motion_scale_x, temporal_.motion_scale_y,
                                       hs * tp.blend_scale, float(b->w), float(b->h),
                                       have_depth ? 1.0f : 0.0f,
                                       have_depth && temporal_.depth_inverted ? 1.0f : 0.0f,
-                                      mr0, mr1, mr2, mr3};
+                                      mr0, mr1, mr2, mr3,
+                                      float(controls_.history_antighost),
+                                      post_have_depth ? 1.0f : 0.0f,
+                                      post_have_depth && temporal_.depth_inverted ? 1.0f : 0.0f, 0.0f};
             std::memset(ring + uint64_t(b->tables) * kTableBytes, 0, kParamsBytes);
             std::memcpy(ring + uint64_t(b->tables) * kTableBytes, params, sizeof params);
             params[0] = gate && controls_.pre_history ? 1.0f : 0.0f;
