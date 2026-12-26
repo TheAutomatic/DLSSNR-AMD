@@ -270,6 +270,10 @@ struct Built {
     Kern t_post16, t_grade16;                     // the RGBA16F history's post (t_post16.pso null: none)
     // the grade posts' closed-form twins ([Network] Style Grade Acceleration; t_grade_a.pso null: the table form only)
     Kern t_grade_a, t_grade16_a;
+    const Kern* k_noisefield = nullptr;
+    std::vector<const Kern*> disp_kern;
+    std::vector<uint8_t> disp_patch;
+    std::vector<uint8_t> disp_static;
     // stand: 256 bytes, the 1x1 surf1 and the missing depth (as the runtime's 1x1 images). noise: the seed-0 noise table,
     // the stand-in until noise_real (made once frames keep seed 0, make_noise). sink: 256 bytes, the 1x1 history store of
     // a pass whose history Interleaved supplies (written there and never read: never the stand, which is read)
@@ -330,6 +334,7 @@ struct Built {
     uint32_t tables = 0;                          // per frame: the noise jobs (the frame that makes the table) + dispatches
     uint64_t slot_bytes = 0;                      // one frame's ring slot: the tables, then the params
     bool retargeted = false;
+    bool table_ready = false;
     uint64_t abandoned_seen = 0;   // nr::gpu::split_runs_abandoned as this network's last record saw it
     // Further activation arenas (AcoNetwork::arena(k), k >= 1: a layer's own - unidirectional frame reuse split, its network
     // in parts: a stack's pass 1, or its one pass beside another layer on this network), each with its RDNA3 twin, made at its
@@ -629,6 +634,27 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
     if (b->t_grade.pso && !b->t_grade_a.pso)
         nr::pe::log("[d3d12] Style grade acceleration: no closed-form grade kernels for this network; Natural and Cinematic are "
                     "graded step by step");
+    if (auto it = b->kern.find("noisefield"); it != b->kern.end()) b->k_noisefield = &it->second;
+    b->disp_kern.resize(b->plan.disp.size(), nullptr);
+    b->disp_patch.resize(b->plan.disp.size(), 0);
+    b->disp_static.resize(b->plan.disp.size(), 0);
+    for (size_t i = 0; i < b->plan.disp.size(); ++i) {
+        const auto& d = b->plan.disp[i];
+        const Built::Kern* k = int(i) == b->plan.temporal.pre ? &b->t_pre
+                             : int(i) == b->plan.temporal.post ? &b->t_post
+                             : &b->kern.at(d.kern);
+        b->disp_kern[i] = k;
+        const bool need_patch = d.kern.rfind("fswinimagepreds32", 0) == 0 || d.kern.rfind("imgin", 0) == 0 ||
+                                d.kern == "fswinimagepost32" || d.kern.rfind("imgout", 0) == 0;
+        b->disp_patch[i] = need_patch ? 1u : 0u;
+        bool is_static = int(i) != b->plan.temporal.pre && int(i) != b->plan.temporal.post && !need_patch && k->fam.images.empty();
+        if (is_static) {
+            for (Res r : k->fam.buffers) {
+                if (r == NOISE) { is_static = false; break; }
+            }
+        }
+        b->disp_static[i] = is_static ? 1u : 0u;
+    }
     // The network memory (retarget): the arena zero (a new committed resource), the weights to upload once.
     const uint64_t wbytes = b->plan.weights.size();
     {
@@ -1131,7 +1157,7 @@ public:
                         f16 ? "RGBA16F" : "RGBA32F", f16 ? "16" : "32");
         }
         b->hist_f16 = int(f16);
-        const bool ext_hist = temporal_.external_history && (temporal_.reset || temporal_.history_va != 0);
+        const bool ext_hist = temporal_.external_history && (temporal_.reset || temporal_.history_va != 0 || temporal_.history_use_srd);
         const auto alloc_hist = [&](FeatureState& st) -> bool {
             nr::vram::Scope s_hist(nr::vram::kUnset, b->net);
             for (auto& hh : st.hist) {
@@ -1431,6 +1457,9 @@ public:
             b->noise = noise_made;
             b->noise_real = true;
             b->want_noise = false;
+            b->table_ready = false;
+            b->table_cache.valid = false;
+            for (auto& [ak, av] : b->arenas) av.table_cache.valid = false;
             nr::pe::log("[d3d12] the noise table made (%llu bytes): frames keep seed 0", (unsigned long long)b->plan.noise_bytes);
         }
         const uint64_t noise_va = b->noise->GetGPUVirtualAddress();
@@ -1478,6 +1507,8 @@ public:
         const bool use_in_srd = !b->rdna3 && temporal_.in_use_srd;
         const bool use_out_srd = !b->rdna3 && temporal_.out_use_srd;
         const bool use_mv_srd = !b->rdna3 && temporal_.motion_use_srd;
+        const uint64_t wgt_bytes = b->wgt->GetDesc().Width;
+        const uint64_t wgt_e_bytes = b->wgt_e ? b->wgt_e->GetDesc().Width : 0;
         auto table = [&](uint32_t i, const Built::Kern& k, const std::vector<uint8_t>& push, uint32_t gx, uint32_t gy,
                          uint32_t gz) {
             uint8_t* t = ring + uint64_t(i) * kTableBytes;
@@ -1488,8 +1519,8 @@ public:
                 else if (r == PRE_PARAMS) put_buf(d, params_va + kPreParamsAt, 48);
                 else if (r == NOISE) put_buf(d, noise_va, noise_size);
                 else if (twin && r == ACT) put_buf(d, act_e_va, b->plan.act_total * 2);
-                else if (twin && r == WGT) put_buf(d, wgt_e_va, b->wgt_e->GetDesc().Width);
-                else put_buf(d, r == ACT ? act_va : wgt_va, r == ACT ? b->plan.act_total : b->wgt->GetDesc().Width);
+                else if (twin && r == WGT) put_buf(d, wgt_e_va, wgt_e_bytes);
+                else put_buf(d, r == ACT ? act_va : wgt_va, r == ACT ? b->plan.act_total : wgt_bytes);
             };
             // RDNA3 persistent Swin kernels (declared_end set only for them): no table entry for buffers past the
             // last one the shader declares (nrvk.hpp Kernel::create: those records were compiled against it)
@@ -1522,6 +1553,7 @@ public:
                     break;
                 case HIST:
                     if (ext_hist && !gate) put_img(d, stand_va, 1, 1, hist_format);
+                    else if (!b->rdna3 && temporal_.history_use_srd && ext_hist) std::memcpy(d, temporal_.history_srd, 32u);
                     else put_img(d, hist_va, b->w, b->h, hist_format);
                     break;
                 case HIST_STORE:
@@ -1546,7 +1578,8 @@ public:
                 if (bk < k.fam.buffers.size()) put_res(reinterpret_cast<uint32_t*>(t + at), k.fam.buffers[bk], false);
                 at += 16;
             }
-            std::memcpy(t + kTablePushOff, push.data(), std::min<size_t>(push.size(), kTableGridOff - kTablePushOff));
+            if (!push.empty())
+                std::memcpy(t + kTablePushOff, push.data(), std::min<size_t>(push.size(), kTableGridOff - kTablePushOff));
             const uint32_t grid[3] = {gx, gy, gz};
             std::memcpy(t + kTableGridOff, grid, sizeof grid);
             b->cached_kern[i] = &k;
@@ -1689,6 +1722,7 @@ public:
 
         // record: the noise table's jobs (when made now), then every dispatch in plan order, a barrier after each.
         cmd->SetComputeRootSignature(rs_);
+        ID3D12PipelineState* last_pso = nullptr;
         for (uint32_t i = lo; i < b->tables; ++i) {
             if (tail && i == base + cut) {   // the rest in the second list (it runs after this one: the tables are there)
                 uav_barrier(cmd);
@@ -1699,6 +1733,7 @@ public:
                 cmd = tail;
                 uav_barrier(cmd);
                 cmd->SetComputeRootSignature(rs_);
+                last_pso = nullptr;
                 if (timed) cmd->EndQuery(queries_, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4 + 2);
             }
             for (const auto& m : more) if (i == base + m.second) {   // the next part's list from its cut on
@@ -1706,6 +1741,7 @@ public:
                 cmd = m.first;
                 uav_barrier(cmd);
                 cmd->SetComputeRootSignature(rs_);
+                last_pso = nullptr;
             }
             const Built::Kern& k = *b->cached_kern[i];
             const auto& grid = b->cached_grid[i];
@@ -1718,7 +1754,10 @@ public:
                 pd_nobar_[pd_i] = nobar ? 1 : 0;
                 cmd->EndQuery(pd_queries_, D3D12_QUERY_TYPE_TIMESTAMP, pd_i * 2);
             }
-            cmd->SetPipelineState(k.pso);
+            if (k.pso != last_pso) {
+                cmd->SetPipelineState(k.pso);
+                last_pso = k.pso;
+            }
             cmd->SetComputeRoot32BitConstants(0, 1, &tag, 0);
             cmd->SetComputeRootUnorderedAccessView(1, table_va + uint64_t(i) * kTableBytes);
             cmd->Dispatch(grid[0], grid[1], grid[2]);

@@ -9,9 +9,9 @@ layout(set = 0, binding = 0) uniform texture2D Motion;
 layout(set = 0, binding = 1) uniform texture2D R0;
 layout(set = 0, binding = 2) uniform texture2D R1;
 layout(set = 0, binding = 3) uniform texture2D R2;
-layout(set = 0, binding = 4, rg32f) uniform writeonly image2D W0;
-layout(set = 0, binding = 5, rg32f) uniform writeonly image2D W1;
-layout(set = 0, binding = 6, rg32f) uniform writeonly image2D W2;
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D W0;
+layout(set = 0, binding = 5, rg16f) uniform writeonly image2D W1;
+layout(set = 0, binding = 6, rg16f) uniform writeonly image2D W2;
 layout(set = 0, binding = 7, rg16f) uniform writeonly image2D Comp;
 layout(push_constant) uniform Push { uvec2 size, mbase, mgrid; vec2 mscale; uint mode, cur, age; } pc;
 vec2 bil(uint r, vec2 p) {   // bilinear at p (texel centres at +0.5), edges clamped

@@ -501,6 +501,8 @@ DXGI_FORMAT dxgi_of(w2::Fmt f, DXGI_FORMAT frame) {
         case w2::Fmt::kF32: return DXGI_FORMAT_R32G32B32A32_FLOAT;
         case w2::Fmt::kRG16F: return DXGI_FORMAT_R16G16_FLOAT;
         case w2::Fmt::kR16F: return DXGI_FORMAT_R16_FLOAT;
+        case w2::Fmt::kR32U: return DXGI_FORMAT_R32_UINT;
+        case w2::Fmt::kR8: return DXGI_FORMAT_R8_UNORM;
     }
     return frame;
 }

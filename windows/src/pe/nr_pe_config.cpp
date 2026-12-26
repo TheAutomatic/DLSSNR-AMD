@@ -630,6 +630,8 @@ void* renodx_field(RenoDXConfig& r, int index) {
         case 131: return &v.frame_reuse_mode;
         case 132: return &v.frame_reuse_frames;
         case 133: return &v.frame_reuse_pacing;
+        case 134: return &v.il_antighost;
+        case 135: return &v.il_debug;
         default: return nullptr;
     }
 }
@@ -659,6 +661,27 @@ bool parse_renodx_key(RenoDXConfig& r, const std::string& key, const std::string
     else if (key == "nrfastinterleavedpasses") v.fast_interleaved_passes = renodx_enum(value, d.fast_interleaved_passes, 2, 8);
     else if (key == "nrfastinterleavedpreset") v.fast_interleaved_preset = renodx_enum(value, d.fast_interleaved_preset, 1, 2);
     else if (key == "nrfastinterleaveddepthdisocclusion") { if (auto b = parse_bool(value)) v.fast_interleaved_depth_disocclusion = *b; }
+    else if (key == "nrilhist") { if (auto b = parse_bool(value)) v.il_hist = *b; }
+    else if (key == "nrilantighost") { if (auto b = parse_bool(value)) v.il_antighost = *b; }
+    else if (key == "nriltrust") { if (auto b = parse_bool(value)) v.il_trust = *b; }
+    else if (key == "nrilvtrust") { if (auto b = parse_bool(value)) v.il_vtrust = *b; }
+    else if (key == "nrilvlin") v.il_vlin = renodx_enum(value, d.il_vlin, 0, 2);
+    else if (key == "nrilvprev") v.il_vprev = renodx_enum(value, d.il_vprev, 0, 2);
+    else if (key == "nrilbox") { if (auto b = parse_bool(value)) v.il_box = *b; }
+    else if (key == "nrilboxk0") v.il_box_k0 = renodx_float(value, d.il_box_k0, 0.0f, 1.0f);
+    else if (key == "nrilboxk1") v.il_box_k1 = renodx_float(value, d.il_box_k1, 0.0f, 1.0f);
+    else if (key == "nriljudge") { if (auto b = parse_bool(value)) v.il_judge = *b; }
+    else if (key == "nriljudgek0") v.il_judge_k0 = renodx_float(value, d.il_judge_k0, 0.0f, 4.0f);
+    else if (key == "nriljudgek1") v.il_judge_k1 = renodx_float(value, d.il_judge_k1, 0.0f, 4.0f);
+    else if (key == "nrilfill") { if (auto b = parse_bool(value)) v.il_fill = *b; }
+    else if (key == "nrildfill") { if (auto b = parse_bool(value)) v.il_dfill = *b; }
+    else if (key == "nriledge") { if (auto b = parse_bool(value)) v.il_edge = *b; }
+    else if (key == "nrildepth") {
+        bool ok = false;
+        const int32_t x = nr::parse_integer<int32_t>(value, d.il_depth, &ok);
+        if (ok && x >= -1 && x <= 3) v.il_depth = x;
+    }
+    else if (key == "nrildebug") v.il_debug = renodx_enum(value, d.il_debug, 0, 3);
     else if (fast_method_key("nrfast", key, value, v.fast_passes, v.fast_halo_limit, v.fast_fine, true)) {}
     else if (key == "nrfasteditstrength") v.fast_edit_strength = renodx_float(value, d.fast_edit_strength, 0.f, 4.f);
     else if (key == "nrpasses") v.passes = renodx_enum(value, d.passes, 1, 30);
@@ -857,6 +880,39 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         "NRFastInterleavedDepthDisocclusion = %d\n"
         "; Interleaved also uses the game's depth to find surfaces that just came into view (its depth disocclusion check):\n"
         "; 1 = on (default); 0 = off, for games where Interleaved shows a grid of light squares (strong upscaling, e.g. Ray Reconstruction).\n"
+        "; Interleaved diagnostic & anti-ghost switches (corresponding to NR_IL_* env vars; env vars still override if set):\n"
+        "NRILHist = %d\n"
+        "; 1 = fresh 1-frame history from last frame's increments (default); 0 = slot's own history.\n"
+        "NRILAntiGhost = %d\n"
+        "; 1 = anti-ghosting on (default); 0 = master off for VTrust / Box / Fill / DFill / Edge / Depth.\n"
+        "NRILTrust = %d\n"
+        "; 1 = 3x3 luma fit trust test (flags & 4); 0 = off (default).\n"
+        "NRILVTrust = %d\n"
+        "; 1 = motion-vector disocclusion test (default); 0 = off.\n"
+        "NRILVLin = %u\n"
+        "; 0..2 (default 2): MV gradient prediction for wide-FOV camera turns (0 = off, 1 = local, 2 = local + source + mean).\n"
+        "NRILVPrev = %u\n"
+        "; 0..2 (default 2): compare against previous frame's MV at source.\n"
+        "NRILBox = %d\n"
+        "; 1 = 3x3 neighbourhood box test (default); 0 = off.\n"
+        "NRILBoxK0 = %.3f\n"
+        "NRILBoxK1 = %.3f\n"
+        "; Box test thresholds (default 0.020 / 0.060).\n"
+        "NRILJudge = %d\n"
+        "; 1 = network self-judge in step 1 (can cause N-frame flicker); 0 = off (default).\n"
+        "NRILJudgeK0 = %.3f\n"
+        "NRILJudgeK1 = %.3f\n"
+        "; Judge relative difference thresholds (default 0.600 / 1.200).\n"
+        "NRILFill = %d\n"
+        "; 1 = push-pull pyramid fill for low-trust pixels (default); 0 = off.\n"
+        "NRILDFill = %d\n"
+        "; 1 = depth-aware joint bilateral fill (default); 0 = off.\n"
+        "NRILEdge = %d\n"
+        "; 1 = fill newly entered screen-edge strips (default); 0 = off.\n"
+        "NRILDepth = %d\n"
+        "; -1 = follow NRFastInterleavedDepthDisocclusion (default); 0 = off, 1 = disocc + dilation, 2 = disocc only, 3 = dilation only.\n"
+        "NRILDebug = %u\n"
+        "; 0 = off (default); 1 = low-trust red, 2 = MV(R)/Box(G)/Depth(B), 3 = depth map.\n"
         "\n"
         "NRPasses = %u\n"
         "; 1 .. 4, default 1; 1 .. 30 with NRUnlockPasses = 1\n"
@@ -1114,7 +1170,11 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         fast::kDefaultMethod == 0u ? " (default)" : "", fast::kDefaultMethod == 1u ? " (default)" : "",
         v.fast_passes[0], v.fast_halo_limit[0] ? 1 : 0, v.fast_fine[0], v.fast_passes[1], v.fast_halo_limit[1] ? 1 : 0,
         v.fast_fine[1], v.fast_passes[2], v.fast_halo_limit[2] ? 1 : 0, v.fast_fine[2], double(v.fast_edit_strength), v.fast_interleaved_passes, v.fast_interleaved_preset, fast::kDefaultInterleavedPreset,
-        v.fast_interleaved_depth_disocclusion ? 1 : 0, v.passes,
+        v.fast_interleaved_depth_disocclusion ? 1 : 0,
+        v.il_hist ? 1 : 0, v.il_antighost ? 1 : 0, v.il_trust ? 1 : 0, v.il_vtrust ? 1 : 0, v.il_vlin, v.il_vprev,
+        v.il_box ? 1 : 0, double(v.il_box_k0), double(v.il_box_k1), v.il_judge ? 1 : 0, double(v.il_judge_k0), double(v.il_judge_k1),
+        v.il_fill ? 1 : 0, v.il_dfill ? 1 : 0, v.il_edge ? 1 : 0, v.il_depth, v.il_debug,
+        v.passes,
         v.unlock_passes ? 1 : 0, v.chained_history ? 1 : 0, v.noise_every_frame ? 1 : 0, v.pre_history ? 1 : 0, double(v.post_history), v.pass_transfer[0], v.pass_color[0], v.pass_intensity[0],
         v.pass_follow[0] ? 1 : 0, v.pass_style[0], v.pass_local_tone[0], v.pass_local_structure[0],
         v.pass_skin_structure[0], v.pass_auto_mask[0] ? 1 : 0, v.pass_transfer[1], v.pass_color[1],

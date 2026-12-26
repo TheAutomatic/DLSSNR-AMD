@@ -71,7 +71,7 @@ def validate_archive(label: str, path: pathlib.Path, expect_rdna3: bool,
     if len(raw) < 24 or raw[:8] != b'NRD12OUT':
         raise ValueError(f'{label}: bad NRD12OUT header')
     version, mach, count, reserved = struct.unpack_from('<4I', raw, 8)
-    if version != 1 or count != 146 or reserved != 0:
+    if version != 1 or count != 151 or reserved != 0:
         raise ValueError(f'{label}: unexpected header version={version} count={count} reserved={reserved}')
     if not expect_rdna3 and mach != 0x4E:
         raise ValueError(f'{label}: expected gfx1201 (0x4E), got 0x{mach:X}')

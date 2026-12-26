@@ -104,7 +104,7 @@ public:
         for (auto& bank : il_kernels_) for (auto& k : bank) if (k.pso) { k.pso->Release(); k.pso = nullptr; }
         for (auto& k : fast_kernels_) if (k.pso) { k.pso->Release(); k.pso = nullptr; }
         for (auto& k : kernels_) if (k.pso) { k.pso->Release(); k.pso = nullptr; }
-        for (auto* c : copies_) c->Release();
+        for (auto& ce : copies_) ce.res->Release();
         copies_.clear();
         if (rs_outer_) { rs_outer_->Release(); rs_outer_ = nullptr; }
     }
@@ -185,13 +185,12 @@ public:
     void sweep_copies() {
         ++recordings_;
         for (size_t i = 0; i < copies_.size();) {
-            ID3D12Resource* c = copies_[i];
-            const auto u = copy_use_.find(c);
-            const bool idle = u == copy_use_.end() || (recordings_ - u->second.recording > 240 && done(u->second.ticket));
+            CopyEntry& ce = copies_[i];
+            const bool idle = ce.recording == 0 || (recordings_ - ce.recording > 240 && done(ce.ticket));
             if (!idle) { ++i; continue; }
-            copy_use_.erase(c); copy_dest_.erase(c);
-            c->Release();
-            copies_.erase(copies_.begin() + long(i));
+            ce.res->Release();
+            copies_[i] = std::move(copies_.back());
+            copies_.pop_back();
         }
     }
     bool has_fast() const override {
@@ -205,10 +204,11 @@ public:
     void record_il(uint32_t program, uint32_t step, const w2::Stage::FastImage* images, uint32_t count, const void* push,
                    uint32_t bytes, uint32_t gx, uint32_t gy) override {
         if (!cmd_) throw std::runtime_error("wilsjo2 stage (D3D12): Interleaved recorded outside a recording");
-        if (!il_loaded_ || program > 7u || step >= 7u || !il_kernels_[program][step].pso || !rs_outer_)
+        if (!il_loaded_ || program > 9u || step >= 7u || !il_kernels_[program][step].pso || !rs_outer_)
             throw std::runtime_error("wilsjo2 stage (D3D12): no Interleaved program " + std::to_string(program) + "/" + std::to_string(step));
         const d3d12_outer::OuterKernel& k = il_kernels_[program][step];
-        std::vector<d3d12_il::Bind> binds;
+        d3d12_il::Bind binds[64];
+        uint32_t bind_n = 0;
         for (uint32_t i = 0; i < count; ++i) {
             ID3D12Resource* r = resource(images[i].image);
             const uint32_t b = images[i].binding;
@@ -223,10 +223,10 @@ public:
                 throw std::runtime_error("wilsjo2 stage (D3D12): an Interleaved image it cannot " + std::string(write ? "write" : "read") +
                                          " (format " + std::to_string(int(rd.Format)) + ")");
             ensure_(r, write ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            binds.push_back({b, r, f, write});
+            if (bind_n < 64u) binds[bind_n++] = {b, r, f, write};
         }
         const d3d12_outer::OuterSlot slot = acquire_slot(k.desc_zero_bytes);
-        d3d12_il::write_outer_binds(device_, slot, k, binds.data(), binds.size());
+        d3d12_il::write_outer_binds(device_, slot, k, binds, bind_n);
         slot.write_push(push, bytes, &k);
         slot.dispatch(cmd_, rs_outer_, k, gx, gy, 1u, true);
         D3D12_RESOURCE_BARRIER b{};
@@ -369,7 +369,7 @@ public:
 private:
     // P2, pyramid, P1, and P2 / P1 with the Style grade in closed form (Style Grade Acceleration: the archive's il_ga /
     // il0_ga; without them the table form - il_ga_loaded_ false)
-    d3d12_outer::OuterKernel il_kernels_[8][7]{};   // ([5] / [6] / [7] step 0: il_carry RGBA16F / RGBA32F / R32F)
+    d3d12_outer::OuterKernel il_kernels_[10][7]{};   // ([5] / [6] / [7] step 0: il_carry RGBA16F / RGBA32F / R32F; [8]: il_mv; [9]: il_ag)
     bool il_loaded_ = false, il_ga_loaded_ = false;
 
     bool load_il(d3d12_outer::OuterArchive& arch, std::string* why) {
@@ -377,6 +377,8 @@ private:
             if (!arch.build_kernel(device_, "il/il_" + std::to_string(step), &il_kernels_[0][step], why)) return false;
         }
         if (!arch.build_kernel(device_, "il/il_pp", &il_kernels_[1][0], why)) return false;
+        if (!arch.build_kernel(device_, "il/il_mv", &il_kernels_[8][0], why)) return false;
+        if (!arch.build_kernel(device_, "il/il_ag", &il_kernels_[9][0], why)) return false;
         // (a dynamic resolution) Interleaved's / Passes (fast) feedback's state into a new frame size (il_carry.comp)
         if (!arch.build_kernel(device_, "renodx/il_carry16f", &il_kernels_[5][0], why) ||
             !arch.build_kernel(device_, "renodx/il_carry32f", &il_kernels_[6][0], why) ||
@@ -423,15 +425,17 @@ private:
         return slot;
     }
 
+    struct CopyEntry { ID3D12Resource* res = nullptr; nr::gpu::Ticket ticket; uint64_t recording = 0; bool in_copy_dest = false; };
+
     // The copy of `r` this dispatch reads (one per resource description, kept; left in NON_PIXEL_SHADER_RESOURCE).
     ID3D12Resource* copy_of(ID3D12Resource* r) {
         D3D12_RESOURCE_DESC rd = r->GetDesc();
         rd.Flags &= ~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
-        for (auto& c : copies_) {
-            const D3D12_RESOURCE_DESC cd = c->GetDesc();
+        for (size_t i = 0; i < copies_.size(); ++i) {
+            const D3D12_RESOURCE_DESC cd = copies_[i].res->GetDesc();
             if (cd.Format == rd.Format && cd.Width == rd.Width && cd.Height == rd.Height && cd.MipLevels == rd.MipLevels &&
                 cd.DepthOrArraySize == rd.DepthOrArraySize && cd.SampleDesc.Count == rd.SampleDesc.Count && cd.Flags == rd.Flags)
-                return copy_into(r, c);
+                return copy_into(r, copies_[i]);
         }
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -439,18 +443,19 @@ private:
         if (FAILED(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                     IID_PPV_ARGS(&c))) || !c)
             throw std::runtime_error("wilsjo2 stage (D3D12): the copy of an image read and written at once could not be made");
-        copies_.push_back(c);
-        copy_dest_.insert(c);
-        return copy_into(r, c);
+        copies_.push_back(CopyEntry{c, {}, 0, true});
+        return copy_into(r, copies_.back());
     }
-    ID3D12Resource* copy_into(ID3D12Resource* r, ID3D12Resource* c) {
-        copy_use_[c] = CopyUse{ticket_here(), recordings_};
+    ID3D12Resource* copy_into(ID3D12Resource* r, CopyEntry& ce) {
+        ID3D12Resource* const c = ce.res;
+        ce.ticket = ticket_here();
+        ce.recording = recordings_;
         ensure_(r, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = c;
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        if (!copy_dest_.count(c)) {
+        if (!ce.in_copy_dest) {
             b.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
             cmd_->ResourceBarrier(1, &b);
@@ -459,15 +464,15 @@ private:
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         cmd_->ResourceBarrier(1, &b);
-        copy_dest_.erase(c);
+        ce.in_copy_dest = false;
         return c;
     }
-    bool is_copy(ID3D12Resource* r) const { return std::find(copies_.begin(), copies_.end(), r) != copies_.end(); }
+    bool is_copy(ID3D12Resource* r) const {
+        for (const auto& ce : copies_) if (ce.res == r) return true;
+        return false;
+    }
 
-    std::vector<ID3D12Resource*> copies_;
-    std::set<ID3D12Resource*> copy_dest_;   // made, not yet copied into (in COPY_DEST)
-    struct CopyUse { nr::gpu::Ticket ticket; uint64_t recording = 0; };
-    std::map<ID3D12Resource*, CopyUse> copy_use_;   // each copy's last use (sweep_copies)
+    std::vector<CopyEntry> copies_;
     uint64_t recordings_ = 0;
     static constexpr uint32_t kModes = 128;
     ID3D12Device* device_ = nullptr;

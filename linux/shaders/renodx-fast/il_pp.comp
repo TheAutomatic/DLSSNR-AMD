@@ -4,6 +4,7 @@
 // by side in one image (slot i at x offset i * the level's width); rgb = mean of increment x weight, a = mean weight.
 //   mode 0: level 1 from the moved increments (S0..S7) and the weight Trust.r
 //   mode 1: level l + 1 from level l (Src)
+//   mode 2: two levels at once (l + 1 into Dst/DDst and l + 2 into Dst2/DDst2) from level l (Src/DSrc)
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) uniform texture2D Trust;
@@ -22,8 +23,12 @@ layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D Dst;
 layout(set = 0, binding = 11) uniform texture2D Near;
 layout(set = 0, binding = 12) uniform texture2D DSrc;
 layout(set = 0, binding = 13, rg32f) uniform writeonly image2D DDst;
+layout(set = 0, binding = 14, rgba16f) uniform writeonly image2D Dst2;
+layout(set = 0, binding = 15, rg32f) uniform writeonly image2D DDst2;
 // ssize: the source's size per slot (mode 0: the frame's), dsize: the destination's per slot
 layout(push_constant) uniform Push { uvec2 ssize, dsize; uint mode, n, flags; } pc;
+shared vec4 s_pp[256];
+shared vec2 s_dp[256];
 vec3 inc(uint i, ivec2 c) {
     switch (i) {
         case 0u: return texelFetch(S0, c, 0).rgb; case 1u: return texelFetch(S1, c, 0).rgb;
@@ -33,6 +38,47 @@ vec3 inc(uint i, ivec2 c) {
     }
 }
 void main() {
+    if (pc.mode == 2u) {
+        const uint gx_slot = (pc.dsize.x + 15u) / 16u;
+        const uint i = gl_WorkGroupID.x / gx_slot;
+        const uint bx = gl_WorkGroupID.x - i * gx_slot;
+        const uvec2 loc = gl_LocalInvocationID.xy;
+        const uint li = gl_LocalInvocationIndex;
+        const uvec2 d = uvec2(bx * 16u + loc.x, gl_GlobalInvocationID.y);
+        const bool live = i < pc.n && d.x < pc.dsize.x && d.y < pc.dsize.y;
+        const bool depth = (pc.flags & 1u) != 0u && i == 0u;
+        vec4 s = vec4(0.0);
+        vec2 dn = vec2(0.0);
+        if (live) {
+            for (int y = 0; y < 2; ++y)
+                for (int x = 0; x < 2; ++x) {
+                    const ivec2 c = 2 * ivec2(d) + ivec2(x, y);
+                    if (any(greaterThanEqual(uvec2(c), pc.ssize))) continue;
+                    s += texelFetch(Src, ivec2(c.x + int(i * pc.ssize.x), c.y), 0);
+                    if (depth) dn += texelFetch(DSrc, c, 0).rg;
+                }
+            s *= 0.25;
+            dn *= 0.25;
+            imageStore(Dst, ivec2(int(d.x + i * pc.dsize.x), int(d.y)), s);
+            if (depth) imageStore(DDst, ivec2(d), vec4(dn, 0.0, 0.0));
+        }
+        s_pp[li] = s;
+        if ((pc.flags & 1u) != 0u && i == 0u) s_dp[li] = dn;
+        barrier();
+        if (i < pc.n && (loc.x & 1u) == 0u && (loc.y & 1u) == 0u) {
+            const uvec2 dsize2 = (pc.dsize + 1u) / 2u;
+            const uvec2 d2 = d / 2u;
+            if (d2.x < dsize2.x && d2.y < dsize2.y) {
+                const vec4 s2 = (s_pp[li] + s_pp[li + 1u] + s_pp[li + 16u] + s_pp[li + 17u]) * 0.25;
+                imageStore(Dst2, ivec2(int(d2.x + i * dsize2.x), int(d2.y)), s2);
+                if (depth) {
+                    const vec2 dn2 = (s_dp[li] + s_dp[li + 1u] + s_dp[li + 16u] + s_dp[li + 17u]) * 0.25;
+                    imageStore(DDst2, ivec2(d2), vec4(dn2, 0.0, 0.0));
+                }
+            }
+        }
+        return;
+    }
     const uvec2 g = gl_GlobalInvocationID.xy;
     if (g.x >= pc.dsize.x * pc.n || g.y >= pc.dsize.y) return;
     const uint i = g.x / pc.dsize.x;

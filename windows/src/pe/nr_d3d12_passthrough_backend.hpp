@@ -79,6 +79,8 @@ struct NetTemporal {
     uint32_t in_srd[8] = {};
     bool out_use_srd = false;
     uint32_t out_srd[8] = {};
+    bool history_use_srd = false;
+    uint32_t history_srd[8] = {};
 };
 
 // What the ACO network becomes on this side: records into the game's list. Both buffers arrive in UNORDERED_ACCESS

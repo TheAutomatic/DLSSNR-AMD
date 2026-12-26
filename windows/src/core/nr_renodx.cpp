@@ -10,6 +10,7 @@
 // included as it is. The shaders are RenoDX's, compiled for Vulkan as RenoDX compiles them.
 #include "nr_path_u8.hpp"
 #include "nr_renodx.hpp"
+#include "nr_il_flags.hpp"
 #include "nrvk.hpp"   // nrvk::blit
 #include "nr_gpu_completion.hpp"
 #include "nr_log.hpp"
@@ -571,7 +572,7 @@ struct Stage::Impl {
              kResolveCommit6Up,   // look_upsample + v6_resolve_commit (HDR, the same)
              kPrepFused,   // Preprocess with RenoDX's SDR encode (mode 3) and decode (mode 4) folded in
              kIl, kIlMv,   // Passes (fast) Interleaved: the slots' increments, the vectors for a slot's older history
-             kIl0, kIlPp,   // Interleaved preset 1 (0.0.8.4's method): its own program, its fill's pyramid
+             kIl0, kIlPp, kIlAg,   // Interleaved preset 1 (0.0.8.4's method): its own program, its fill's pyramid, anti-ghosting helpers
              kIlGa, kIl0Ga,   // kIl / kIl0 with the Style grade in closed form ([Network] Style Grade Acceleration)
              kFovGuides,   // NRSpatialCompression: the game's motion vectors and depth on the packed grid
              kIlCarry16, kIlCarry32, kIlCarryR32,   // (a dynamic resolution) last frame's state into a new size (il_carry.comp)
@@ -648,35 +649,42 @@ struct Stage::Impl {
     bool il_graded_last = false;
     int il_grade_form = 0;   // the Style grade's form last said in the log (1 step by step, 2 closed form)
     Image il_tdbg;   // (research NR_IL_DEBUG=2: each test's own answer; 1 x 1 unless that view is on)
-    Image il_base, il_base2, il_trust, il_inc[2][kIlSlots], il_ring[3], il_comp, il_hist;
+    Image il_base, il_base2, il_trust, il_inc[2][kIlSlots], il_ring[3], il_comp, il_hist, il_splat, il_ctx[2], il_jconf;
     uint32_t il_cur = 0, il_frame = 0, il_ring_cur = 0, il_last[kIlSlots] = {}, il_slots = 0, il_bcur = 0;
-    bool il_valid = false;
+    bool il_valid = false, il_ctx_valid = false;
     uint32_t il_lw = 0, il_lh = 0;   // (the logical NR size its state holds; another: carried - il_carry)
     uint64_t il_carried = 0, st_carried = 0;
     bool il_depth_const = false;   // (il_depth[il_dcur] holds the constant nearness of a frame without the game's depth)
     Stage::NetworkMotion network_motion;   // what Stage::network_motion() reports inside a Network call
-    void ensure_il(VkCommandBuffer cmd, uint32_t lnw, uint32_t lnh, uint32_t slots, uint32_t preset) {
+    void ensure_il(VkCommandBuffer cmd, uint32_t lnw, uint32_t lnh, uint32_t slots, uint32_t preset, bool dbg2) {
         const uint32_t nw = capNW, nh = capNH;   // (made at the capacity; the logical size below)
         if (preset == 1u) { if (!programs[kIl0].pipeline) load(programs[kIl0], "il0", 96, 0x3Bu); }
         else if (!programs[kIl].pipeline) load(programs[kIl], "il", 96, 0x7Bu);
         if (!programs[kIlPp].pipeline) load(programs[kIlPp], "il_pp", 28);
         if (!programs[kIlMv].pipeline) load(programs[kIlMv], "il_mv", 44);
+        if (!programs[kIlAg].pipeline) load(programs[kIlAg], "il_ag", 48);
         const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
         if (il_base.w != nw || il_base.h != nh || il_preset != preset) {
             retire_il(); il_preset = preset;
             il_base = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
             il_base2 = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
             il_trust = make_image(nw, nh, VK_FORMAT_R16_SFLOAT, rw);
-            static const bool dbg2 = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && e[0] == '2'; }();
             il_tdbg = dbg2 ? make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw) : make_image(1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-            for (Image& i : il_ring) i = make_image(nw, nh, VK_FORMAT_R32G32_SFLOAT, rw);
+            for (Image& i : il_ring) i = make_image(nw, nh, VK_FORMAT_R16G16_SFLOAT, rw);
             il_comp = make_image(nw, nh, VK_FORMAT_R16G16_SFLOAT, rw);
             il_hist = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+            il_splat = make_image(nw, nh, VK_FORMAT_R32_UINT, rw);
+            for (Image& i : il_ctx) i = make_image((nw + 1) / 2, (nh + 1) / 2, VK_FORMAT_R8_UNORM, rw);
+            il_jconf = make_image(nw, nh, VK_FORMAT_R16_SFLOAT, rw);
             uint32_t pw = nw, ph = nh;
             for (Image& i : il_dpyr) { pw = (pw + 1) / 2; ph = (ph + 1) / 2; i = make_image(pw, ph, VK_FORMAT_R32G32_SFLOAT, rw); }
             if (preset == 2u) for (Image& i : il_lf) i = make_image(2 * ((nw + 7) / 8), (nh + 7) / 8, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
             il_lf_valid = false;
             for (Image& i : il_depth) i = make_image(nw, nh, VK_FORMAT_R32_SFLOAT, rw);
+        }
+        if (dbg2 && il_tdbg.w != nw) {
+            retire(il_tdbg);
+            il_tdbg = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
         }
         if (il_slots != slots) {
             for (auto& a : il_inc) for (uint32_t i = 0; i < kIlSlots; ++i) {
@@ -711,6 +719,7 @@ struct Stage::Impl {
                 if (!il_carried++) nr::logf("[nr] RenoDX stage: Interleaved's state carried into a new frame size (a dynamic resolution)");
             } else { il_valid = false; il_lf_valid = false; }
             il_depth_const = false;
+            il_ctx_valid = false;
             il_lw = lnw; il_lh = lnh;
         }
         init_fresh(cmd);
@@ -724,13 +733,15 @@ struct Stage::Impl {
     }
     void retire_il() {
         retire(il_base); retire(il_base2); retire(il_trust); retire(il_tdbg); retire(il_comp); retire(il_hist);
+        retire(il_splat); retire(il_jconf);
+        for (Image& i : il_ctx) retire(i);
         for (Image& i : il_lf) retire(i);
         for (Image& i : il_pyr) retire(i);
         for (Image& i : il_dpyr) retire(i);
         for (Image& i : il_depth) retire(i);
         for (auto& a : il_inc) for (Image& i : a) retire(i);
         for (Image& i : il_ring) retire(i);
-        il_valid = false; il_slots = 0; il_pyr_slots = 0; il_preset = 0; il_depth_const = false; il_lw = il_lh = 0;
+        il_valid = false; il_slots = 0; il_pyr_slots = 0; il_preset = 0; il_depth_const = false; il_ctx_valid = false; il_lw = il_lh = 0;
     }
     // Passes (fast)'s images: the fine part (RG16F: the edit's fine part and the answer's lightness) and the guided
     // filter's quarter-size work images; with `feedback` (the method is Feedback / Hybrid) also the feedback's add and
@@ -899,6 +910,36 @@ struct Stage::Impl {
     }
 
     // One descriptor set of `p` with `views[binding]`; every binding the program declares must be given.
+    struct ViewBind { uint32_t binding; VkImageView view; };
+    VkDescriptorSet set_for(const Program& p, const ViewBind* views, size_t n_views, VkDescriptorPool from = VK_NULL_HANDLE) {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = from ? from : pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &p.dsl;
+        VkDescriptorSet set{};
+        check(vkAllocateDescriptorSets(device, &ai, &set), "descriptor set");
+        VkDescriptorImageInfo ii[48];
+        VkWriteDescriptorSet w[48];
+        uint32_t nw = 0;
+        const auto find_view = [&](uint32_t b, VkImageView& out) {
+            for (size_t i = 0; i < n_views; ++i)
+                if (views[i].binding == b) { out = views[i].view; return true; }
+            return false;
+        };
+        for (const auto& [b, t] : p.bindings) {
+            if (t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                throw std::runtime_error("RenoDX stage: buffer binding " + std::to_string(b) + " not given");
+            VkImageView v{};
+            if (!find_view(b, v)) throw std::runtime_error("RenoDX stage: binding " + std::to_string(b) + " not given");
+            if (nw >= 48) throw std::runtime_error("RenoDX stage: too many bindings");
+            ii[nw] = {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet& wd = w[nw];
+            wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wd.dstSet = set; wd.dstBinding = b; wd.descriptorCount = 1; wd.descriptorType = t;
+            wd.pImageInfo = &ii[nw];
+            ++nw;
+        }
+        vkUpdateDescriptorSets(device, nw, w, 0, nullptr);
+        return set;
+    }
     VkDescriptorSet set_for(const Program& p, const std::map<uint32_t, VkImageView>& views,
                             const std::map<uint32_t, VkBuffer>& buffers, VkDescriptorPool from = VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -952,6 +993,24 @@ struct Stage::Impl {
         sets.emplace(key, set);
         return set;
     }
+    VkDescriptorSet S(P p, const ViewBind* views, size_t n_views) {
+        if (borrowed_w0)
+            for (size_t i = 0; i < n_views; ++i)
+                if (views[i].view == borrowed_w0) return set_for(programs[p], views, n_views, borrowed_pool);
+        std::string key = std::to_string(int(p));
+        key.reserve(key.size() + n_views * 20);
+        for (size_t i = 0; i < n_views; ++i) {
+            key += ',';
+            key += std::to_string(views[i].binding);
+            key += ':';
+            key += std::to_string(uint64_t(views[i].view));
+        }
+        const auto it = sets.find(key);
+        if (it != sets.end()) return it->second;
+        const VkDescriptorSet set = set_for(programs[p], views, n_views);
+        sets.emplace(std::move(key), set);
+        return set;
+    }
 
     // The HDR frame read in place and the answer written straight into the output, the game's motion vectors read
     // in place by Detail stability (DLSSNR-AMD: no copy where the images allow it). The views of the game's images
@@ -977,7 +1036,7 @@ struct Stage::Impl {
         if (!b.pool) {
             // (+ Interleaved's: up to 3 sets per slot on a reset frame and 8 slots; a set: 21 sampled and 18 storage images,
             // preset 1's 26 and 15)
-            constexpr uint32_t kBase = 16 + 2 * kMaxUnlockedPasses, kIlSets = 3 * kIlSlots + 8;   // + the HDR frame-as-work0 sets
+            constexpr uint32_t kBase = 16 + 2 * kMaxUnlockedPasses, kIlSets = 3 * kIlSlots + 12;   // + the HDR frame-as-work0 sets
             constexpr uint32_t kSets = kBase + kIlSets;
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8 * kBase + 27 * kIlSets},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12 * kBase + 18 * kIlSets},
@@ -1580,6 +1639,8 @@ Stage::~Stage() {
         m.destroy(*im);
     for (Image* im : {&m.st_fineh, &m.st_fbadd, &m.st_d0, &m.st_d1, &m.st_t0, &m.st_t1, &m.st_g0, &m.st_g1, &m.st_f0[0], &m.st_f0[1], &m.st_f1[0], &m.st_f1[1]}) m.destroy(*im);
     m.destroy(m.il_hist); m.destroy(m.il_base2); m.destroy(m.il_trust); m.destroy(m.il_tdbg);
+    m.destroy(m.il_splat); m.destroy(m.il_jconf);
+    for (auto& i : m.il_ctx) m.destroy(i);
     for (auto& i : m.il_lf) m.destroy(i);
     for (auto& i : m.il_pyr) m.destroy(i);
     for (auto& i : m.il_dpyr) m.destroy(i);
@@ -2365,6 +2426,10 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
         const auto set_of = [&](Impl::P prog, const std::map<uint32_t, VkImageView>& v) {
             return mv_borrowed || (borrow && borrow->depth) ? m.set_for(m.programs[prog], v, {}, borrow->pool) : m.S(prog, v);
         };
+        const auto set_of_arr = [&](Impl::P prog, const Impl::ViewBind* v, size_t n_v) {
+            return mv_borrowed || (borrow && borrow->depth) ? m.set_for(m.programs[prog], v, n_v, borrow->pool) : m.S(prog, v, n_v);
+        };
+        (void)set_of;
         const auto after_network = [&] {
             Impl::memory_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -2375,32 +2440,46 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
             // Both presets share the original input/history path; preset2 stabilizes the displayed result.
             // Passes (fast) Interleaved: one slot a frame (every slot, in order, on a reset = legacy N), its input the
             // frame + the earlier slots' moved increments, the answer the frame + every increment.
-            m.ensure_il(cmd, NW, NH, il_n, il_preset);
+            // NR_IL_DEBUG (research): 1 the moved increments not used shown red, 2 each test in its colour, 3 the game's depth
+            static const int il_debug_env = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && e[0] ? std::atoi(e) : -1; }();
+            const uint32_t il_debug = il_debug_env >= 0 ? uint32_t(il_debug_env) : s.il_debug;
+            m.ensure_il(cmd, NW, NH, il_n, il_preset, il_debug == 2u);
             const bool stable = il_preset == 2u;
             auto il_program = stable ? Impl::kIl : Impl::kIl0;
             // each slot's network reads a history one frame old, made from last frame's increments (NR_IL_HIST=0, research:
             // its own history, several frames old, moved by the composed vectors)
-            static const bool il_fresh_history = [] { const char* e = std::getenv("NR_IL_HIST"); return !(e && e[0] == '0'); }();
+            static const int il_hist_env = [] { const char* e = std::getenv("NR_IL_HIST"); return e && e[0] ? (e[0] == '0' ? 0 : 1) : -1; }();
+            const bool il_fresh_history = il_hist_env >= 0 ? (il_hist_env != 0) : s.il_hist;
             // The anti-ghost set (on; NR_IL_ANTIGHOST=0 turns it off, NR_IL_VTRUST / BOX / FILL / DEPTH=0 one part): moved
             // increments are not used where they belong to something else now - disocclusion by the vectors and by the
             // game's depth (FSR2/3), the picture they were made on gone from the neighbourhood (FSR2's history box) - and
             // are filled from their usable surroundings (push-pull, as frame interpolation fills its holes).
-            static const bool il_ag = [] { const char* e = std::getenv("NR_IL_ANTIGHOST"); return !(e && e[0] == '0'); }();
-            const auto il_switch = [](const char* name) { const char* e = std::getenv(name); return e && e[0] ? e[0] != '0' : il_ag; };
+            static const int il_ag_env = [] { const char* e = std::getenv("NR_IL_ANTIGHOST"); return e && e[0] ? (e[0] == '0' ? 0 : 1) : -1; }();
+            const bool il_ag = il_ag_env >= 0 ? (il_ag_env != 0) : s.il_antighost;
+            const auto il_switch = [&](const char* name, bool ini_val) {
+                const char* e = std::getenv(name);
+                return e && e[0] ? e[0] != '0' : (il_ag && ini_val);
+            };
             // NR_IL_JUDGE=k0,k1 (research): the network's own new increment for this slot against its moved old one - where they
             // disagree (relative difference k0..k1) the other slots' moved increments are not used
-            static const std::pair<bool, std::pair<float, float>> il_judge = [] {
-                const char* e = std::getenv("NR_IL_JUDGE"); float a = 0.6f, b = 1.2f;
-                if (!e || !e[0] || e[0] == '0') {
-                    const char* x = std::getenv("NR_IL_BOX"); a = 0.02f; b = 0.06f;   // (NR_IL_BOX=k0,k1: its range)
-                    if (x && x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) != 2) { a = 0.02f; b = 0.06f; }
-                    return std::make_pair(false, std::make_pair(a, b));
-                }
-                std::sscanf(e, "%f,%f", &a, &b); return std::make_pair(true, std::make_pair(a, b)); }();
+            static const int il_judge_env_set = [] { const char* e = std::getenv("NR_IL_JUDGE"); return e && e[0] ? (e[0] == '0' ? 0 : 1) : -1; }();
+            const bool il_judge_on = il_judge_env_set >= 0 ? (il_judge_env_set != 0) : s.il_judge;
+            float il_box_k0 = s.il_box_k0, il_box_k1 = s.il_box_k1;
+            float il_judge_k0 = s.il_judge_k0, il_judge_k1 = s.il_judge_k1;
+            if (const char* e = std::getenv("NR_IL_JUDGE")) {
+                float a = il_judge_k0, b = il_judge_k1;
+                if (e[0] && e[0] != '0' && std::sscanf(e, "%f,%f", &a, &b) == 2) { il_judge_k0 = a; il_judge_k1 = b; }
+            }
+            if (const char* x = std::getenv("NR_IL_BOX")) {
+                float a = il_box_k0, b = il_box_k1;
+                if (x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) == 2) { il_box_k0 = a; il_box_k1 = b; }
+            }
+            const std::pair<bool, std::pair<float, float>> il_judge = std::make_pair(il_judge_on, std::make_pair(il_judge_k0, il_judge_k1));
             // The game's depth for the disocclusion check (1, 2) and vector dilation (1, 3): NRFastInterleavedDepthDisocclusion picks
             // 1 (on, 0.0.9's) or 3 (off); NR_IL_DEPTH (research) overrides it
             static const int il_depth_env = [] { const char* e = std::getenv("NR_IL_DEPTH"); return e && e[0] ? std::atoi(e) : -1; }();
-            const uint32_t il_depth_mode = il_depth_env >= 0 ? uint32_t(il_depth_env) : !il_ag ? 0u : s.fast_interleaved_depth_disocclusion ? 1u : 3u;
+            const int32_t il_depth_cfg = il_depth_env >= 0 ? il_depth_env : s.il_depth;
+            const uint32_t il_depth_mode = il_depth_cfg >= 0 ? uint32_t(il_depth_cfg) : !il_ag ? 0u : s.fast_interleaved_depth_disocclusion ? 1u : 3u;
             if (il_depth_mode != m.il_depth_mode_said) {   // (the switch, live: said once each time it changes)
                 m.il_depth_mode_said = il_depth_mode;
                 nr::logf("[nr] RenoDX stage: Interleaved depth disocclusion check %s (depth mode %u%s)",
@@ -2435,7 +2514,7 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
             struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, slot, n, flags; float k0, k1; uint32_t dbase[2], dgrid[2];
                      uint32_t styles; float pad0; float inten[4]; } ip{
                 {NW, NH}, {mv_base[0], mv_base[1]}, {fr.motion.width, fr.motion.height}, {mv_scale[0], mv_scale[1]}, 0u, 0u, il_n, 0u,
-                il_judge.second.first, il_judge.second.second, {fr.depth_x, fr.depth_y}, {fr.depth.width ? fr.depth.width : 1u, fr.depth.height ? fr.depth.height : 1u},
+                il_box_k0, il_box_k1, {fr.depth_x, fr.depth_y}, {fr.depth.width ? fr.depth.width : 1u, fr.depth.height ? fr.depth.height : 1u},
                 0u, 0.f, {1.f, 1.f, 1.f, 1.f}};
             // Each pass's Intensity and Style as the session gives them (pass_controls: pass 1's, or the pass's own once its
             // "Same as pass 1" is off; the Intensity always the pass's own). Not plain (a Style, an Intensity other than 1):
@@ -2464,22 +2543,24 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
             // (the increments mean the network's own output or the graded answer: a change between them starts over)
             if (il_graded != m.il_graded_last) { m.il_valid = false; m.il_graded_last = il_graded; }
             bool il_moved = false;   // (a normal frame: the slots' increments were moved, the judge may compare)
-            static const bool il_fill = il_switch("NR_IL_FILL");
+            const bool il_fill = il_switch("NR_IL_FILL", s.il_fill);
             // NR_IL_BOX=k0,k1 (research): not used where last frame's picture they come from is outside this frame's 3 x 3
             // range by k0..k1 (the judge's k0 / k1 are shared: the two are not tried together)
-            static const bool il_box = il_switch("NR_IL_BOX");
+            const bool il_box = il_switch("NR_IL_BOX", s.il_box);
             // The vector test predicts the flow's change over the move (a camera turn's flow is not uniform): 2 (default) the
             // gradient here, at the source and their mean; 1 here only; NR_IL_VLIN=0 as before (rejects static walls in turns)
-            static const uint32_t il_vlin = [] { const char* e = std::getenv("NR_IL_VLIN"); return e && e[0] ? uint32_t(std::atoi(e)) : 2u; }();
+            static const int il_vlin_env = [] { const char* e = std::getenv("NR_IL_VLIN"); return e && e[0] ? std::atoi(e) : -1; }();
+            const uint32_t il_vlin = il_vlin_env >= 0 ? uint32_t(il_vlin_env) : s.il_vlin;
             // NR_IL_VPREV (research): the vector test compares with last frame's vector at the source (il_mv's ring) - 1 only
             // that (fails: a shaking camera changes its velocity every frame), 2 the better of it and this frame's
-            static const uint32_t il_vprev = [] { const char* e = std::getenv("NR_IL_VPREV"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
+            static const int il_vprev_env = [] { const char* e = std::getenv("NR_IL_VPREV"); return e && e[0] ? std::atoi(e) : -1; }();
+            const uint32_t il_vprev = il_vprev_env >= 0 ? uint32_t(il_vprev_env) : s.il_vprev;
             // Content coming in from outside the picture is filled from its neighbours (NR_IL_EDGE=0: left to this frame's slot)
-            static const bool il_edge = il_switch("NR_IL_EDGE");
+            const bool il_edge = il_switch("NR_IL_EDGE", s.il_edge);
             // The fill takes from what lies at the hole's depth (a depth pyramid, joint bilateral; NR_IL_DFILL=0: from all around)
-            static const bool il_dfill = il_switch("NR_IL_DFILL");
-            // NR_IL_DEBUG (research): 1 the moved increments not used shown red, 2 each test in its colour, 3 the game's depth
-            static const uint32_t il_debug = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
+            const bool il_dfill = il_switch("NR_IL_DFILL", s.il_dfill);
+            const bool il_ag_splat = il_ag && depth_view != VK_NULL_HANDLE && (il_depth_mode == 1u || il_depth_mode == 2u);
+            const bool il_ag_jfill = il_fill && il_ag && depth_view != VK_NULL_HANDLE;
             // the network's input: this frame's Base image, where steps 0 / 4 put the slot's input (the proxy kept)
             const auto il_input = [&] {
                 ColourFrame in = p;
@@ -2495,45 +2576,57 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
                 const uint32_t d = m.il_cur, o = d ^ 1u;
                 // NR_IL_TRUST=1 (research, off: no gain on the test sets): the moved increments not used where neither last
                 // frame's moved picture nor the one in place fits this frame's
-                static const bool il_trust = [] { const char* e = std::getenv("NR_IL_TRUST"); return e && e[0] == '1'; }();
+                static const int il_trust_env = [] { const char* e = std::getenv("NR_IL_TRUST"); return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1; }();
+                const bool il_trust = il_trust_env >= 0 ? (il_trust_env != 0) : s.il_trust;
                 ip.mode = mode; ip.slot = slot;
+                ip.k0 = (mode == 1u) ? il_judge_k0 : il_box_k0;
+                ip.k1 = (mode == 1u) ? il_judge_k1 : il_box_k1;
                 // NR_IL_VTRUST=1 (research): not used where the place they come from shows something moving differently now
-                static const bool il_vtrust = il_switch("NR_IL_VTRUST");
+                const bool il_vtrust = il_switch("NR_IL_VTRUST", s.il_vtrust);
                 // NR_IL_FILL=1 (research): increments not used are replaced by their usable neighbours' (a pyramid)
-                ip.flags = (move ? 1u : 0u) | (mode == 0u && move && il_fresh_history ? 2u : 0u) | (move && il_trust ? 4u : 0u) |
-                           268435456u |
-                           (stable && (mode == 6u || mode == 1u) && m.il_lf_valid ? 16u : 0u) |
-                           (stable && depth_view ? 131072u : 0u) |
-                           (move && il_vtrust ? 8u : 0u) | (mode == 1u && il_judge.first && il_moved ? 32u : 0u) |
-                           (il_fill && il_moved ? 64u : 0u) | (move && il_box ? 128u : 0u) |
-                           (mode == 0u && il_fill && il_moved ? 536870912u : 0u) |
-                           (mode == 0u && il_fill && il_moved && il_dfill && depth_view ? 1073741824u : 0u) |
-                           (depth_view && move && (il_depth_mode == 1u || il_depth_mode == 3u) ? 256u : 0u) |
-                           (depth_view && move && (il_depth_mode == 1u || il_depth_mode == 2u) ? 512u : 0u) | (fr.depth_inverted ? 1024u : 0u) |
-                           (il_graded ? 2048u : 0u) |
-                           (mode == 1u && il_moved && (il_trust || il_vtrust || il_box || (depth_view && (il_depth_mode == 1u || il_depth_mode == 2u))) ? 65536u : 0u) |
-                           (mode == 1u && il_moved && il_debug ? 262144u : 0u) | ((mode == 1u && il_moved) || (mode == 0u && move) ? (il_debug == 2u ? 2097152u : 0u) : 0u) |
-                           (mode == 1u && il_moved && il_debug == 3u ? 4194304u : 0u) | (move && il_vlin ? 524288u : 0u) |
-                           (move && il_vlin > 1u ? 1048576u : 0u) | (move && il_vprev == 1u ? 8388608u : 0u) | (move && il_vprev == 2u ? 16777216u : 0u) | (move && il_edge ? 33554432u : 0u) |
-                           (mode == 4u && il_dfill && depth_view ? 67108864u : 0u);
+                using namespace nr::il_flags;
+                ip.flags = (move ? kMove : 0u) | (mode == 0u && move && il_fresh_history ? kFreshHist : 0u) | (move && il_trust ? kTrust : 0u) |
+                           kKeepProxy |
+                           (stable && (mode == 6u || mode == 1u) && m.il_lf_valid ? kStableApply : 0u) |
+                           (stable && depth_view ? kStableDepth : 0u) |
+                           (move && il_vtrust ? kVTrust : 0u) | (mode == 1u && il_judge.first && il_moved ? kJudge : 0u) |
+                           (il_fill && il_moved ? kFill : 0u) | (move && il_box ? kBox : 0u) |
+                           (mode == 0u && il_fill && il_moved ? kPyr0 : 0u) |
+                           (mode == 0u && il_fill && il_moved && il_dfill && depth_view ? kDFill : 0u) |
+                           (depth_view && move && (il_depth_mode == 1u || il_depth_mode == 3u) ? kDepthDilation : 0u) |
+                           (depth_view && move && (il_depth_mode == 1u || il_depth_mode == 2u) ? kDepthDisocc : 0u) | (fr.depth_inverted ? kDepthInverted : 0u) |
+                           (il_ag_splat && move ? kSplat : 0u) |
+                           (il_ag_splat && move && m.il_ctx_valid ? kCtxValid : 0u) |
+                           (il_ag_jfill && il_moved ? kJFill : 0u) |
+                           kLogicalAux |
+                           (il_graded ? kGraded : 0u) |
+                           (mode == 1u && il_moved && (il_trust || il_vtrust || il_box || (depth_view && (il_depth_mode == 1u || il_depth_mode == 2u))) ? kTrustMode1 : 0u) |
+                           (mode == 1u && il_moved && il_debug ? kDebugTrust : 0u) | ((mode == 1u && il_moved) || (mode == 0u && move) ? (il_debug == 2u ? kDebugRgb : 0u) : 0u) |
+                           (mode == 1u && il_moved && il_debug == 3u ? kDebugDepth : 0u) | (move && il_vlin ? kVLinLocal : 0u) |
+                           (move && il_vlin > 1u ? kVLinGlobal : 0u) | (move && il_vprev == 1u ? kVPrev1 : 0u) | (move && il_vprev == 2u ? kVPrev2 : 0u) | (move && il_edge ? kEdge : 0u) |
+                           (mode == 4u && il_dfill && depth_view ? kBilFill : 0u);
                 // slots beyond N: the first slot's images bound in their place (never read or written)
                 // (the network's own input: the proxy, or with SDR [Preprocess] its image apart)
-                std::map<uint32_t, VkImageView> v{{0, fast_input}, {1, m.neural.view}, {2, base.view}, {3, mv_view}, {20, m.il_hist.view},
-                                                  {21, base_prev.view}, {22, m.il_trust.view}, {43, m.il_tdbg.view}};
-                for (uint32_t l = 0; l < 6; ++l) { v[23 + l] = m.il_pyr[l].view; v[37 + l] = m.il_dpyr[l].view; }
-                v[44] = m.il_pyr[0].view; v[45] = m.il_dpyr[0].view;   // (step 0 makes the pyramid's first level)
-                if (stable) { v[46] = m.il_lf[m.il_lfcur ^ 1u].view; v[47] = m.il_lf[m.il_lfcur].view; }
-                v[29] = depth_view ? depth_view : m.il_trust.view;
-                v[30] = m.il_depth[m.il_dcur].view; v[31] = m.il_depth[m.il_dcur ^ 1u].view;
-                v[36] = m.il_ring[(m.il_ring_cur + 2u) % 3u].view;
+                Impl::ViewBind v[48];
+                uint32_t vn = 0;
+                v[vn++] = {0, fast_input}; v[vn++] = {1, m.neural.view}; v[vn++] = {2, base.view}; v[vn++] = {3, mv_view};
+                v[vn++] = {20, m.il_hist.view}; v[vn++] = {21, base_prev.view}; v[vn++] = {22, m.il_trust.view}; v[vn++] = {43, m.il_tdbg.view};
+                for (uint32_t l = 0; l < 6; ++l) { v[vn++] = {23 + l, m.il_pyr[l].view}; v[vn++] = {37 + l, m.il_dpyr[l].view}; }
+                v[vn++] = {44, m.il_pyr[0].view}; v[vn++] = {45, m.il_dpyr[0].view};   // (step 0 makes the pyramid's first level)
+                if (stable) { v[vn++] = {46, m.il_lf[m.il_lfcur ^ 1u].view}; v[vn++] = {47, m.il_lf[m.il_lfcur].view}; }
+                v[vn++] = {29, depth_view ? depth_view : m.il_trust.view};
+                v[vn++] = {30, m.il_depth[m.il_dcur].view}; v[vn++] = {31, m.il_depth[m.il_dcur ^ 1u].view};
+                v[vn++] = {32, m.il_splat.view}; v[vn++] = {33, m.il_ctx[m.il_dcur].view};
+                v[vn++] = {34, m.il_ctx[m.il_dcur ^ 1u].view}; v[vn++] = {35, m.il_jconf.view};
+                v[vn++] = {36, m.il_ring[(m.il_ring_cur + 2u) % 3u].view};
                 for (uint32_t i = 0; i < Impl::kIlSlots; ++i) {
-                    v[4 + i] = m.il_inc[o][i < il_n ? i : 0].view;
-                    v[12 + i] = m.il_inc[d][i < il_n ? i : 0].view;
+                    v[vn++] = {4 + i, m.il_inc[o][i < il_n ? i : 0].view};
+                    v[vn++] = {12 + i, m.il_inc[d][i < il_n ? i : 0].view};
                 }
                 static const bool prof_modes = [] { const char* e = std::getenv("NR_IL_PROFMODES"); return e && e[0] == '1'; }();
                 if (prof_modes) m.mark_name = "il" + std::to_string(mode);
                 m.step_pipeline = mode < 8 ? m.programs[il_program].steps[mode] : VK_NULL_HANDLE;
-                m.dispatch(cmd, il_program, set_of(il_program, v), &ip, sizeof ip, nx, ny);
+                m.dispatch(cmd, il_program, set_of_arr(il_program, v, vn), &ip, sizeof ip, nx, ny);
                 m.step_pipeline = VK_NULL_HANDLE;
                 m.mark_name.clear();
             };
@@ -2542,18 +2635,36 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
                 {NW, NH}, {mv_base[0], mv_base[1]}, {fr.motion.width, fr.motion.height}, {mv_scale[0], mv_scale[1]}, 0u, m.il_ring_cur, 0u};
             const auto vectors = [&](uint32_t mode, uint32_t age) {
                 vp.mode = mode; vp.age = age;
-                m.dispatch(cmd, Impl::kIlMv, set_of(Impl::kIlMv, {{0, mv_view}, {1, m.il_ring[0].view}, {2, m.il_ring[1].view},
-                    {3, m.il_ring[2].view}, {4, m.il_ring[0].view}, {5, m.il_ring[1].view}, {6, m.il_ring[2].view}, {7, m.il_comp.view}}),
-                    &vp, sizeof vp, nx, ny);
+                const Impl::ViewBind vv[8] = {{0, mv_view}, {1, m.il_ring[0].view}, {2, m.il_ring[1].view},
+                    {3, m.il_ring[2].view}, {4, m.il_ring[0].view}, {5, m.il_ring[1].view}, {6, m.il_ring[2].view}, {7, m.il_comp.view}};
+                m.dispatch(cmd, Impl::kIlMv, set_of_arr(Impl::kIlMv, vv, 8), &vp, sizeof vp, nx, ny);
             };
             if (!il_fresh_history || il_vprev) vectors(0u, 0u);
-            if (depth_view) { depth_layout(true); m.il_dcur ^= 1u; il(5u, 0u, false); m.il_depth_const = false; }
+            const auto ag_dispatch = [&](uint32_t ag_mode) {
+                struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, n, flags, pad0; } ag{
+                    {NW, NH}, {mv_base[0], mv_base[1]}, {fr.motion.width, fr.motion.height}, {mv_scale[0], mv_scale[1]},
+                    ag_mode, il_n, nr::il_flags::kLogicalAux | (depth_view && (il_depth_mode == 1u || il_depth_mode == 3u) ? 256u : 0u), 0u};
+                Impl::ViewBind av[23];
+                uint32_t an = 0;
+                av[an++] = {0, m.il_splat.view}; av[an++] = {1, mv_view}; av[an++] = {2, m.il_depth[m.il_dcur].view};
+                av[an++] = {3, m.il_ctx[m.il_dcur].view}; av[an++] = {4, fast_input}; av[an++] = {5, m.il_trust.view};
+                av[an++] = {22, m.il_jconf.view};
+                for (uint32_t i = 0; i < Impl::kIlSlots; ++i) {
+                    av[an++] = {6 + i, m.il_inc[m.il_cur][i < il_n ? i : 0].view};
+                    av[an++] = {14 + i, m.il_inc[m.il_cur ^ 1u][i < il_n ? i : 0].view};
+                }
+                const uint32_t gw = ag_mode == 2u ? (((NW + 1u) / 2u) + 15u) / 16u : nx;
+                const uint32_t gh = ag_mode == 2u ? (((NH + 1u) / 2u) + 15u) / 16u : ny;
+                m.dispatch(cmd, Impl::kIlAg, set_of_arr(Impl::kIlAg, av, an), &ag, sizeof ag, gw, gh);
+            };
+            if (depth_view) { depth_layout(true); m.il_dcur ^= 1u; il(5u, 0u, false); m.il_depth_const = false; if (il_ag_splat) ag_dispatch(2u); }
             else if (stable && !m.il_depth_const) {
                 il(5u, 0u, false); m.il_dcur ^= 1u; il(5u, 0u, false);
                 m.il_depth_const = true;
             }
             if (reset || !m.il_valid) {
                 m.il_lf_valid = false;
+                m.il_ctx_valid = false;
                 if (depth_view) depth_layout(false);   // (the game's depth back before the network reads it)
                 m.network_motion = Stage::NetworkMotion{false, {}, {}, il_graded};
                 for (uint32_t j = 0; j < il_n; ++j) {
@@ -2567,21 +2678,33 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
                 const uint32_t slot = m.il_frame % il_n, age = std::min(m.il_frame - m.il_last[slot], 3u);   // (age: NR_IL_HIST=0 only)
                 if (!il_fresh_history) vectors(1u, age);
                 il(3u, slot, true); il_moved = true;
+                if (il_ag_splat) ag_dispatch(1u);
                 il(0u, slot, true);
                 if (il_fill) {
                     // the pyramid of the usable moved increments (this frame's, written by mode 0), then the fill
                     const bool dfill = il_dfill && depth_view;
-                    uint32_t sw = NW, sh = NH;
-                    for (uint32_t l = 0; l < 6; ++l) {
+                    uint32_t sw = (NW + 1) / 2, sh = (NH + 1) / 2;   // (step 0 made the first level)
+                    for (uint32_t l = 1; l < 6;) {
+                        const bool pair = (l + 1 < 6);
                         const uint32_t dw = (sw + 1) / 2, dh = (sh + 1) / 2;
-                        if (l == 0) { sw = dw; sh = dh; continue; }   // (step 0 made the first level)
-                        struct { uint32_t ssize[2], dsize[2], mode, n, flags; } pp{{sw, sh}, {dw, dh}, l ? 1u : 0u, il_n, dfill ? 1u : 0u};
-                        std::map<uint32_t, VkImageView> v{{0, m.il_trust.view}, {9, m.il_pyr[l ? l - 1 : 1].view}, {10, m.il_pyr[l].view},
-                                                          {11, m.il_depth[m.il_dcur].view}, {12, m.il_dpyr[l ? l - 1 : 1].view}, {13, m.il_dpyr[l].view}};
-                        for (uint32_t i = 0; i < Impl::kIlSlots; ++i) v[1 + i] = m.il_inc[m.il_cur][i < il_n ? i : 0].view;
-                        m.dispatch(cmd, Impl::kIlPp, set_of(Impl::kIlPp, v), &pp, sizeof pp, (dw * il_n + 15) / 16, (dh + 15) / 16);
-                        sw = dw; sh = dh;
+                        struct { uint32_t ssize[2], dsize[2], mode, n, flags; } pp{{sw, sh}, {dw, dh}, pair ? 2u : 1u, il_n, dfill ? 1u : 0u};
+                        Impl::ViewBind pv[16];
+                        uint32_t pn = 0;
+                        pv[pn++] = {0, m.il_trust.view}; pv[pn++] = {9, m.il_pyr[l - 1].view}; pv[pn++] = {10, m.il_pyr[l].view};
+                        pv[pn++] = {11, m.il_depth[m.il_dcur].view}; pv[pn++] = {12, m.il_dpyr[l - 1].view}; pv[pn++] = {13, m.il_dpyr[l].view};
+                        pv[pn++] = {14, m.il_pyr[pair ? l + 1 : l].view}; pv[pn++] = {15, m.il_dpyr[pair ? l + 1 : l].view};
+                        for (uint32_t i = 0; i < Impl::kIlSlots; ++i) pv[pn++] = {1 + i, m.il_inc[m.il_cur][i < il_n ? i : 0].view};
+                        const uint32_t gx = pair ? (((dw + 15) / 16) * il_n) : ((dw * il_n + 15) / 16);
+                        m.dispatch(cmd, Impl::kIlPp, set_of_arr(Impl::kIlPp, pv, pn), &pp, sizeof pp, gx, (dh + 15) / 16);
+                        if (pair) {
+                            sw = (dw + 1) / 2; sh = (dh + 1) / 2;
+                            l += 2;
+                        } else {
+                            sw = dw; sh = dh;
+                            ++l;
+                        }
                     }
+                    if (il_ag_jfill) ag_dispatch(3u);
                     il(4u, slot, true);
                 }
                 if (depth_view) depth_layout(false);
@@ -2600,6 +2723,7 @@ uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const 
                 m.il_last[slot] = m.il_frame++;
             }
             m.il_ring_cur = (m.il_ring_cur + 1u) % 3u;
+            m.il_ctx_valid = il_ag_splat;
         } else {
             invoke_network(k, p, n, reset);
         }
