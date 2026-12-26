@@ -365,7 +365,7 @@ mkdir -p -- "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED"
 cp -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta \
     linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256 linux/build/delta_weights.py \
     "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED/"
-cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py "$pkg/"
+cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py LICENSE NOTICE "$pkg/"
 chmod +x "$pkg/install.sh" "$mt/extract_model.sh"
 # compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).
 # layoutSchema goes up when the package's folder layout changes. Nothing of NR reads it.

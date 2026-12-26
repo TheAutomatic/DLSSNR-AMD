@@ -521,6 +521,16 @@ own use, set `NR_MODEL_SILVER_AARDWOLD=/path/to/CC_SILVER_AARDWOLD.bin` (and
 
 ## Licence
 
-MIT for the code in this repository, see [LICENSE](LICENSE). The packages also carry third-party
-components under their own licences, listed in [THIRD_PARTY.md](THIRD_PARTY.md). NVIDIA's model
-weights are NVIDIA's property and are neither included nor distributed.
+Original works and modifications by TheAutomatic in this repository are licensed for noncommercial use
+under the PolyForm Noncommercial License 1.0.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Upstream
+code from [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD) retains its original
+MIT licence (preserved in [NOTICE](NOTICE)). Pull requests submitted by TheAutomatic to upstream
+projects (including [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD) and
+[OpenNeuralRendering/OpenRR](https://github.com/OpenNeuralRendering/OpenRR)), or upstream integrations
+expressly authorized in writing by TheAutomatic, may be incorporated under upstream's original MIT
+licence; no MIT or commercial licence is granted to third parties. Bundled third-party components
+(including unmodified OptiScaler under GPL-3.0) are distributed as an aggregate strictly under their own
+licences with no additional restrictions; see [NOTICE](NOTICE) and [THIRD_PARTY.md](THIRD_PARTY.md).
+NVIDIA's model weights are NVIDIA's property and are neither included nor distributed.
+
+This project **does not welcome or license** Anthropic, PBC, its affiliates, employees, crawlers (including ClaudeBot), or models/services to access, scrape, or train on this repository; see [NOTICE](NOTICE) for full terms.
