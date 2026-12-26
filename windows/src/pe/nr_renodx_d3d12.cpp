@@ -2490,8 +2490,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 if (hdr_proxy_aliased) use_alias(cmd, alias_a_active, alias_a_dirty, hdr_proxy.res);
                 uav[1] = tv(hdr_proxy, true);
             } else if (lin_enc_use_lin) {
-                if (alias_heap_a && (neural_aliased || alias_a_dirty))
-                    use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
+                if (alias_heap_a) use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
                 uav[1] = bv(lin_proxy, uint64_t(lin_pitch(NW, 8)) * NH * 8, true, true);
             } else {
                 uav[1] = tv(proxy, true);
@@ -2670,7 +2669,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
             continue;
         }
         // 3a. encode: the running image -> the proxy at the network's extent.
-        if (fast_lin && !direct_io && !v6_tiled_io && !(lin_enc_fused && k == 0) && alias_heap_a && (neural_aliased || alias_a_dirty))
+        if (fast_lin && !direct_io && !v6_tiled_io && !(lin_enc_fused && k == 0) && alias_heap_a)
             use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
         if (v6) {
             if (!(lin_enc_fused && k == 0)) {
@@ -2795,8 +2794,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 tex_direct_io = true;
             }
             if (!fast_lin && !tex_direct_io) {
-                if (alias_heap_a && (neural_aliased || alias_a_dirty))
-                    use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
+                if (alias_heap_a) use_alias(cmd, alias_a_active, alias_a_dirty, lin_proxy);
                 if ((NW & 31u) == 0) {
                     ensure(cmd, net_in.res, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     ensure(cmd, lin_proxy, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2896,8 +2894,7 @@ uint32_t Stage::Impl::record(ID3D12GraphicsCommandList* cmd, const Frame& f_in, 
                 ensure(cmd, net_in.res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 ensure(cmd, neural.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             } else if (!direct_io) {
-                if (alias_heap_b && (look_out_aliased || alias_b_dirty))
-                    use_alias(cmd, alias_b_active, alias_b_dirty, lin_neural);
+                if (alias_heap_b) use_alias(cmd, alias_b_active, alias_b_dirty, lin_neural);
                 ensure(cmd, lin_proxy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 ensure(cmd, lin_neural, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
