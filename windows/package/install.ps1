@@ -1,4 +1,4 @@
-# DLSSNR-AMD Windows installer (run by install.bat)
+﻿# DLSSNR-AMD Windows installer (run by install.bat)
 #
 #   install.bat                      a window asks for the game's exe, then for the route
 #   install.bat <game exe or its folder> [optiscaler|reshade-feeder|reshade-feeder-dx9|reshade-feeder-vulkan|remove|logs]
@@ -125,6 +125,10 @@ if ($bits -eq 32 -and $Route -eq 'optiscaler') { Fail '32-bit games use the resh
 if ($Route -notin @('remove', 'logs') -and $bits -ne $PackageBits) {
     $other = if ($bits -eq 32) { 'i686' } else { 'x86_64' }
     Fail "This is the $PackageBits-bit package and the game is $bits-bit: install with the package ending in -$other.zip."
+}
+if ($Route -eq 'optiscaler' -and
+    -not (Test-Path -LiteralPath (Join-Path $here 'optiscaler\release\OptiScaler.dll') -PathType Leaf)) {
+    Fail 'The OptiScaler runtime is missing. Use the full DLSSNR-AMD-Vulkan-Windows-*-x86_64.zip package, not the RedOtter-dlssnr-* launcher update archive.'
 }
 $reshadeDll = "ReShade$bits.dll"
 $addon = "dlssnr_amd.addon$bits"

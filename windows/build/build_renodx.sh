@@ -64,7 +64,7 @@ par compile_shader "$glslang" -V --target-env vulkan1.3 -Iwindows/shaders/renodx
 # Single-pass strengthening, shared by the two routes' RenoDX Stage.
 # (a dynamic resolution) last frame's Interleaved / fast-pass state carried into a new frame size (ours): three formats
 for v in "16f:" "32f:-DCARRY_32F" "r32f:-DCARRY_R32F"; do
-    par compile_shader "$glslang" -V --target-env vulkan1.3 ${v#*:} linux/shaders/renodx-fast/il_carry.comp -o "$out/renodx_il_carry${v%%:*}.spv"
+    par compile_shader "$glslang" -V --target-env vulkan1.3 ${v#*:} windows/shaders/renodx-fast/il_carry.comp -o "$out/renodx_il_carry${v%%:*}.spv"
 done
 for k in st_fb_in st_prep st_box st_apply il il0 il_mv il_pp; do
     par compile_shader "$glslang" -V --target-env vulkan1.3 -Iwindows/shaders/renodx-fast windows/shaders/renodx-fast/$k.comp -o "$out/renodx_$k.spv"

@@ -47,6 +47,9 @@ common=(-std=c++17 -O2 -DNDEBUG -Itoolchain/Vulkan-Headers/include -Ilinux/src -
 # (NR_RESHADE_ROUTE: these are the ReShade add-on's objects, all of them - the route's defaults, nr_fast_passes.hpp)
 common+=(-DNR_RESHADE_ROUTE=1)
 par "$cxx" "${common[@]}" "${NR_PRODUCT_DEFINES[@]}" -c linux/src/core/nr_runtime.cpp -o "$out/nr_runtime.o"
+# ReShade's headers include <Windows.h>; the case shim maps that onto mingw's.
+par "$cxx" "${common[@]}" -idirafter linux/src/pe/reshade_compat -I"$reshade_inc" -I"$minhook/include" \
+    -Iartifacts/ref/DLSS5-Feeder/external/imgui -Ilinux/src/ui -c linux/src/pe/nr_reshade_addon.cpp -o "$out/reshade_addon.o"
 par "$cxx" "${common[@]}" -c linux/src/core/nr_native_plan.cpp -o "$out/nr_native_plan.o"
 par "$cxx" "${common[@]}" -c linux/src/core/nr_renodx.cpp -o "$out/nr_renodx.o"
 par "$cxx" "${common[@]}" -c linux/src/core/nr_frame_reuse.cpp -o "$out/nr_frame_reuse.o"   # NRFrameReuse
@@ -58,9 +61,6 @@ par "$cxx" "${common[@]}" -I"$minhook/include" -c linux/src/pe/nr_pe_vkdevice.cp
 par "$cxx" "${common[@]}" -c linux/src/pe/nr_pe_session.cpp -o "$out/session.o"
 par "$cxx" "${common[@]}" -c linux/src/pe/nr_pe_config.cpp -o "$out/config.o"
 par "$cxx" "${common[@]}" -c linux/src/pe/nr_screenshot.cpp -o "$out/screenshot.o"
-# ReShade's headers include <Windows.h>; the case shim maps that onto mingw's.
-par "$cxx" "${common[@]}" -Ilinux/src/pe/reshade_compat -I"$reshade_inc" -I"$minhook/include" \
-    -Iartifacts/ref/DLSS5-Feeder/external/imgui -Ilinux/src/ui -c linux/src/pe/nr_reshade_addon.cpp -o "$out/reshade_addon.o"
 for unit in hook buffer trampoline; do
     par "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/$unit.c" -o "$out/mh_$unit.o"
 done
@@ -368,8 +368,8 @@ cp -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta
 cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py LICENSE NOTICE "$pkg/"
 chmod +x "$pkg/install.sh" "$mt/extract_model.sh"
 # compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).
-# layoutSchema goes up when the package's folder layout changes. Nothing of NR reads it.
-printf '{\n  "component": "dlssnr",\n  "layoutSchema": 1\n}\n' > "$pkg/compat.json"
+# layoutSchema goes up when the package's folder layout changes (2: 0.1.2 drops int4/ and updates RDNA4 networks). Nothing of NR reads it.
+printf '{\n  "component": "dlssnr",\n  "layoutSchema": 2,\n  "minLauncherVersion": "2.3.1-alpha1"\n}\n' > "$pkg/compat.json"
 
 # NR_SIGN=1: every Windows binary without a signature of its own signed with a self-signed certificate made for this
 # build (linux/build/sign_pe.py; some games load only signed DLLs and do not ask by whom)
@@ -387,3 +387,15 @@ tar -C "$pkg" -czf "$out/$archive" .
 mv -f -- "$out/$archive" "linux/package/$archive"   # one copy only; package-build/ is scratch
 du -sh -- "$pkg"
 sha256sum -- "linux/package/$archive"
+
+if [[ "$arch" == x86_64 ]]; then
+    # Slim RedOtter launcher hot-update package (omits optiscaler/release/).
+    pkg_launcher="$out/package-launcher-x86_64"
+    rm -rf -- "$pkg_launcher"; cp -a --reflink=auto -- "$pkg" "$pkg_launcher"
+    rm -rf -- "$pkg_launcher/optiscaler/release" "$pkg_launcher/optiscaler/OptiScaler_LICENSE.txt" "$pkg_launcher/optiscaler/OptiScaler_SOURCE.txt"
+    launcher_archive="RedOtter-dlssnr-linux64-$version.tar.gz"
+    tar -C "$pkg_launcher" -czf "$out/$launcher_archive" .
+    mv -f -- "$out/$launcher_archive" "linux/package/$launcher_archive"
+    du -sh -- "$pkg_launcher"
+    sha256sum -- "linux/package/$launcher_archive"
+fi

@@ -73,6 +73,9 @@ common=(-std=c++17 -O2 -DNDEBUG -DNR_BUILD_STAMP="\"$stamp\"" -Itoolchain/Vulkan
 common+=(-DNR_RESHADE_ROUTE=1)
 [[ "${NR_INT4:-1}" == 1 ]] && common+=(-DNR_INT4=1)
 par "$cxx" "${common[@]}" "${NR_PRODUCT_DEFINES[@]}" -c windows/src/core/nr_runtime.cpp -o "$out/nr_runtime.o"
+# ReShade's headers include <Windows.h>; the case shim maps that onto mingw's.
+par "$cxx" "${common[@]}" -idirafter windows/src/pe/reshade_compat -I"$reshade_inc" -I"$minhook/include" \
+    -Iartifacts/ref/DLSS5-Feeder/external/imgui -Iwindows/src/ui -c windows/src/pe/nr_reshade_addon.cpp -o "$out/reshade_addon.o"
 par "$cxx" "${common[@]}" -c windows/src/core/nr_native_plan.cpp -o "$out/nr_native_plan.o"
 par "$cxx" "${common[@]}" -c windows/src/core/nr_renodx.cpp -o "$out/nr_renodx.o"
 par "$cxx" "${common[@]}" -c windows/src/core/nr_wilsjo2.cpp -o "$out/nr_wilsjo2.o"   # its Stage: HUD FIX and the wilsjo2 layers
@@ -87,9 +90,6 @@ par "$cxx" "${common[@]}" -c windows/src/pe/nr_pe_d3d12split.cpp -o "$out/d3d12s
 par "$cxx" "${common[@]}" -c windows/src/pe/nr_pe_config.cpp -o "$out/config.o"
 par "$cxx" "${common[@]}" -c windows/src/pe/nr_screenshot.cpp -o "$out/screenshot.o"
 par "$cxx" "${common[@]}" -c windows/src/core/nr_frame_reuse.cpp -o "$out/nr_frame_reuse.o"   # NRFrameReuse (the session's)
-# ReShade's headers include <Windows.h>; the case shim maps that onto mingw's.
-par "$cxx" "${common[@]}" -idirafter windows/src/pe/reshade_compat -I"$reshade_inc" -I"$minhook/include" \
-    -Iartifacts/ref/DLSS5-Feeder/external/imgui -Iwindows/src/ui -c windows/src/pe/nr_reshade_addon.cpp -o "$out/reshade_addon.o"
 for unit in hook buffer trampoline; do
     par "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/$unit.c" -o "$out/mh_$unit.o"
 done
@@ -368,9 +368,9 @@ for f in install.ps1 README.txt; do
 done
 sed -i 's/$/\r/' "$pkg/install.bat"
 # compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).
-# layoutSchema goes up when the package's folder layout changes (2: the ACO data in aco/rdna4/ and aco/rdna3/). Nothing of
-# NR reads it.
-printf '{\n  "component": "dlssnr",\n  "layoutSchema": 2\n}\n' > "$pkg/compat.json"
+# layoutSchema goes up when the package's folder layout changes (2: aco/rdna4/ and aco/rdna3/;
+# 3: 0.1.2 adds CC_*_OPTIMIZED/rdna3/, model-tools/gpu-ids.txt, and RDNA4 *_RDNA4.bin split). Nothing of NR reads it.
+printf '{\n  "component": "dlssnr",\n  "layoutSchema": 3,\n  "minLauncherVersion": "2.3.8-alpha1"\n}\n' > "$pkg/compat.json"
 
 # Two packages, as Linux has them: x86_64 (64-bit games, every route) and i686 (32-bit games: the ReShade routes). The
 # i686 one is the same folder without OptiScaler (64-bit only) and with the 32-bit loader, DXVK, ReShade and add-on in
@@ -401,29 +401,69 @@ done
 left=$(find "$pkg" "$pkg32" \( -name __pycache__ -o -name '*.pyc' \) -print)
 [[ -z "$left" ]] || { echo "Python bytecode in the package:" >&2; echo "$left" >&2; exit 1; }
 
+# Slim RedOtter launcher hot-update package (RedOtter-dlssnr-win64-<ver>.zip): drops the bundled
+# OptiScaler runtime (optiscaler/release/) so automatic launcher updates stay small while preserving
+# optiscaler/asi (dlssnr-amd.asi), shaders/ACO, reshade, dxvk, vulkan, model-tools, CC_*_OPTIMIZED,
+# and compat.json, and bundles the 8 signed 32-bit compat files from $pkg32 so RedOtter downloads
+# only one Windows archive. Derived after sign_pe.py and layout/bytecode gates so it inherits signed
+# binaries, layoutSchema 3 compat.json, clean aco/{rdna3,rdna4}, and zero Python bytecode.
+pkg_launcher="$out/package-launcher-x86_64"
+rm -rf -- "$pkg_launcher"; cp -a --reflink=auto -- "$pkg" "$pkg_launcher"
+rm -rf -- "$pkg_launcher/optiscaler/release" "$pkg_launcher/optiscaler/OptiScaler_LICENSE.txt" "$pkg_launcher/optiscaler/OptiScaler_SOURCE.txt"
+mkdir -p -- "$pkg_launcher/reshade/vk-override/implicit_layer" "$pkg_launcher/dxvk/x86" "$pkg_launcher/vulkan/x86"
+cp -- "$pkg32/reshade/ReShade32.dll" "$pkg32/reshade/dlssnr_amd.addon32" "$pkg_launcher/reshade/"
+cp -- "$pkg32/reshade/vk-override/implicit_layer/ReShade32.json" "$pkg_launcher/reshade/vk-override/implicit_layer/"
+cp -- "$pkg32/dxvk/d3d9.dll" "$pkg32/dxvk/dxgi.dll" "$pkg_launcher/dxvk/x86/"
+cp -- "$pkg32/vulkan/vulkan-1.dll" "$pkg32/vulkan/Vulkan-Loader-LICENSE.txt" "$pkg32/vulkan/Vulkan-Loader-PATCHES.diff" "$pkg_launcher/vulkan/x86/"
+for rel in \
+    reshade/ReShade32.dll \
+    reshade/dlssnr_amd.addon32 \
+    reshade/vk-override/implicit_layer/ReShade32.json \
+    dxvk/x86/d3d9.dll \
+    dxvk/x86/dxgi.dll \
+    vulkan/x86/vulkan-1.dll \
+    vulkan/x86/Vulkan-Loader-LICENSE.txt \
+    vulkan/x86/Vulkan-Loader-PATCHES.diff; do
+    [[ -f "$pkg_launcher/$rel" ]] || { echo "$pkg_launcher: missing bundled 32-bit compat file: $rel" >&2; exit 1; }
+done
+
 # ---- archive ------------------------------------------------------------------------------------
 # A version that already says preview or alpha (v0.0.4-win-preview, v0.1.1-alpha) gets no -preview.
 preview=-preview; [[ "$stamp" == *preview* || "$stamp" == *alpha* ]] && preview=
-# both zips at once (linux/build/parallel.sh's par: one compressor each), then moved and listed in order
-zip_py='
+archive_targets=(
+    "DLSSNR-AMD-Vulkan-Windows-$stamp$preview-x86_64|$pkg"
+    "DLSSNR-AMD-Vulkan-Windows-$stamp$preview-i686|$pkg32"
+    "RedOtter-dlssnr-win64-$stamp|$pkg_launcher"
+)
+if command -v 7z >/dev/null; then
+    for entry in "${archive_targets[@]}"; do
+        name=${entry%%|*}
+        dir=${entry#*|}
+        rm -f -- "$out/$name.zip"
+        ( cd "$dir" && 7z a -tzip -mm=Deflate -mx=6 -mmt="$NR_JOBS" -bd "$out/$name.zip" . > /dev/null )
+    done
+else
+    # all three zips at once (windows/build/parallel.sh's par: one compressor each)
+    zip_py='
 import os, sys, zipfile
 root, dst = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
     for d, _, files in sorted(os.walk(root)):
         for f in sorted(files):
             full = os.path.join(d, f)
             z.write(full, os.path.relpath(full, root))
 '
-for a in x86_64 i686; do
-    name="DLSSNR-AMD-Vulkan-Windows-$stamp$preview-$a"
-    dir=$pkg; [[ $a == i686 ]] && dir=$pkg32
-    rm -f -- "$out/$name.zip"
-    par python3 -c "$zip_py" "$dir" "$out/$name.zip"
-done
-par_wait
-for a in x86_64 i686; do
-    name="DLSSNR-AMD-Vulkan-Windows-$stamp$preview-$a"
-    dir=$pkg; [[ $a == i686 ]] && dir=$pkg32
+    for entry in "${archive_targets[@]}"; do
+        name=${entry%%|*}
+        dir=${entry#*|}
+        rm -f -- "$out/$name.zip"
+        par python3 -c "$zip_py" "$dir" "$out/$name.zip"
+    done
+    par_wait
+fi
+for entry in "${archive_targets[@]}"; do
+    name=${entry%%|*}
+    dir=${entry#*|}
     mv -f -- "$out/$name.zip" "windows/package/$name.zip"
     du -sh -- "$dir"
     sha256sum -- "windows/package/$name.zip"
