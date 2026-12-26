@@ -293,6 +293,9 @@ struct Temporal {
     // colour (and depth) for the caller's own images; see Impl::DirectSrc.
     std::vector<VkBuffer> pre_buffers, post_buffers;
     nrvk::Context::Image hist_store[2]{};
+    // 1x1 placeholder images for Delta+BasePrev+Depth bindings (11/12) when !hp.
+    nrvk::Context::Image base_prev[2]{};
+    nrvk::Context::Image base_store[2]{};
     // the post block's history, reconstructed by the pre block (RGBA32F storage,
     // model extent) when the package has the *hp variants; else an empty image.
     nrvk::Context::Image hpass{};
@@ -381,6 +384,8 @@ struct Temporal {
         for (auto& e : extra) { e.sampler = VK_NULL_HANDLE; ctx.destroy(e); }   // (the sampler is history's)
         extra.clear();
         if (hpass.handle) ctx.destroy(hpass);
+        for (unsigned c = 0; c < 2; ++c)
+            if (base_prev[c].handle) ctx.destroy(base_prev[c]);
         // flow0_sampled aliases flow[0]; only its sampler is ours to free.
         if (motion_sampler) vkDestroySampler(ctx.device, motion_sampler, nullptr);
         if (motion_point_sampler) vkDestroySampler(ctx.device, motion_point_sampler, nullptr);
@@ -1008,7 +1013,7 @@ struct Runtime::Impl {
         if (!d.pool) {
             const VkDescriptorPoolSize sizes[] = {
                 {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4}};
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4}};
             VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             pi.maxSets = 2; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
             ok = vkCreateDescriptorPool(dev, &pi, nullptr, &d.pool) == VK_SUCCESS;
@@ -1060,7 +1065,7 @@ struct Runtime::Impl {
             d.post[0] = t.hp ? kernel_set(dev, d.pool, post_k, t.post_buffers,
                                           {&surf0, written, &cim, &mim, &t.hist(c), &t.hpass})
                              : kernel_set(dev, d.pool, post_k, t.post_buffers,
-                                          {&surf0, written, &cim, &mim, &t.hist(c)});
+                                          {&surf0, written, &cim, &mim, &t.hist(c), &t.base_prev[c], &t.base_store[c ^ 1u], &dim});
             ok = d.pre[0] && d.post[0];
             }
         }
@@ -2058,8 +2063,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             impl_->depth_copy.create(s.ctx, (adapters / "runtime_depth.spv").string(), {}, 24,
                                      {&t.depth, &depth_store});
         }
-        t.params = s.ctx.buffer(48);
-        t.pre_params = s.ctx.buffer(48);
+        t.params = s.ctx.buffer(64);
+        t.pre_params = s.ctx.buffer(64);
 
         for (unsigned p = 0; p < 2; ++p) {
             for (unsigned k = 0; k < kTemporalLevels; ++k) {
@@ -2103,6 +2108,15 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         }
         nrvk::Context::Image (&hist_store)[2] = t.hist_store;
         hist_store[0] = storage_of(t.hist(0)); hist_store[1] = storage_of(t.hist(1));
+        if (!t.hp) {
+            for (unsigned c = 0; c < 2; ++c) {
+                t.base_prev[c] = s.ctx.image(1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, true);
+                vkDestroySampler(s.ctx.device, t.base_prev[c].sampler, nullptr);
+                t.base_prev[c].sampler = linear_sampler();
+                s.ctx.transition(t.base_prev[c], VK_IMAGE_LAYOUT_GENERAL);
+                t.base_store[c] = storage_of(t.base_prev[c]);
+            }
+        }
         t.pre_buffers = {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle,
                          s.noise_buf.handle, t.pre_params.handle};   // binding 5: the noise table (image_input.glsl)
         t.post_buffers = {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle,
@@ -2126,7 +2140,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                 ? std::vector<nrvk::Context::Image*>{&s.surf0, t.pingpong ? &hist_store[c ^ 1u] : &s.surf1, &s.tex_in,
                                                      &t.flow0_sampled, &t.hist(c), &t.hpass}
                 : std::vector<nrvk::Context::Image*>{&s.surf0, t.pingpong ? &hist_store[c ^ 1u] : &s.surf1, &s.tex_in,
-                                                     &t.flow0_sampled, &t.hist(c)};
+                                                     &t.flow0_sampled, &t.hist(c), &t.base_prev[c], &t.base_store[c ^ 1u], &t.depth};
             post.create(s.ctx, (shaders / (post_name + ".spv")).string(),
                         {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle,
                          t.params.handle},
@@ -3307,7 +3321,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         // Controls::pre_history. A closed gate is what the original does without a history: the pre's history features
         // hold this frame's colour, the post blends nothing in (its arithmetic then the production one).
         const float post_strength = c.history_strength >= 0.f ? std::clamp(c.history_strength, 0.f, 1.f) : t.history_strength;
-        float params[12] = {gate && post_strength > 0.f ? 1.0f : 0.0f,
+        float params[16] = {gate && post_strength > 0.f ? 1.0f : 0.0f,
                                   engine ? engine->motion_scale_x : 1.0f,
                                   engine ? engine->motion_scale_y : 1.0f,
                                   post_strength * impl_->post_blend_scale,
@@ -3317,7 +3331,12 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                                   mv_direct ? float(engine->motion.width) / float(mtw) : 1.0f,
                                   mv_direct ? float(engine->motion.height) / float(mth) : 1.0f,
                                   mv_direct ? float(engine->motion_x) / float(mtw) : 0.0f,
-                                  mv_direct ? float(engine->motion_y) / float(mth) : 0.0f};
+                                  mv_direct ? float(engine->motion_y) / float(mth) : 0.0f,
+                                  // Vulkan runtime binds 1x1 base_prev placeholders; Delta+BasePrev+Depth runs on D3D12 passthrough.
+                                  0.0f,
+                                  have_depth ? 1.0f : 0.0f,
+                                  have_depth && engine->depth_inverted ? 1.0f : 0.0f,
+                                  0.0f};
         VkBufferMemoryBarrier b[2]{{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}};
         for (int i = 0; i < 2; ++i) {
             b[i].srcAccessMask=VK_ACCESS_SHADER_READ_BIT;b[i].dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;

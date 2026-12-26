@@ -4452,6 +4452,7 @@ bool reuse_settings_equal(const renodx::Settings& a, const renodx::Settings& b) 
            a.chained_history==b.chained_history &&
            a.noise_every_frame==b.noise_every_frame &&
            a.pre_history==b.pre_history && a.post_history==b.post_history &&
+           a.history_antighost==b.history_antighost &&
            a.debug_view==b.debug_view &&
            a.skin_independent==b.skin_independent &&
            a.present_encoding==b.present_encoding &&
@@ -4724,6 +4725,7 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
         ck.automatic_mask = own ? rs.pass_auto_mask[k - 1] : rs.auto_mask;
         ck.seed_fixed = !rs.noise_every_frame;
         ck.pre_history = rs.pre_history;
+        ck.history_antighost = rs.history_antighost;
         if (rs.skin_independent && ck.automatic_mask) {
             ck.local_structure = std::min(ck.local_structure, 1.0f);
             if (ck.skin_structure < 0.0f) ck.skin_structure = 1.0f;
@@ -4806,7 +4808,7 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
                     if (nm.history.image) e.history=nm.history;
                     if (nm.depth.image) { e.depth=nm.depth; e.depth_x=e.depth_y=0; }   // (NRSpatialCompression: packed)
                     const bool grade=rt->style_grade_active();
-                    if (nm.raw) { c.intensity=1; rt->set_style_grade(false); }
+                    if (nm.raw) { c.intensity=1; c.history_antighost=0; rt->set_style_grade(false); }
                     const uint32_t start=k*steps;
                     if (tail && cut<=start) cur=tail;
                     if (tail && cur!=tail && cut<start+steps) {
@@ -4946,7 +4948,7 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
             controls.history_strength = (1.0f / float(reuse->gap())) * (controls.history_strength >= 0.f ? controls.history_strength : 1.f);
         // Interleaved composes the passes itself: the network's own output, no Intensity compose, no grade (the Style
         // stays: the network takes it as an input too)
-        if (nm.raw) { controls.intensity = 1.0f; rt->set_style_grade(false); }
+        if (nm.raw) { controls.intensity = 1.0f; controls.history_antighost = 0; rt->set_style_grade(false); }
         if (time_net) controls.network_timestamp = [&](VkCommandBuffer c, bool begin) {
             // (parts run now - PresentPieces: each part a pair of this recording's slot, as a pass's)
             for (uint32_t r = 0; !reuse_split.now && r < reuse_split.rest_count; ++r) if (c == reuse_split.rest[r]) {   // (parts 3..: pairs of their own)

@@ -162,6 +162,8 @@ struct Controls {
     // vectors, as input features. Off: it runs as with no history (its gate closed; the history image is still written
     // for the post block). The post block's blend is history_strength's: 0 closes its gate.
     bool pre_history = true;
+    // Network pre/post history anti-ghosting mode (NRHistoryAntiGhost): 0 off (upstream), 1 Delta+BasePrev+Depth.
+    uint32_t history_antighost = 0;
     bool model_capture_allowed = true; // an outer multipass host arms only its final pass
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;

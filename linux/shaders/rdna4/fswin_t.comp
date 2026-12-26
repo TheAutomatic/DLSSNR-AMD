@@ -1562,7 +1562,7 @@ layout(set = 0, binding = 0, std430) NR_COH readonly buffer BlendE4M3x4 {
 #ifndef NR_TEMPORAL_HPASS
 #define NR_TEMPORAL_HPASS 0
 #endif
-layout(set=0,binding=5,std430) readonly buffer NrTemporal { vec4 nr_temporal[3]; };
+layout(set=0,binding=5,std430) readonly buffer NrTemporal { vec4 nr_temporal[4]; };
 #if NR_OUT0_NOFORMAT
 // The answer image's format comes from its view: the runtime hands the post
 // block an image in the frame's own format when the store converts exactly as
@@ -1585,6 +1585,11 @@ layout(set=0,binding=10) uniform sampler2D nr_history;
 #if NR_TEMPORAL_HPASS
 // the history the pre block reconstructed for this pixel (image_input.glsl).
 layout(set=0,binding=11,rgba32f) uniform readonly image2D nr_hpass;
+#else
+// Delta+BasePrev+Depth: previous frame's raw input RGB + nearness (a), and current depth.
+layout(set=0,binding=11) uniform sampler2D nr_base_prev;
+layout(set=0,binding=12,rgba16f) uniform writeonly image2D nr_base_store;
+layout(set=0,binding=13) uniform sampler2D nr_depth;
 #endif
 #include "temporal_history.glsl"
 #else
@@ -3498,33 +3503,110 @@ void main() {
 #endif
     vec3 rgb=clamp(base+o*0.25,vec3(0.0),vec3(1.0));
 #ifdef NR_TEMPORAL_HISTORY
+    // Runtime-selectable history anti-ghosting via nr_temporal[3].x:
+    // 0 = Off (upstream), 1 = Delta+BasePrev+Depth.
+    const bool delta_hist_post=nr_temporal[3].x>0.5;
+    float nr_cur_near=0.0;
+#if !NR_TEMPORAL_HPASS
+    if(delta_hist_post && nr_temporal[3].y!=0.0) {
+        const float d_cur=textureLod(nr_depth,uv,0.0).r;
+        nr_cur_near=nr_temporal[3].z!=0.0?d_cur:(1.0-d_cur);
+    }
+#endif
     // The original's temporal blend, gated by the same host-resolved term the
     // pre block uses: with the gate closed this is exactly the production
     // arithmetic, which is what lets the first frame stay byte-identical.
     float w=0.0;
     if(nr_temporal[0].x!=0.0) {
+        const bool delta_hist=delta_hist_post;
 #if NR_TEMPORAL_HPASS
-        const vec3 hist=imageLoad(nr_hpass,pixel).rgb;
+        const vec4 hist4=imageLoad(nr_hpass,pixel);
 #else
         const vec2 mv=textureLod(nr_motion,uv*nr_temporal[2].xy+nr_temporal[2].zw,0.0).xy*nr_temporal[0].yz;
         const vec2 extent=nr_temporal[1].xy;
-        const vec3 hist=nr_history_5tap(nr_history,(uv+mv)*extent,vec2(0.5),
-                                        extent-0.5,1.0/extent);
+        const vec2 hpos=(uv+mv)*extent;
+        const vec4 hist4=delta_hist
+            ? textureLod(nr_history,clamp(hpos,vec2(0.5),extent-0.5)/extent,0.0)
+            : vec4(nr_history_5tap(nr_history,hpos,vec2(0.5),extent-0.5,1.0/extent),0.0);
 #endif
+        const vec3 hist=hist4.rgb;
         // ex2(x * -log2 e) then rcp(1 + that): the original's sigmoid, verbatim.
         w=clamp(1.0/(1.0+exp(-ow))*clamp(nr_temporal[0].w,0.0,1.0),0.0,1.0);
-        rgb=mix(rgb,hist,w);
-#ifdef NR_DIAG_HISTOUT
+#ifndef NR_DIAG_HISTOUT
+        vec3 hist_use=hist;
+        if(delta_hist) {
+            const ivec2 nr_shi=textureSize(nr_src,0)-1;
+            vec3 lo_rgb=base, hi_rgb=base;
+            const vec3 ycc0=vec3(0.25*base.r+0.5*base.g+0.25*base.b, 0.5*base.r-0.5*base.b, -0.25*base.r+0.5*base.g-0.25*base.b);
+            vec3 ycc_sum=ycc0, ycc_sum2=ycc0*ycc0;
+            for(int dy=-1;dy<=1;++dy) {
+                for(int dx=-1;dx<=1;++dx) {
+                    if(dx==0 && dy==0) continue;
+                    const vec3 nc=texelFetch(nr_src,clamp(pixel+ivec2(dx,dy),ivec2(0),nr_shi),0).rgb;
+                    lo_rgb=min(lo_rgb,nc);
+                    hi_rgb=max(hi_rgb,nc);
+                    const vec3 yc=vec3(0.25*nc.r+0.5*nc.g+0.25*nc.b, 0.5*nc.r-0.5*nc.b, -0.25*nc.r+0.5*nc.g-0.25*nc.b);
+                    ycc_sum+=yc;
+                    ycc_sum2+=yc*yc;
+                }
+            }
+            const float lspan=max(hi_rgb.r-lo_rgb.r,max(hi_rgb.g-lo_rgb.g,hi_rgb.b-lo_rgb.b));
+            const float k_adapt=0.035*smoothstep(0.06,0.30,lspan);
+#if !NR_TEMPORAL_HPASS
+            const vec2 fpos=clamp(hpos,vec2(0.5),extent-0.5)-0.5;
+            const vec2 b0f=floor(fpos);
+            const vec2 wf=fpos-b0f;
+            const ivec2 b0=ivec2(b0f);
+            const ivec2 bhi=ivec2(extent)-1;
+            const vec4 bp00=texelFetch(nr_base_prev,clamp(b0,ivec2(0),bhi),0);
+            const vec4 bp10=texelFetch(nr_base_prev,clamp(b0+ivec2(1,0),ivec2(0),bhi),0);
+            const vec4 bp01=texelFetch(nr_base_prev,clamp(b0+ivec2(0,1),ivec2(0),bhi),0);
+            const vec4 bp11=texelFetch(nr_base_prev,clamp(b0+ivec2(1,1),ivec2(0),bhi),0);
+            const vec3 bp_rgb=mix(mix(bp00.rgb,bp10.rgb,wf.x),mix(bp01.rgb,bp11.rgb,wf.x),wf.y);
+            const vec3 o_rgb=max(bp_rgb-hi_rgb,lo_rgb-bp_rgb);
+            const float t_rgb=1.0-smoothstep(0.018+k_adapt,0.055+k_adapt*1.5,max(o_rgb.r,max(o_rgb.g,o_rgb.b)));
+            const vec3 mu=ycc_sum*(1.0/9.0);
+            const vec3 sd=sqrt(max(ycc_sum2*(1.0/9.0)-mu*mu,vec3(0.0)));
+            const vec3 bp_ycc=vec3(0.25*bp_rgb.r+0.5*bp_rgb.g+0.25*bp_rgb.b, 0.5*bp_rgb.r-0.5*bp_rgb.b, -0.25*bp_rgb.r+0.5*bp_rgb.g-0.25*bp_rgb.b);
+            const vec3 dev=abs(bp_ycc-mu);
+            const float ey=max(dev.x-1.50*sd.x,0.0);
+            const float ec=max(max(dev.y-1.40*sd.y,dev.z-1.40*sd.z),0.0);
+            const float t_ycc_y=1.0-smoothstep(0.035+k_adapt,0.095+k_adapt*1.5,ey);
+            const float t_ycc_c=1.0-smoothstep(0.014,0.042,ec);
+            float t_depth=1.0;
+            if(nr_temporal[3].y!=0.0) {
+                const float np=max(max(bp00.a,bp10.a),max(bp01.a,bp11.a));
+                const float r_d=(np-nr_cur_near)/max(nr_cur_near,1e-7);
+                t_depth=1.0-smoothstep(0.05,0.20,r_d);
+            }
+            const float t_bp=min(min(t_rgb,min(t_ycc_y,t_ycc_c)),t_depth);
+#else
+            const vec3 nr_lw=vec3(0.2126,0.7152,0.0722);
+            const float prev_lum=clamp(hist4.a,0.0,1.0);
+            const float lo_l=dot(lo_rgb,nr_lw), hi_l=dot(hi_rgb,nr_lw);
+            const float out_l=max(prev_lum-hi_l,lo_l-prev_lum);
+            const float t_bp=1.0-smoothstep(0.020+k_adapt,0.060+k_adapt*1.5,out_l);
+#endif
+            const vec3 cur_delta=rgb-base;
+            const vec3 d_del=abs(hist-cur_delta);
+            const float err_del=max(d_del.r,max(d_del.g,d_del.b));
+            const float t_del=1.0-smoothstep(0.040+k_adapt,0.110+k_adapt*1.5,err_del);
+            const float trust=min(t_bp,t_del);
+            const vec3 max_d=abs(cur_delta)+vec3(0.015+k_adapt*0.5);
+            const vec3 hist_clamped=clamp(hist,-max_d,max_d);
+            hist_use=clamp(base+hist_clamped,vec3(0.0),vec3(1.0));
+            w*=trust;
+        }
+        rgb=mix(rgb,hist_use,w);
+#else
         rgb=hist;   // diagnostic: the post's history reconstruction as the answer
 #endif
     }
     // The network's own image - the blended one the original stores - before
-    // the application strength. This distinction is read out of the original's
-    // Evaluate: history is a copy of the buffer the *model* wrote, while the
-    // composition that produces the application output is a separate pass. Its
-    // alpha carries the blend weight so a test can look at what the network
-    // asked for; nothing downstream reads the history's alpha.
-    const vec4 network=vec4(rgb,w);
+    // the application strength. In Delta+BasePrev+Depth mode (nr_temporal[3].x > 0.5),
+    // store the signed edit (rgb - base) and input luma in alpha.
+    const bool nr_dh=delta_hist_post;
+    const vec4 network=vec4(nr_dh?(rgb-base):rgb, nr_dh?dot(base,vec3(0.2126,0.7152,0.0722)):w);
 #endif
     // **Unconditional, because the DLL's is.** The blend variant's epilogue is
     // `out2 = sat(src + sat(Intensity) * (nr - src))` (artifacts/ptx/000df0e0.ptx,
@@ -3603,6 +3685,9 @@ void main() {
 #endif
 #ifdef NR_TEMPORAL_HISTORY
     imageStore(nr_out1,pixel,network);
+#if !NR_TEMPORAL_HPASS
+    if(nr_temporal[3].x>0.5) imageStore(nr_base_store,pixel,vec4(base,nr_cur_near));
+#endif
 #elif NR_DIAG_POSTSTORE == 0 && !NR_POST_NO_OUT1
     // NR_POST_NO_OUT1: nothing reads this copy of the answer - every consumer
     // takes surf0, and the temporal variant writes its own history above.

@@ -43,7 +43,7 @@ layout(set=0,binding=7) uniform sampler2D nr_tex;
 // Element 0's first component is the whole of the original's gate, resolved on the host:
 // the first-frame latch, DLSSNR.Reset and whether a motion source exists at all.
 // The shader does not re-derive it; there is one place that decision is made.
-layout(set=0,binding=6,std430) readonly buffer NrTemporal { vec4 nr_temporal[3]; };
+layout(set=0,binding=6,std430) readonly buffer NrTemporal { vec4 nr_temporal[4]; };
 layout(set=0,binding=7) uniform sampler2D nr_tex;
 layout(set=0,binding=8) uniform sampler2D nr_motion;
 layout(set=0,binding=9) uniform sampler2D nr_history;
@@ -137,8 +137,33 @@ void nr_prepare_features() {
         // the allocation and its base in [2]), or the estimator's field ([2] = 1, 1, 0, 0).
         const vec2 mv = textureLod(nr_motion,muv*nr_temporal[2].xy+nr_temporal[2].zw,0.0).xy*nr_temporal[0].yz;
         const vec2 extent = nr_temporal[1].xy;
-        const vec3 hist = nr_history_5tap(nr_history,(uv+mv)*extent,vec2(0.5),
-                                          extent-0.5,1.0/extent);
+        // Runtime-selectable history anti-ghosting via nr_temporal[3].x:
+        // 0 = Off (upstream), 1 = Delta+BasePrev+Depth.
+        const bool delta_hist = nr_temporal[3].x > 0.5;
+        const vec2 hpos = (uv+mv)*extent;
+        const vec4 hist4 = delta_hist
+            ? textureLod(nr_history,clamp(hpos,vec2(0.5),extent-0.5)/extent,0.0)
+            : vec4(nr_history_5tap(nr_history,hpos,vec2(0.5),extent-0.5,1.0/extent),0.0);
+        const vec3 hist_raw = hist4.rgb;
+        vec3 hist = hist_raw;
+        if (delta_hist) {
+            const vec3 nr_lw = vec3(0.2126,0.7152,0.0722);
+            const float cur_lum = dot(rgba.rgb,nr_lw);
+            const float prev_lum = clamp(hist4.a,0.0,1.0);
+            const ivec2 nr_p = ivec2(sx, sy);
+            const ivec2 nr_hi = ivec2(int(sw)-1, int(sh)-1);
+            const float nl_l = dot(texelFetch(nr_tex,clamp(nr_p+ivec2(-1,0),ivec2(0),nr_hi),0).rgb,nr_lw);
+            const float nl_r = dot(texelFetch(nr_tex,clamp(nr_p+ivec2( 1,0),ivec2(0),nr_hi),0).rgb,nr_lw);
+            const float nl_u = dot(texelFetch(nr_tex,clamp(nr_p+ivec2( 0,-1),ivec2(0),nr_hi),0).rgb,nr_lw);
+            const float nl_d = dot(texelFetch(nr_tex,clamp(nr_p+ivec2( 0, 1),ivec2(0),nr_hi),0).rgb,nr_lw);
+            const float lo = min(cur_lum,min(min(nl_l,nl_r),min(nl_u,nl_d)));
+            const float hi = max(cur_lum,max(max(nl_l,nl_r),max(nl_u,nl_d)));
+            const float lspan = hi - lo;
+            const float k_adapt = 0.035 * smoothstep(0.06,0.30,lspan);
+            const float out_l = max(prev_lum - hi, lo - prev_lum);
+            const float trust = 1.0 - smoothstep(0.020 + k_adapt, 0.060 + k_adapt * 1.5, out_l);
+            hist = clamp(rgba.rgb + hist_raw * trust, vec3(0.0), vec3(1.0));
+        }
         const f16vec3 hcentered = f16vec3(f16vec3(hist)-f16vec3(0.5));
         const vec3 hn = vec3(f16vec3(hcentered*NR_F16(0.125)));
         f[7]=hn.x;f[8]=hn.y;f[9]=hn.z;
