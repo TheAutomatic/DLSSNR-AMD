@@ -12,6 +12,7 @@
 #include "pe/nr_engine_panel.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -19,11 +20,28 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nr::control_ui {
 
 enum class Route { kOptiScaler, kReShade, kOptiScalerPresent };
+// ABI-safe layout helpers and Stage 2 controls defined in nr_control_pages.hpp (they use its MSVC-table ImVec2
+// wrappers); forward-declared here so templates like draw_key_in resolve them while nr_d3d12_passthrough_panel.cpp
+// compiles cleanly with nr_control_ui.hpp alone.
+inline float text_width(const char* t);
+inline float room_x();
+inline void draw_row_label_fit(const char* label, float min_control_w);
+inline bool toggle_row(const char* label, bool* v, bool with_help = true);
+inline bool slider_row_float(const char* label, const char* fmt, float* v, float lo, float hi,
+                             bool* deactivated = nullptr, bool with_reset = false, bool with_help = false,
+                             const char* mark_key = nullptr);
+inline bool slider_row_int(const char* label, int* v, int lo, int hi,
+                           bool* deactivated = nullptr, bool with_reset = false, bool with_help = false,
+                           const char* mark_key = nullptr);
+inline bool segmented_row(const char* label, const std::pair<int, const char*>* items, int count,
+                          int* value, int shown_value, const char* preview, bool with_help = true,
+                          const char* mark_key = nullptr);
 // A layer with frame reuse on, on the ReShade route: left out with this (the add-on does not run frame reuse)
 inline const char* reshade_reuse_reason() { return NR_N("Frame reuse requires the OptiScaler Present route."); }
 
@@ -86,12 +104,13 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
     static std::map<int, float> pending;
     static std::map<int, std::string> text;
     const int id = table == renodx_keys::kKeys ? i : 1000 + i;   // another table's keys after the RenoDX ones
+    const bool has_help = k.help && *k.help;
     bool changed = false;
     ImGui::PushID(id);
     switch (k.kind) {
         case renodx_keys::kBool: {
             bool v = a.b(i);
-            if (ImGui::Checkbox(tr(k.label), &v)) { a.b(i) = v; changed = true; }
+            if (toggle_row(tr(k.label), &v, has_help)) { a.b(i) = v; changed = true; }
             test_mark(k.name);
             break;
         }
@@ -114,22 +133,18 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
                     }
                     if (o.size() == items.size()) items.swap(o);
                 }
-                const bool opened = ImGui::BeginCombo(tr(k.label), tr(shown));
-                if (!opened) test_mark(k.name);   // (open: the last item is its list's window)
-                if (opened) {
-                    for (const auto& [n, name] : items) {
-                        if (*name == '~') continue;
-                        if (ImGui::Selectable(tr(name), n == v) && n != v) { a.u(i) = uint32_t(n); changed = true; }
-                        test_mark(k.name, n);
-                    }
-                    ImGui::EndCombo();
+                int sel = v;
+                if (segmented_row(tr(k.label), items.data(), int(items.size()), &sel, shown_v, tr(shown), has_help, k.name)) {
+                    a.u(i) = uint32_t(sel);
+                    changed = true;
                 }
             } else {
                 auto it = pending.find(id);
                 int v = it != pending.end() ? int(it->second) : int(a.u(i));
-                if (ImGui::SliderInt(tr(k.label), &v, int(k.lo), int(hi), "%d", ImGuiSliderFlags_AlwaysClamp)) pending[id] = float(v);
-                test_mark(k.name);
-                if (ImGui::IsItemDeactivatedAfterEdit() && pending.count(id)) {
+                bool deact = false;
+                if (slider_row_int(tr(k.label), &v, int(k.lo), int(hi), &deact, true, has_help, k.name))
+                    pending[id] = float(v);
+                if (deact && pending.count(id)) {
                     a.u(i) = uint32_t(pending[id]); pending.erase(id); changed = true;
                 }
             }
@@ -140,9 +155,10 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
             float v = it != pending.end() ? it->second : a.f(i);
             char fmt[8];
             std::snprintf(fmt, sizeof fmt, "%%.%uf", unsigned(k.decimals));
-            if (ImGui::SliderFloat(tr(k.label), &v, k.lo, k.hi, fmt, ImGuiSliderFlags_AlwaysClamp)) pending[id] = v;
-            test_mark(k.name);
-            if (ImGui::IsItemDeactivatedAfterEdit() && pending.count(id)) {
+            bool deact = false;
+            if (slider_row_float(tr(k.label), fmt, &v, k.lo, k.hi, &deact, true, has_help, k.name))
+                pending[id] = v;
+            if (deact && pending.count(id)) {
                 a.f(i) = pending[id]; pending.erase(id); changed = true;
             }
             break;
@@ -152,7 +168,13 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
             std::string& t = it != text.end() ? it->second : (text[id] = a.s(i));
             char buf[64];
             std::snprintf(buf, sizeof buf, "%s", t.c_str());
-            if (ImGui::InputText(tr(k.label), buf, sizeof buf)) t = buf;
+            const float u = ImGui::GetFontSize() / 17.f;
+            const float spacing = ImGui::GetStyle().ItemSpacing.x;
+            const float help_w = has_help ? text_width(tr("(?)")) + spacing : 0.f;
+            draw_row_label_fit(tr(k.label), 60.f * u + help_w + 1.f);
+            ImGui::SetNextItemWidth(std::max(std::floor(room_x() - help_w), 60.f * u));
+            if (ImGui::InputText("##text", buf, sizeof buf)) t = buf;
+            test_mark(k.name);
             if (ImGui::IsItemDeactivatedAfterEdit()) { a.s(i) = t; text.erase(id); changed = true; }
             else if (!ImGui::IsItemActive()) text.erase(id);
             break;
@@ -167,7 +189,7 @@ bool draw_key_in(const renodx_keys::Key* table, int i, A& a, float hi_limit = 0.
             changed = true;
         }
     }
-    help(k.help);
+    if (has_help) help(k.help);
     ImGui::PopID();
     return changed;
 }
@@ -380,7 +402,12 @@ bool draw_renodx(A& a, Route route, bool running, const std::function<void()>& s
                 const int method = key_index("NRFastMethod");
                 const uint32_t m = std::min(a.u(method), 4u);
                 const char* names[] = {NR_N("Interleaved"), NR_N("Extrapolation"), NR_N("Feedback"), NR_N("Hybrid"), NR_N("Edit strength")};
-                if (ImGui::BeginCombo(tr("Method"), tr(names[m]))) {
+                const float u = ImGui::GetFontSize() / 17.f;
+                const float spacing = ImGui::GetStyle().ItemSpacing.x;
+                const float help_w = text_width(tr("(?)")) + spacing;
+                draw_row_label_fit(tr("Method"), 60.f * u + help_w + 1.f);
+                ImGui::SetNextItemWidth(std::max(std::floor(room_x() - help_w), 60.f * u));
+                if (ImGui::BeginCombo("##fastmethod", tr(names[m]))) {
                     for (uint32_t j = 0; j < 5; ++j) {
                         ImGui::BeginDisabled((j == 0 || j == 2 || j == 3) && !have_motion);
                         if (ImGui::Selectable(tr(names[j]), m == j)) { a.u(method) = j; changed = true; }
