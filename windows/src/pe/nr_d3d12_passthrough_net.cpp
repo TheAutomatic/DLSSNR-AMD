@@ -58,7 +58,7 @@ void touch_recording(nr::gpu::Uses& uses, const nr::gpu::Ticket& rec) {
 }
 bool recordings_done(const nr::gpu::Uses& uses) {
     return std::all_of(uses.tickets.begin(), uses.tickets.end(), [](const auto& t) {
-        return d3d12_direct::completed(t);
+        return d3d12_direct::completed(t) || (t && t->removed());
     });
 }
 
@@ -306,18 +306,11 @@ struct Built {
         nr::gpu::Ticket uses[kRing];   // each buffer owns its slots, including grown blocks and other extents
     };
     std::vector<Upload> upload;
-    // The execution completion token: this record's frame number, copied back once the model's dispatches have
-    // run. A slot of it is written again only once the GPU has executed the record that last held it, so a copy
-    // still waiting in an unsubmitted list never reads a newer number; a stack deep enough to outrun the block
-    // gets a larger one, and the old block stays alive until the last record that reads it has run.
-    ID3D12Resource* exec_token = nullptr;
-    uint64_t* exec_token_map = nullptr;
-    uint64_t token_slots = 0;
-    ID3D12Resource* done = nullptr;       // readback buffer: [0..kDoneSlots) for copy completion, [kDoneSlots..2*kDoneSlots) for execution completion
+    // Model resources retire against all recording tickets. A maximum frame
+    // number cannot prove completion of older lists submitted out of order.
+    ID3D12Resource* done = nullptr;
     uint64_t* copy_map = nullptr;
-    uint64_t* exec_map = nullptr;
     int64_t copied = -1;                  // newest frame where parameter copy to GPU has finished (upload slots recyclable)
-    int64_t executed = -1;                // newest frame where all model dispatches have finished on GPU (resources releasable)
     int64_t last_frame = -1;              // newest frame recorded into this Built; -1: none
     nr::gpu::Uses gpu;
     void refresh_copied(uint64_t max_f) {
@@ -326,14 +319,6 @@ struct Built {
             const uint64_t v = copy_map[s];
             if (v != ~uint64_t(0) && v <= max_f && (v % kDoneSlots) == s && int64_t(v) > copied)
                 copied = int64_t(v);
-        }
-    }
-    void refresh_executed(uint64_t max_f) {
-        if (!exec_map) return;
-        for (uint32_t s = 0; s < kDoneSlots; ++s) {
-            const uint64_t v = exec_map[s];
-            if (v != ~uint64_t(0) && v <= max_f && (v % kDoneSlots) == s && int64_t(v) > executed)
-                executed = int64_t(v);
         }
     }
     uint32_t tables = 0;                          // per frame: the noise jobs (the frame that makes the table) + dispatches
@@ -356,8 +341,6 @@ struct Built {
             if (u.map) u.buf->Unmap(0, nullptr);
             release(u.buf);
         }
-        if (exec_token_map) exec_token->Unmap(0, nullptr);
-        release(exec_token);
         if (copy_map) done->Unmap(0, nullptr);
         release(done);
         release(act); release(wgt); release(wgt_upload); release(stand); release(noise); release(sink); release(table);
@@ -664,22 +647,13 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
         u.map = static_cast<uint8_t*>(m);
         b->upload.push_back(std::move(u));
     }
-    b->exec_token = buffer(device, D3D12_HEAP_TYPE_UPLOAD, kDoneSlots * 8, D3D12_RESOURCE_STATE_GENERIC_READ, false);
-    if (!b->exec_token) { *why = "the execution completion token buffer could not be made"; return nullptr; }
-    b->token_slots = kDoneSlots;
-    {
-        void* m = nullptr;
-        if (FAILED(b->exec_token->Map(0, nullptr, &m)) || !m) { *why = "the execution completion token could not be mapped"; return nullptr; }
-        b->exec_token_map = static_cast<uint64_t*>(m);
-    }
-    b->done = buffer(device, D3D12_HEAP_TYPE_READBACK, kDoneSlots * 16, D3D12_RESOURCE_STATE_COPY_DEST, false);
+    b->done = buffer(device, D3D12_HEAP_TYPE_READBACK, kDoneSlots * 8, D3D12_RESOURCE_STATE_COPY_DEST, false);
     if (!b->done) { *why = "the completion readback could not be made"; return nullptr; }
     {
         void* m = nullptr;
         if (FAILED(b->done->Map(0, nullptr, &m)) || !m) { *why = "the completion readback could not be mapped"; return nullptr; }
         b->copy_map = static_cast<uint64_t*>(m);
-        b->exec_map = b->copy_map + kDoneSlots;
-        std::memset(b->copy_map, 0xFF, kDoneSlots * 16);   // never a frame number
+        std::memset(b->copy_map, 0xFF, kDoneSlots * 8);   // never a frame number
     }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     nr::pe::log("[d3d12] network %s for %ux%u (working %ux%u): %zu dispatches, %zu kernels + temporal %s / %s%s, %zu noise jobs, "
@@ -1250,30 +1224,6 @@ public:
         // records into one not-yet-submitted command list each keep their own tables, however many there are.
         const uint64_t frame = frames_;
         b->refresh_copied(frame);
-        // This record's execution token, into a slot whose previous holder the GPU has executed. A stack of many
-        // passes records that many frames into one still-unsubmitted list, so the block grows when the CPU has
-        // outrun it; the old one is retired behind the completion of the last record that reads it. Done before
-        // anything of this record is claimed, so a failure here leaves the stage exactly as it was.
-        if (frame >= b->token_slots && int64_t(frame - b->token_slots) > b->executed && b->exec_token) {
-            const uint64_t slots = b->token_slots * 2;
-            ID3D12Resource* grown = buffer(device_, D3D12_HEAP_TYPE_UPLOAD, slots * 8, D3D12_RESOURCE_STATE_GENERIC_READ, false);
-            void* tm = nullptr;
-            if (!grown || FAILED(grown->Map(0, nullptr, &tm)) || !tm) {
-                release(grown);
-                release(noise_made);
-                *why = "the execution completion token could not be made";
-                return false;
-            }
-            RetiredUse rt;
-            rt.net = current_shared_;
-            rt.upload = b->exec_token;
-            rt.uses = b->gpu;
-            rt.frame = b->last_frame;   // the last record that reads the old block (-1: none did)
-            retire_upload_.push_back(std::move(rt));
-            b->exec_token = grown;
-            b->exec_token_map = static_cast<uint64_t*>(tm);
-            b->token_slots = slots;
-        }
         Built::Upload* slot_buf = nullptr;
         uint32_t slot_i = 0;
         const nr::gpu::Ticket record_ticket = d3d12_direct::book(cmd);
@@ -1370,8 +1320,6 @@ public:
         const uint64_t slot_off = uint64_t(slot_i) * (b->slot_bytes + 8);
         uint8_t* ring = slot_buf->map + slot_off;
         std::memcpy(ring + b->slot_bytes, &frame, 8);
-        const uint64_t token_off = (frame % b->token_slots) * 8;
-        b->exec_token_map[token_off / 8] = frame;
         std::vector<const Built::Kern*> kern(b->tables, nullptr);
         const uint32_t hist_format = f16 ? kFormatRgba16f : kFormatRgba32f;
         auto table = [&](uint32_t i, const Built::Kern& k, const std::vector<uint8_t>& push, uint32_t gx, uint32_t gy,
@@ -1592,8 +1540,6 @@ public:
             cmd->EndQuery(queries_, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4 + 1);
             cmd->ResolveQueryData(queries_, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4, 2, stamps_, uint64_t(ts) * 32);
         }
-        cmd->CopyBufferRegion(b->done, (kDoneSlots + uint64_t(frame % kDoneSlots)) * 8,
-                              b->exec_token, token_off, 8);
         if (temporal_.have_motion) {
             fs->latch = true;
             if (!ext_hist) fs->hcur ^= 1u;

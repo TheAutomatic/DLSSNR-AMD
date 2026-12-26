@@ -1086,15 +1086,7 @@ void stamp_bookings_locked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
             { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] D3D12 bridge: a queue's completion fence could not be signalled: the recordings it ran then are never taken as finished (what they use stays)"); }
             continue;
         }
-        ID3D12Fence* fence = f->fence;
-        fence->AddRef();
-        const uint64_t value = f->value;
-        it->second->submitted([fence, value] {
-            const uint64_t v = fence->GetCompletedValue();
-            const bool done = v != UINT64_MAX && v >= value;
-            if (done) fence->Release();   // the wait owns one reference while it is pending
-            return done;
-        });
+        it->second->submitted(nr::gpu::Recording::fence_wait(f->fence, f->value));
     }
 }
 
@@ -1207,10 +1199,7 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
             { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] D3D12 bridge: a queue's completion fence could not be signalled: NR's recordings handed over then are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
             continue;
         }
-        f->fence->AddRef();
-        const auto fence = std::shared_ptr<ID3D12Fence>(f->fence, [](ID3D12Fence* x) { x->Release(); });
-        const uint64_t value = f->value;
-        t->submitted([fence, value] { const uint64_t v = fence->GetCompletedValue(); return v != UINT64_MAX && v >= value; });
+        t->submitted(nr::gpu::Recording::fence_wait(f->fence, f->value));
     }
     if (!g_recordings.empty()) {
         for (UINT i = 0; i < n; ++i) {
@@ -1223,15 +1212,7 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
                 { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] D3D12 bridge: a queue's completion fence could not be signalled: the recordings it ran then are never taken as finished (what they use stays)"); }
                 continue;
             }
-            ID3D12Fence* fence = f->fence;
-            fence->AddRef();
-            const uint64_t value = f->value;
-            it->second->submitted([fence, value] {
-                const uint64_t v = fence->GetCompletedValue();
-                const bool done = v != UINT64_MAX && v >= value;
-                if (done) fence->Release();
-                return done;
-            });
+            it->second->submitted(nr::gpu::Recording::fence_wait(f->fence, f->value));
         }
     }
     for (Cont* c : ran) {

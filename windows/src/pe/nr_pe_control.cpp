@@ -425,17 +425,39 @@ std::mutex g_chain_lock;
 std::vector<int> g_chain;
 bool g_chain_known = false;
 std::vector<int> g_frame_layers;
+unsigned g_active_evaluations = 0;
+bool g_evaluated = false;
+ULONGLONG g_evaluated_ms = 0;
+LayerEvaluation::LayerEvaluation() {
+    std::lock_guard<std::mutex> g(g_chain_lock);
+    ++g_active_evaluations;
+}
+LayerEvaluation::~LayerEvaluation() {
+    std::lock_guard<std::mutex> g(g_chain_lock);
+    --g_active_evaluations;
+    g_evaluated = true;
+    g_evaluated_ms = GetTickCount64();
+}
 void present_layers() {
     nr::control::Shared* s = shared(); if (!s) s = page();
     std::lock_guard<std::mutex> g(g_chain_lock);
-    for (auto& r : s->layers)
-        if (r.number && r.state == 1 && std::find(g_frame_layers.begin(), g_frame_layers.end(), int(r.number)) == g_frame_layers.end()) {
+    const auto now = GetTickCount64();
+    const bool recent = g_evaluated_ms && (now <= g_evaluated_ms || now - g_evaluated_ms < 1000);
+    const bool consume = !g_active_evaluations && (g_evaluated || !recent);
+    for (auto& r : s->layers) {
+        if (!r.number || (r.placement != 2 && !consume)) continue;
+        const auto it = std::find(g_frame_layers.begin(), g_frame_layers.end(), int(r.number));
+        if (it != g_frame_layers.end()) g_frame_layers.erase(it);
+        else if (r.state == 1) {
             r.state = 3; r.gpu_ms = r.network_ms = 0.f;
             std::snprintf(r.note, sizeof r.note, "not run on this presented frame");
         }
-    g_frame_layers.clear();
+    }
+    if (consume) {
+        g_frame_layers.clear();
+        g_evaluated = false;
+    }
 }
-
 
 void chain_layers(const std::vector<int>& numbers) {
     nr::control::Shared* s = shared();

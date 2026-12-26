@@ -3485,7 +3485,10 @@ void write11(ID3D11DeviceContext* ctx, uint8_t kind) {
         const uint32_t place = g11.places++;
         if (place >= g11.last_place && g11.hudless) {   // the last frame's last place: one copy a frame
             ++t_own;
-            ctx->CopyResource(g11.hudless, reinterpret_cast<ID3D11Resource*>(g11.back_buffer));
+            {
+                CopyScope11 allow_copy(ctx);
+                ctx->CopyResource(g11.hudless, reinterpret_cast<ID3D11Resource*>(g11.back_buffer));
+            }
             --t_own;
             g11.recs.push_back({kCopy, g11.back_buffer, reinterpret_cast<uint64_t>(g11.hudless)});
         }

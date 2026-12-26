@@ -370,15 +370,7 @@ void stamp_bookings_locked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
             { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] D3D12 passthrough: a queue's completion fence could not be signalled: the recordings it ran then are never taken as finished (what they use stays)"); }
             continue;
         }
-        ID3D12Fence* fence = f->fence;
-        fence->AddRef();
-        const uint64_t value = f->value;
-        it->second->submitted([fence, value] {
-            const uint64_t v = fence->GetCompletedValue();
-            const bool done = v != UINT64_MAX && v >= value;
-            if (done) fence->Release();
-            return done;
-        });
+        it->second->submitted(nr::gpu::Recording::fence_wait(f->fence, f->value));
     }
 }
 

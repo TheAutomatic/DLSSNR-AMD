@@ -25,7 +25,8 @@ using nr::pe::log;
 // not the game's - nothing recorded, no features added. Nothing changes while OpenRR makes none.
 bool is_internal_vk_app(const VkInstanceCreateInfo* info) {
     return info && info->pApplicationInfo && info->pApplicationInfo->pApplicationName &&
-           _strnicmp(info->pApplicationInfo->pApplicationName, "openrr", 6) == 0;
+           (_strnicmp(info->pApplicationInfo->pApplicationName, "openrr", 6) == 0 ||
+            _strnicmp(info->pApplicationInfo->pApplicationName, "dlssnr-amd", 10) == 0);
 }
 
 std::mutex lock;
@@ -57,6 +58,11 @@ using PFN_EnumeratePhysicalDevices = VkResult(VKAPI_PTR*)(VkInstance, uint32_t*,
 PFN_CreateInstance real_create_instance = nullptr;
 PFN_vkDestroyInstance real_destroy_instance = nullptr;
 PFN_CreateDevice real_create_device = nullptr;
+PFN_vkDestroyDevice real_destroy_device = nullptr;
+void VKAPI_PTR hooked_destroy_device(VkDevice device, const VkAllocationCallbacks* allocator) {
+    forget_device(device);
+    real_destroy_device(device, allocator);
+}
 PFN_GetDeviceQueue real_get_device_queue = nullptr;
 PFN_GetDeviceQueue2 real_get_device_queue2 = nullptr;
 PFN_EnumeratePhysicalDevices real_enumerate_physical_devices = nullptr;
@@ -196,6 +202,8 @@ bool install() {
          reinterpret_cast<void**>(&real_create_instance)},
         {"vkDestroyInstance", reinterpret_cast<void*>(&hooked_destroy_instance),
          reinterpret_cast<void**>(&real_destroy_instance)},
+        {"vkDestroyDevice", reinterpret_cast<void*>(&hooked_destroy_device),
+         reinterpret_cast<void**>(&real_destroy_device)},
         {"vkCreateDevice", reinterpret_cast<void*>(&hooked_create_device),
          reinterpret_cast<void**>(&real_create_device)},
         {"vkGetDeviceQueue", reinterpret_cast<void*>(&hooked_get_device_queue),

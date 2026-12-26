@@ -46,6 +46,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -1167,38 +1168,44 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
 struct Encoding { uint32_t mode; float scale; const char* name; };
 
+// A wrapper and its inner chain can each receive SetColorSpace1. Record
+// their own writes, never borrow the setting of another chain on the window.
+struct Space { DXGI_COLOR_SPACE_TYPE value; DXGI_FORMAT format; uint64_t serial; };
 std::mutex g_spaces_mutex;
-std::unordered_map<IDXGISwapChain*, DXGI_COLOR_SPACE_TYPE> g_spaces;   // what the game set (SetColorSpace1)
-// The last one set on any swap chain: the game's own swap chain (OptiScaler's wrapper, or frame generation's) passes
-// SetColorSpace1 to the one below, where it is seen - the menu drawn at the game's Present (draw_game) takes it
-int g_last_space = -1;
+std::atomic<uint64_t> g_space_serial{0};
+std::unordered_map<uintptr_t, Space> g_spaces;
 
-// The swap chain's encoding: the colour space the game set if we saw it, else what its format and the display say
-// (a float swap chain is scRGB; a 10-bit one on an HDR display taken as HDR10).
+uintptr_t colour_key(IDXGISwapChain* sc) {
+    IUnknown* identity = nullptr;
+    if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&identity))) || !identity)
+        return reinterpret_cast<uintptr_t>(sc);
+    const auto key = reinterpret_cast<uintptr_t>(identity);
+    identity->Release();
+    return key;
+}
+bool explicit_space(IDXGISwapChain* sc, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE& space) {
+    if (!g_space_serial.load(std::memory_order_relaxed)) return false;
+    const auto key = colour_key(sc);
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    const auto it = g_spaces.find(key);
+    if (it == g_spaces.end()) return false;
+    const auto stored = it->second.value;
+    if ((it->second.format != DXGI_FORMAT_UNKNOWN && it->second.format != format) ||
+        (stored == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 && format != DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        (stored == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+         format != DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+        g_spaces.erase(it);
+        return false;
+    }
+    space = stored;
+    return true;
+}
+
 Encoding encoding_of(IDXGISwapChain* sc, DXGI_FORMAT format) {
-    constexpr float kWhiteNits = 203.f;   // the menu's white in HDR (BT.2408's graphics white)
-    bool known = false;
-    DXGI_COLOR_SPACE_TYPE space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    {
-        std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        const auto it = g_spaces.find(sc);
-        if (it != g_spaces.end()) { space = it->second; known = true; }
-        else if (g_last_space >= 0) { space = DXGI_COLOR_SPACE_TYPE(g_last_space); known = true; }
-    }
-    if (!known) {
-        if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-            space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-        } else if (format == DXGI_FORMAT_R10G10B10A2_UNORM) {
-            IDXGIOutput* out = nullptr;
-            IDXGIOutput6* out6 = nullptr;
-            DXGI_OUTPUT_DESC1 d{};
-            if (SUCCEEDED(sc->GetContainingOutput(&out)) && out && SUCCEEDED(out->QueryInterface(IID_PPV_ARGS(&out6))) &&
-                out6 && SUCCEEDED(out6->GetDesc1(&d)) && d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-                space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-            release(out6);
-            release(out);
-        }
-    }
+    constexpr float kWhiteNits = 203.f;
+    DXGI_COLOR_SPACE_TYPE space = format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    explicit_space(sc, format, space);
     if (space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) return {2, kWhiteNits / 80.f, "scRGB, white at 203 nits"};
     if (space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return {3, kWhiteNits / 10000.f, "HDR10 (PQ), white at 203 nits"};
     switch (format) {
@@ -1549,7 +1556,7 @@ struct D3D12Overlay {
         if (!backend) throw std::runtime_error("ImGui's D3D12 backend did not start");
     }
     ~D3D12Overlay() {
-        if (!wait_all()) {   // the GPU may still run our last list: its objects are left as they are (kept, not freed)
+        if (!wait_all() && fence->GetCompletedValue() != UINT64_MAX) {   // the GPU may still run our last list: its objects are left as they are (kept, not freed)
             say("the menu's last list did not finish in 2 s; its objects are kept, not freed");
             return;
         }
@@ -1579,9 +1586,13 @@ struct D3D12Overlay {
     }
     // Whether the GPU is past `value` (waited for up to 2 s): what it still runs is not reset or released when not.
     bool wait(uint64_t value) {
-        if (!value || fence->GetCompletedValue() >= value) return true;
+        uint64_t done = fence->GetCompletedValue();
+        if (done == UINT64_MAX) return false;
+        if (done >= value) return true;
         if (SUCCEEDED(fence->SetEventOnCompletion(value, event))) WaitForSingleObject(event, 2000);
-        if (fence->GetCompletedValue() >= value) return true;
+        done = fence->GetCompletedValue();
+        if (done == UINT64_MAX) return false;
+        if (done >= value) return true;
         static bool said = false;
         if (!said) {
             said = true;
@@ -1654,13 +1665,6 @@ struct D3D12Overlay {
         if (!w || !h) return;
         ImGui::SetCurrentContext(menu_ui.context);
         if (!menu_ui.input(w, h)) { trace("closed"); return; }
-        IDXGISwapChain3* sc3 = nullptr;
-        check(sc->QueryInterface(IID_PPV_ARGS(&sc3)), "IDXGISwapChain3");
-        const UINT index = sc3->GetCurrentBackBufferIndex();
-        sc3->Release();
-        ID3D12Resource* back = nullptr;
-        check(sc->GetBuffer(index, IID_PPV_ARGS(&back)), "GetBuffer");
-        struct Hold { ID3D12Resource*& r; ~Hold() { release(r); } } hold{back};
         if (!ensure_menu(w, h)) { trace("skipped: the menu image"); return; }
         const Encoding enc = encoding_of(sc, desc.BufferDesc.Format);
         ID3D12PipelineState* compose = pipeline(desc.BufferDesc.Format);
@@ -1671,6 +1675,17 @@ struct D3D12Overlay {
         }
         ImGui_ImplDX12_NewFrame();
         menu_ui.build(h);
+        // Acquire the current buffer only after slot waits and font uploads.
+        // Failure here still leaves the command list closed.
+        IDXGISwapChain3* sc3 = nullptr;
+        check(sc->QueryInterface(IID_PPV_ARGS(&sc3)), "IDXGISwapChain3");
+        if (!sc3) check(E_NOINTERFACE, "IDXGISwapChain3");
+        const UINT index = sc3->GetCurrentBackBufferIndex();
+        sc3->Release();
+        ID3D12Resource* back = nullptr;
+        struct Hold { ID3D12Resource*& r; ~Hold() { release(r); } } hold{back};
+        check(sc->GetBuffer(index, IID_PPV_ARGS(&back)), "GetBuffer");
+        if (!back) check(E_FAIL, "GetBuffer");
         check(allocators[frame]->Reset(), "the command allocator's reset");
         check(list->Reset(allocators[frame], nullptr), "the command list's reset");
         // ImGui into the menu image, from transparent black
@@ -1808,70 +1823,65 @@ template <class T> void let_go_idle(std::map<void*, Kept<T>>& m, std::chrono::st
 // queue. Not let go by time: a swap chain that stops presenting (a minimised game) and presents again from a thread
 // that executed nothing would have no other way to its queue. Let go when a swap chain is made again at the same
 // address, when its queue's device is removed, and the oldest beyond kCreatedKept (a game making chain after chain).
-struct CreatedQueue { IDXGISwapChain* sc; HWND hwnd; ID3D12CommandQueue* queue; };
+struct CreatedQueue {
+    IDXGISwapChain* sc;
+    HWND hwnd;
+    std::shared_ptr<ID3D12CommandQueue> queue;
+    std::shared_ptr<ID3D12Device> native;
+};
 std::mutex g_created_mutex;
 std::vector<CreatedQueue> g_created;   // oldest first
+bool g_abandon_queues = false;   // set only on process exit, before static destruction
 constexpr size_t kCreatedKept = 8;
-bool queue_removed(ID3D12CommandQueue* q) {
-    ID3D12Device* d = nullptr;
-    const bool removed = SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&d))) && d && d->GetDeviceRemovedReason() != S_OK;
-    release(d);
-    return removed;
-}
-ID3D12CommandQueue* created_queue(IDXGISwapChain* sc) {   // AddRef'd; null: not seen made
+// Take an owning snapshot. Do not call through a proxy while holding
+// g_created_mutex, including when dropping a removed queue.
+std::array<CreatedQueue, kCreatedKept> created_queues() {
+    std::array<CreatedQueue, kCreatedKept> snapshot{};
     std::lock_guard<std::mutex> g(g_created_mutex);
-    for (auto it = g_created.begin(); it != g_created.end();) {
-        if (queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); continue; }
-        if (sc && it->sc == sc) { it->queue->AddRef(); return it->queue; }
-        ++it;
-    }
-    return nullptr;
+    std::copy(g_created.begin(), g_created.end(), snapshot.begin());
+    return snapshot;
 }
-// The queues swap chains for this window were made with (each AddRef'd).
-std::vector<ID3D12CommandQueue*> created_queues_for_window(HWND hwnd) {
-    std::vector<ID3D12CommandQueue*> out;
-    if (!hwnd) return out;
-    std::lock_guard<std::mutex> g(g_created_mutex);
-    for (auto it = g_created.begin(); it != g_created.end();) {
-        if (queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); continue; }
-        if (it->hwnd == hwnd && std::find(out.begin(), out.end(), it->queue) == out.end()) {
-            it->queue->AddRef();
-            out.push_back(it->queue);
-        }
-        ++it;
-    }
-    return out;
+bool same_com_object(IUnknown* a, IUnknown* b);
+
+// Query a child for its owning device. Some device proxies return a
+// native child. Keep the returned interface alive through its last use.
+ID3D12Device* heap_device(ID3D12Device* owner) {
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 1;
+    ID3D12DescriptorHeap* heap = nullptr;
+    if (FAILED(owner->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) || !heap) return nullptr;
+    ID3D12Device* result = nullptr;
+    if (FAILED(heap->GetDevice(IID_PPV_ARGS(&result)))) release(result);
+    heap->Release();
+    return result;
 }
+
 // Whether queue `q` belongs to device `target` - the same object, or (a proxy device, Streamline's) the native device
 // under it: the one this queue's menu overlay heap reports (`lock_held`: g_mutex held, g_d3d12 readable), else a
 // one-descriptor heap made on the queue's device on the same adapter.
-bool queue_on_device(ID3D12CommandQueue* q, ID3D12Device* target, bool lock_held) {
-    if (!q || !target) return false;
+bool queue_on_device(ID3D12CommandQueue* q, ID3D12Device* target, bool lock_held, ID3D12Device* native = nullptr) {
+    if (!q || !target || (native && native->GetDeviceRemovedReason() != S_OK)) return false;
+    if (native && same_com_object(native, target)) return true;
     ID3D12Device* owner = nullptr;
     if (FAILED(q->GetDevice(IID_PPV_ARGS(&owner))) || !owner) return false;
-    if (owner == target) { owner->Release(); return true; }
+    if (owner->GetDeviceRemovedReason() != S_OK) { owner->Release(); return false; }
+    if (same_com_object(owner, target)) { owner->Release(); return true; }
     bool ok = false;
     if (lock_held) {
         const auto it = g_d3d12.find(q);
         if (it != g_d3d12.end() && it->second.overlay && it->second.overlay->rtvs) {
             ID3D12Device* nat = nullptr;
-            ok = SUCCEEDED(it->second.overlay->rtvs->GetDevice(IID_PPV_ARGS(&nat))) && nat == target;
+            ok = SUCCEEDED(it->second.overlay->rtvs->GetDevice(IID_PPV_ARGS(&nat))) && same_com_object(nat, target);
             release(nat);
         }
     }
-    if (!ok && owner->GetDeviceRemovedReason() == S_OK && target->GetDeviceRemovedReason() == S_OK) {
+    if (!ok && !native && target->GetDeviceRemovedReason() == S_OK) {
         const LUID la = owner->GetAdapterLuid(), lb = target->GetAdapterLuid();
         if (la.LowPart == lb.LowPart && la.HighPart == lb.HighPart) {
-            D3D12_DESCRIPTOR_HEAP_DESC hd{};
-            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd.NumDescriptors = 1;
-            ID3D12DescriptorHeap* heap = nullptr;
-            if (SUCCEEDED(owner->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) && heap) {
-                ID3D12Device* nat = nullptr;
-                ok = SUCCEEDED(heap->GetDevice(IID_PPV_ARGS(&nat))) && nat == target;
-                release(nat);
-                heap->Release();
-            }
+            ID3D12Device* nat = heap_device(owner);
+            ok = same_com_object(nat, target);
+            release(nat);
         }
     }
     owner->Release();
@@ -1915,6 +1925,10 @@ bool same_com_object(IUnknown* a, IUnknown* b) {
 // never sees the menu. Drawn at the game's own Present instead (before frame generation), it was on the generated
 // frames only where the generator made them from the back buffer at that Present; a generator that takes the game's
 // frame earlier (a game dispatching FSR frame generation itself, DLSS-G through NGX) showed it on every other frame.
+// Protected by g_mutex. A live system Present without a known queue
+// must not redirect rendering onto an FG proxy's rotating buffers.
+HWND g_unresolved_window = nullptr;
+ULONGLONG g_unresolved_ms = 0;
 std::atomic<ULONGLONG> g_system_drawn_ms{0};   // NR Control drawn at the system's Present then
 // `known`: the game's own swap chain's queue (D3D12) or device (D3D11), given by draw_game while the system's Present
 // has not drawn the menu for a second (it is not hooked, or sees no presents) - the menu drawn there, no hooks run;
@@ -1969,34 +1983,54 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
                 if (FAILED(known->QueryInterface(IID_PPV_ARGS(&q12)))) q12 = nullptr;
             }
             if (!d11 && !q12) { t_inside = false; return; }
+            if (q12 && g_unresolved_ms && GetTickCount64() - g_unresolved_ms < 1000) {
+                DXGI_SWAP_CHAIN_DESC desc{};
+                if (!g_unresolved_window || FAILED(sc->GetDesc(&desc)) || desc.OutputWindow == g_unresolved_window) {
+                    q12->Release();
+                    if (!t_same_frame) g_game_frame_new = true;
+                    t_inside = false;
+                    return;
+                }
+            }
         } else if (!(d11 = swapchain_get_device_checked<ID3D11Device>(sc))) {
             if (!(q12 = swapchain_get_device_checked<ID3D12CommandQueue>(sc)) &&
                 (d12dev = swapchain_get_device_checked<ID3D12Device>(sc))) {
                 // the queue it was made with (frame generation's presenting thread may execute nothing), else the
                 // direct queue this thread executed on last
-                if ((q12 = created_queue(sc)) && !queue_on_device(q12, d12dev, menu_here)) release(q12);
+                const auto created = created_queues();
+                for (const auto& rec : created)
+                    if (rec.sc == sc && queue_on_device(rec.queue.get(), d12dev, menu_here, rec.native.get())) {
+                        q12 = rec.queue.get();
+                        q12->AddRef();
+                        break;
+                    }
                 if (ID3D12CommandQueue* last = q12 ? nullptr : last_direct_queue())
                     if (queue_on_device(last, d12dev, menu_here)) { q12 = last; q12->AddRef(); }
                 if (!q12) {   // a queue a swap chain for this window was made with - only when exactly one is this device's
                     DXGI_SWAP_CHAIN_DESC wd{};
                     if (SUCCEEDED(sc->GetDesc(&wd)) && wd.OutputWindow) {
-                        const auto cands = created_queues_for_window(wd.OutputWindow);
                         ID3D12CommandQueue* unique = nullptr;
                         bool ambiguous = false;
-                        for (ID3D12CommandQueue* c : cands) {
-                            if (queue_on_device(c, d12dev, menu_here)) {
+                        for (const auto& rec : created) {
+                            if (rec.hwnd != wd.OutputWindow) continue;
+                            auto* c = rec.queue.get();
+                            if (queue_on_device(c, d12dev, menu_here, rec.native.get())) {
                                 if (!unique) unique = c;
-                                else ambiguous = true;
+                                else if (!same_com_object(unique, c)) ambiguous = true;
                             }
                         }
                         if (unique && !ambiguous) { q12 = unique; q12->AddRef(); }
-                        for (ID3D12CommandQueue* c : cands) c->Release();
                     }
                 }
                 release(d12dev);
                 if (!q12) {   // no frame executed on this thread yet: next Present
                     // said (the first three, then every 1000th): a Present thread of frame generation's that never
                     // executes a list would leave the menu off its frames - it would flicker
+                    if (menu_here) {
+                        DXGI_SWAP_CHAIN_DESC desc{};
+                        g_unresolved_window = SUCCEEDED(sc->GetDesc(&desc)) ? desc.OutputWindow : nullptr;
+                        g_unresolved_ms = GetTickCount64();
+                    }
                     static std::atomic<uint64_t> skipped{0};
                     const uint64_t n = ++skipped;
                     if (n <= 3 || n % 1000 == 0)
@@ -2036,6 +2070,11 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
             k.overlay->present(sc);
             if (!known) g_system_drawn_ms = GetTickCount64();
         } else if (q12) {
+            if (!known && g_unresolved_ms) {
+                DXGI_SWAP_CHAIN_DESC desc{};
+                if (!g_unresolved_window || (SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow == g_unresolved_window))
+                    g_unresolved_ms = 0;
+            }
             auto& k = g_d3d12[q12];
             k.used = now;
             if (!k.overlay) {
@@ -2130,11 +2169,7 @@ template <int N> HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain1* sc, UI
 }
 template <int N> HRESULT STDMETHODCALLTYPE colour_space_hook(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_TYPE space) {
     const HRESULT hr = g_colour_space[N](sc, space);
-    if (SUCCEEDED(hr)) {
-        std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        g_spaces[sc] = space;
-        g_last_space = int(space);
-    }
+    if (SUCCEEDED(hr)) set_colour_space(sc, int(space));
     return hr;
 }
 
@@ -2187,8 +2222,6 @@ void install_now() {
          {reinterpret_cast<void**>(&g_present[0]), reinterpret_cast<void**>(&g_present[1])}, 0},
         {"Present1", {reinterpret_cast<void*>(&present1_hook<0>), reinterpret_cast<void*>(&present1_hook<1>)},
          {reinterpret_cast<void**>(&g_present1[0]), reinterpret_cast<void**>(&g_present1[1])}, 0},
-        {"SetColorSpace1", {reinterpret_cast<void*>(&colour_space_hook<0>), reinterpret_cast<void*>(&colour_space_hook<1>)},
-         {reinterpret_cast<void**>(&g_colour_space[0]), reinterpret_cast<void**>(&g_colour_space[1])}, 0},
     };
     std::vector<std::string> apis;
     std::vector<void*> hooked;
@@ -2200,7 +2233,7 @@ void install_now() {
         if (std::find(apis.begin(), apis.end(), api) == apis.end()) apis.push_back(api);
         Target* t = nullptr;
         for (auto& c : targets) if (name == c.name) t = &c;
-        if (!t || t->used == 2) continue;
+        if (name != "SetColorSpace1" && (!t || t->used == 2)) continue;
         wchar_t wpath[MAX_PATH * 2] = {};
         MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath, MAX_PATH * 2);
         HMODULE module = GetModuleHandleW(wpath);
@@ -2211,6 +2244,10 @@ void install_now() {
         const unsigned long long at = std::strtoull(offset.c_str(), nullptr, 16);
         if (at >= nt->OptionalHeader.SizeOfImage) { say(name + ": the probe's offset is outside the module; not hooked"); continue; }
         void* fn = base + at;
+        if (name == "SetColorSpace1") {
+            if (!watch_system_colour(fn)) say("SetColorSpace1 could not be hooked");
+            continue;
+        }
         if (std::find(hooked.begin(), hooked.end(), fn) != hooked.end()) continue;   // the same class for both APIs
         char here[33] = {};
         for (int i = 0; i < 16; ++i) std::snprintf(here + 2 * i, 3, "%02x", static_cast<const unsigned char*>(fn)[i]);
@@ -2243,6 +2280,7 @@ void set_extra_diagnostics(void (*draw)()) { g_extra_diagnostics = draw; }
 void set_extra_network(void (*draw)()) { g_extra_network = draw; }
 
 void abandon_at_exit() {
+    g_abandon_queues = true;
     for (auto& [k, v] : g_vulkan) (void)v.release();
     for (auto& [k, v] : g_d3d11) (void)v.overlay.release();
     for (auto& [k, v] : g_d3d12) (void)v.overlay.release();
@@ -2354,11 +2392,24 @@ void vulkan_forget(VkDevice device, VkSwapchainKHR sc) {
 void watch_queues(ID3D12Device* device) {
     static std::once_flag once;
     std::call_once(once, [device] {
-        ID3D12Device* const real_dev = nr::pe::split::unwrap_d3d12_object(device);   // (under Streamline's proxy)
+        if (!device || device->GetDeviceRemovedReason() != S_OK) return;
+        // Streamline can wrap a second proxy. The temporary probe queue
+        // only identifies ExecuteCommandLists, never presents a frame.
+        static const GUID unwrap = {0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
+        IUnknown* inner = nullptr;
+        ID3D12Device* sl = nullptr;
+        if (SUCCEEDED(device->QueryInterface(unwrap, reinterpret_cast<void**>(&inner))) && inner)
+            inner->QueryInterface(IID_PPV_ARGS(&sl));
+        release(inner);
+        ID3D12Device* owner = sl ? sl : device;
+        ID3D12Device* native = heap_device(owner);
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         ID3D12CommandQueue* q = nullptr;
-        if (!real_dev || FAILED(real_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) || !q) {
+        const HRESULT hr = (native ? native : owner)->CreateCommandQueue(&qd, IID_PPV_ARGS(&q));
+        release(native);
+        release(sl);
+        if (FAILED(hr) || !q) {
             say("no queue to learn the swap chains' queue from; no menu over D3D12 swap chains");
             return;
         }
@@ -2391,13 +2442,33 @@ void note_swapchain_queue(IDXGISwapChain* swap_chain, ID3D12CommandQueue* queue)
     HWND hwnd = nullptr;
     DXGI_SWAP_CHAIN_DESC sd{};
     if (SUCCEEDED(swap_chain->GetDesc(&sd))) hwnd = sd.OutputWindow;
-    std::lock_guard<std::mutex> g(g_created_mutex);
-    for (auto it = g_created.begin(); it != g_created.end();)
-        if (it->sc == swap_chain || queue_removed(it->queue)) { it->queue->Release(); it = g_created.erase(it); }
-        else ++it;
-    while (g_created.size() >= kCreatedKept) { g_created.front().queue->Release(); g_created.erase(g_created.begin()); }
+    // A proxy may stop exposing the underlying device after setup. Obtain
+    // the child owner now and retain it together with its queue.
+    ID3D12Device* owner = nullptr;
+    ID3D12Device* native = nullptr;
+    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&owner))) && owner && owner->GetDeviceRemovedReason() == S_OK)
+        native = heap_device(owner);
+    release(owner);
     queue->AddRef();
-    g_created.push_back({swap_chain, hwnd, queue});
+    const auto drop = [](auto* object) { if (object && !g_abandon_queues) object->Release(); };
+    CreatedQueue record{swap_chain, hwnd, {queue, drop}, {native, drop}};
+    const auto snapshot = created_queues();
+    std::vector<ID3D12CommandQueue*> removed;
+    for (const auto& rec : snapshot)
+        if (rec.native && rec.native->GetDeviceRemovedReason() != S_OK) removed.push_back(rec.queue.get());
+    std::vector<CreatedQueue> retired;
+    std::lock_guard<std::mutex> g(g_created_mutex);
+    for (auto it = g_created.begin(); it != g_created.end();) {
+        if (it->sc == swap_chain || std::find(removed.begin(), removed.end(), it->queue.get()) != removed.end()) {
+            retired.push_back(std::move(*it));
+            it = g_created.erase(it);
+        } else ++it;
+    }
+    if (g_created.size() >= kCreatedKept) {
+        retired.push_back(std::move(g_created.front()));
+        g_created.erase(g_created.begin());
+    }
+    g_created.push_back(std::move(record));
 }
 void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame) {
     if (!swap_chain || !device) return;
@@ -2416,18 +2487,56 @@ void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame) {
 }
 void on_d3d11_present(D3D11PresentHook hook) { g_d3d11_hook.store(hook); }
 void on_execute(ExecuteObserver observer) { g_execute_observer.store(observer); }
-bool colour_space_of(IDXGISwapChain* swap_chain, int* space) {
-    std::lock_guard<std::mutex> lock(g_spaces_mutex);
-    const auto it = g_spaces.find(swap_chain);
-    if (it == g_spaces.end()) {
-        // NR_TEST_COLOUR_SPACE=<DXGI_COLOR_SPACE_TYPE> (tests): a swap chain the game set no colour space on is taken
-        // as in that one (a test display whose surface refuses HDR colour spaces)
-        static const int forced = [] { const char* e = std::getenv("NR_TEST_COLOUR_SPACE"); return e ? std::atoi(e) : -1; }();
-        if (forced < 0) return false;
-        *space = forced;
+// The startup probe and the factory detour can discover the same system
+// method concurrently. They share the hook, trampoline and enable step.
+bool watch_system_colour(void* fn) {
+    static std::mutex lock;
+    static void* installed[2]{};
+    static const SetColorSpace1Fn detours[] = {colour_space_hook<0>, colour_space_hook<1>};
+    std::lock_guard<std::mutex> guard(lock);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (installed[i] == fn) return true;
+        if (installed[i]) continue;
+        if (MH_CreateHook(fn, reinterpret_cast<void*>(detours[i]), reinterpret_cast<void**>(&g_colour_space[i])) != MH_OK)
+            return false;
+        const auto result = MH_EnableHook(fn);
+        if (result != MH_OK && result != MH_ERROR_ENABLED) {
+            MH_RemoveHook(fn);
+            g_colour_space[i] = nullptr;
+            return false;
+        }
+        installed[i] = fn;
         return true;
     }
-    *space = int(it->second);
+    return false;
+}
+
+uint64_t colour_serial() {
+    return g_space_serial.load();
+}
+void set_colour_space(IDXGISwapChain* sc, int space) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const auto format = SUCCEEDED(sc->GetDesc(&desc)) ? desc.BufferDesc.Format : DXGI_FORMAT_UNKNOWN;
+    const auto key = colour_key(sc);
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    g_spaces[key] = {DXGI_COLOR_SPACE_TYPE(space), format, ++g_space_serial};
+}
+void new_swapchain(IDXGISwapChain* sc, uint64_t before_create) {
+    const auto key = colour_key(sc);
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    const auto it = g_spaces.find(key);
+    // A nested factory or proxy may already have set the new chain's space.
+    if (it != g_spaces.end() && it->second.serial <= before_create) g_spaces.erase(it);
+}
+bool colour_space_of(IDXGISwapChain* swap_chain, unsigned format, int* space) {
+    DXGI_COLOR_SPACE_TYPE found{};
+    if (swap_chain && explicit_space(swap_chain, DXGI_FORMAT(format), found)) {
+        *space = int(found);
+        return true;
+    }
+    static const int forced = [] { const char* e = std::getenv("NR_TEST_COLOUR_SPACE"); return e ? std::atoi(e) : -1; }();
+    if (forced < 0) return false;
+    *space = forced;
     return true;
 }
 

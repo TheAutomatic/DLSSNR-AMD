@@ -64,6 +64,14 @@ void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t sta
 void layer_reuse_group(int number,bool ready,float share,const char* reason);
 void layer_reuse_failed(int number, const char* reason);
 void layer_changed(int number);
+// Before/after rows belong to upscaler evaluations. One evaluation can
+// span several Presents or finish without an observable game Present.
+struct LayerEvaluation {
+    LayerEvaluation();
+    ~LayerEvaluation();
+    LayerEvaluation(const LayerEvaluation&) = delete;
+    LayerEvaluation& operator=(const LayerEvaluation&) = delete;
+};
 void present_layers(); // clear running rows with no recording since the preceding presentation
 // The .asi's build and its frame-generation line, for NR Control (and its report).
 void asi_facts(const char* build, const char* frame_gen);

@@ -70,21 +70,40 @@ std::wstring system_dir() {
 }
 
 // The module only if it really is System32's dxgi.dll - not OptiScaler answering for the name.
-HMODULE checked_system(HMODULE m, const char* how) {
-    const DWORD error = m ? 0 : GetLastError();
-    wchar_t got[MAX_PATH]{};
-    const DWORD n = m ? GetModuleFileNameW(m, got, MAX_PATH) : 0;
-    const bool ok = m && m != self && lower(std::wstring(got, n)) == lower(system_dir() + L"dxgi.dll");
-    const std::string got_u8 = m ? nr::u8::narrow(got) : std::string("not loaded");
-    log("[nr] dxgi split: system DXGI %s: %s%s (error %lu)", how, got_u8.c_str(),
-        m && !ok ? " - not the system file" : "", error);
-    return ok ? m : nullptr;
+struct SystemCheck {
+    wchar_t path[MAX_PATH]{};
+    DWORD error{};
+    bool loaded{}, ok{};
+    void report(const char* how) const {
+        const std::string file = loaded ? nr::u8::narrow(path) : "not loaded";
+        log("[nr] dxgi split: system DXGI %s: %s%s (error %lu)", how, file.c_str(),
+            loaded && !ok ? " - not the system file" : "", error);
+    }
+};
+SystemCheck at_load;
+INIT_ONCE report_once = INIT_ONCE_STATIC_INIT;
+BOOL CALLBACK report_load(PINIT_ONCE, PVOID, PVOID*) {
+    at_load.report("at load");
+    return TRUE;
+}
+
+HMODULE checked_system(HMODULE m, SystemCheck& check) {
+    check.error = m ? 0 : GetLastError();
+    check.loaded = m != nullptr;
+    const DWORD n = m ? GetModuleFileNameW(m, check.path, MAX_PATH) : 0;
+    check.path[MAX_PATH - 1] = 0;
+    check.ok = m && m != self && n && n < MAX_PATH &&
+               lower(std::wstring(check.path, n)) == lower(system_dir() + L"dxgi.dll");
+    return check.ok ? m : nullptr;
 }
 
 BOOL CALLBACK load_system(PINIT_ONCE, PVOID, PVOID*) {
-    if (!system_dxgi)
+    if (!system_dxgi) {
+        SystemCheck retry;
         system_dxgi = checked_system(LoadLibraryExW((system_dir() + L"dxgi.dll.").c_str(), nullptr, 0),
-                                     "second try");
+                                     retry);
+        retry.report("second try");
+    }
     if (!system_dxgi) log("[nr] dxgi split: the driver's calls stay on DXVK");
     return TRUE;
 }
@@ -116,6 +135,7 @@ bool from_driver(const char** who) {
 }
 
 FARPROC target(const char* name) {
+    InitOnceExecuteOnce(&report_once, report_load, nullptr, nullptr);
     const char* who = nullptr;
     if (from_driver(&who)) {
         InitOnceExecuteOnce(&system_once, load_system, nullptr, nullptr);
@@ -173,7 +193,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(instance);
         driver_store = lower(system_dir() + L"DriverStore\\");
         system_dxgi = checked_system(LoadLibraryExW((system_dir() + L"dxgi.dll").c_str(), nullptr, 0),
-                                     "at load");
+                                     at_load);
     }
     return TRUE;
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <vulkan/vulkan.h>
 #include <vector>
 // NR Control, the OptiScaler route's own NR menu (End), drawn by our DLL over the game's DXGI swap chain (the .asi route,
@@ -66,7 +67,11 @@ void on_execute(ExecuteObserver observer);
 void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame = true);
 // The colour space the game set on `swap_chain` (IDXGISwapChain3::SetColorSpace1, a DXGI_COLOR_SPACE_TYPE); false when
 // it never set one.
-bool colour_space_of(IDXGISwapChain* swap_chain, int* space);
+bool colour_space_of(IDXGISwapChain* swap_chain, unsigned format, int* space);
+bool watch_system_colour(void* fn);
+void set_colour_space(IDXGISwapChain* sc, int space);
+uint64_t colour_serial();
+void new_swapchain(IDXGISwapChain* sc, uint64_t before_create);
 // The process is ending (see nr::dlssnr::abandon_at_exit): the overlays are left as they are, not destroyed (their
 // destructors wait for the GPU and release objects of modules detached already).
 void abandon_at_exit();

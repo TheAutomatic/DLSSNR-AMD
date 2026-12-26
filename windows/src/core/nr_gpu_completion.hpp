@@ -13,6 +13,9 @@
 namespace nr::gpu {
 // Recordings handed to a queue so far (with NR work in them), for the fallback below.
 inline std::atomic<uint64_t> submissions{0};
+// During process exit the D3D12 provider may already be detached. Normal
+// DLL unload, cancellation and device loss still release the references.
+inline bool process_ending = false;
 // Network runs in parts (frame reuse's NetworkSplit) whose later parts were dropped before they ran: the activation
 // arenas keep sync words and tile counters that count whole runs, so every network makes its arena afresh (zero)
 // before its next run once this has moved (nr_runtime.cpp record_all; the D3D12 passthrough's network record)
@@ -33,7 +36,30 @@ struct Recording {
         return submissions.load() - touched_at >= kFallbackSubmissions &&
                std::chrono::steady_clock::now() - touched >= kFallbackTime;
     }
-    std::vector<std::function<bool()>> waits;
+    struct Completion {
+        bool done, removed;
+        Completion(bool finished, bool lost = false) : done(finished), removed(lost) {}
+    };
+    using Wait = std::function<Completion()>;
+    std::vector<Wait> waits;
+    bool device_lost = false;
+    // Called under mutex. A removed device releases its fence but never
+    // proves execution, even if a later submission completes.
+    void poll() {
+        waits.erase(std::remove_if(waits.begin(), waits.end(), [this](auto& f) {
+            const Completion result = f();
+            device_lost |= result.removed;
+            return result.done || result.removed;
+        }), waits.end());
+    }
+    template<class Fence> static auto fence_wait(Fence* fence, uint64_t value) {
+        fence->AddRef();
+        auto owner = std::shared_ptr<Fence>(fence, [](Fence* f) { if (!process_ending) f->Release(); });
+        return [owner = std::move(owner), value] {
+            const uint64_t v = owner->GetCompletedValue();
+            return Completion(v != UINT64_MAX && v >= value, v == UINT64_MAX);
+        };
+    }
     std::vector<std::shared_ptr<Recording>> children;
     std::vector<std::weak_ptr<Recording>> parents;
     bool ready() {
@@ -41,7 +67,8 @@ struct Recording {
         bool due = false;
         {
             std::lock_guard<std::mutex> guard(mutex);
-            waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
+            poll();
+            if (device_lost) return false;
             due = fallback_due();
             if (!sealed || unknown_submit || !waits.empty()) return due;
             for (const auto& p : parents) if (auto owner = p.lock()) kept.push_back(std::move(owner));
@@ -54,8 +81,8 @@ struct Recording {
         std::vector<std::shared_ptr<Recording>> owners;
         {
             std::lock_guard<std::mutex> guard(mutex);
-            waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
-            if (!sealed || unknown_submit || !waits.empty()) return false;
+            poll();
+            if (!sealed || device_lost || unknown_submit || !waits.empty()) return false;
             for (const auto& p:parents) if (auto owner=p.lock()) owners.push_back(std::move(owner));
         }
         return std::all_of(owners.begin(),owners.end(),[](const auto& p){return p->capture_ready();});
@@ -67,8 +94,8 @@ struct Recording {
     // covered (as quiet_ready below).
     bool ran_ready() {
         std::lock_guard<std::mutex> guard(mutex);
-        waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
-        return ever_submitted && !unknown_submit && waits.empty();
+        poll();
+        return ever_submitted && !device_lost && !unknown_submit && waits.empty();
     }
     void seal() { std::lock_guard<std::mutex> guard(mutex); sealed = true; }
     // Strict form for a consumer that must never take the fallback as proof (the D3D12 passthrough): finished means
@@ -79,10 +106,15 @@ struct Recording {
         std::lock_guard<std::mutex> guard(mutex);
         return sealed && !ever_submitted;
     }
+    bool removed() {
+        std::lock_guard<std::mutex> guard(mutex);
+        poll();
+        return device_lost && waits.empty();
+    }
     bool strict_ready() {
         std::lock_guard<std::mutex> guard(mutex);
-        waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
-        return sealed && !unknown_submit && waits.empty();
+        poll();
+        return sealed && !device_lost && !unknown_submit && waits.empty();
     }
     // Not sealed, but nothing of it can still run on the GPU: every known execution has answered (or there was none),
     // no submission was unknown, and it has been quiet for the fallback window. A command list a game keeps in a pool
@@ -91,14 +123,14 @@ struct Recording {
     // re-execution of the same closed list, after the window, is not covered.
     bool quiet_ready() {
         std::lock_guard<std::mutex> guard(mutex);
-        waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
-        return !unknown_submit && waits.empty() && fallback_due();
+        poll();
+        return !device_lost && !unknown_submit && waits.empty() && fallback_due();
     }
-    void submitted(std::function<bool()> wait) {
+    void submitted(Wait wait) {
         std::vector<std::shared_ptr<Recording>> kept;
         {
             std::lock_guard<std::mutex> guard(mutex);
-            waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
+            poll();
             kept = children;
             ever_submitted = true;
             if (wait) waits.push_back(wait); else unknown_submit = true;

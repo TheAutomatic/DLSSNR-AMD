@@ -5952,6 +5952,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         // are gone, possibly inside vkd3d-proton's / DXVK's locks, and its destructor's GPU waits and queue locks
         // could wait for ever (the game would never end). The process's end frees it.
         if (reserved) {
+            nr::gpu::process_ending = true;
             if (session) {
                 session->log_totals();
                 (void)session.release();
