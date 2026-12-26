@@ -68,7 +68,9 @@
 #include "nr_vram_ledger.hpp"
 #include "nr_vk_receipts.hpp"
 
+#include <vulkan/vk_layer.h>
 #include <windows.h>
+#include <vulkan/vulkan_win32.h>
 #include <d3d12.h>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
@@ -114,7 +116,13 @@ using nr::dlssnr::Feature;
 using nr::dlssnr::Rect;
 
 HMODULE g_self = nullptr;
-HMODULE g_opti = nullptr;   // OptiScaler: the module that called InitializeASI
+HMODULE g_opti = nullptr;   // OptiScaler: the module that called InitializeASI (or standalone dxgi.dll)
+std::atomic<bool> g_standalone{false};  // true when loaded by our standalone dxgi.dll (NR_Standalone_DXGI) or Vulkan layer, no OptiScaler/upscaler host
+std::atomic<bool> g_vk_standalone{false};
+std::atomic<bool> g_vk_swap_active{false};
+std::mutex g_layer_instances_lock;
+std::unordered_map<VkInstance, PFN_vkGetInstanceProcAddr> g_layer_instances;
+VkInstance g_layer_last_instance = VK_NULL_HANDLE;
 
 // The DLSS flags (NVSDK_NGX_DLSS_Feature_Flags) this module reads.
 constexpr uint32_t kFlagIsHdr = 1u << 0, kFlagMvLowRes = 1u << 1, kFlagDepthInverted = 1u << 3,
@@ -707,7 +715,21 @@ std::shared_ptr<const Chain> chain_now() {
         return c;
     }();
     static std::shared_ptr<const Chain> current;
-    if (!file.poll(nr::u8::ini_file(nr::pe::module_folder()), config) && current) return current;
+    static bool last_vk_standalone = false;
+    const bool vk_standalone = g_vk_standalone.load(std::memory_order_acquire);
+    const bool standalone = g_standalone.load(std::memory_order_acquire);
+    if (!file.poll(nr::u8::ini_file(nr::pe::module_folder()), config) && current && vk_standalone == last_vk_standalone)
+        return current;
+    last_vk_standalone = vk_standalone;
+    if (standalone) {
+        for (nr::pe::LayerConfig& lc : config.layers) {
+            lc.placement = nr::pe::Placement::kPresent;
+            if (lc.processing == nr::pe::Processing::kRenoDX) {
+                lc.renodx.values.present_guides = 2u;
+                lc.renodx.values.frame_reuse = false;
+            }
+        }
+    }
     auto next = std::make_shared<Chain>();
     Chain& chain = *next;
     chain.version = current ? current->version : 0;
@@ -717,6 +739,7 @@ std::shared_ptr<const Chain> chain_now() {
         Layer x{l, {}, -1};
         if (l.processing == nr::pe::Processing::kWilsjo2) {
             x.w2 = nr::asi::wilsjo2_settings(l);
+            if (standalone) x.w2.frame_reuse = false;
             if (config.inspect.layer == std::max(l.number, 1)) {   // [Inspect]'s debug views, of the layer it chose
                 x.w2.debug_view = config.inspect.debug_view;
                 x.w2.show_skin_mask = config.inspect.skin_mask;
@@ -748,7 +771,11 @@ std::shared_ptr<const Chain> chain_now() {
                 pacing |= v.frame_reuse && nr::frame_reuse::mode_whole(v.frame_reuse_mode) && v.frame_reuse_pacing;
             }
         }
-        pace::configure(config.anti_latency.enabled, pacing);
+        // DXGI standalone skips kDetourPresent/kDetourPresent1 (Present runs through NR Control's DXGI hook), so
+        // Anti-Latency cannot observe game-level Present/signal/limiter there; keep pace disabled on DXGI standalone
+        // and allow it on Vulkan standalone (where hk_queue_present drives pace::frame_end(2)/take/limiter(2)).
+        const bool allow_al = !standalone || vk_standalone;
+        pace::configure(allow_al && config.anti_latency.enabled, allow_al && pacing);
     }
     chain.output_rect = config.output_rect;
     ++chain.version;
@@ -3892,6 +3919,7 @@ void note_frame_generation() {
     nr::asi::hudcap::fg_delay(capture ? nr::pe::Session::frames_delay() : 0,capture);
 }
 void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
+    if (g_vk_swap_active.load(std::memory_order_acquire)) return;
     g_present.sys_calls.fetch_add(1u, std::memory_order_relaxed);
     nr::pe::watchdog::beat();
     nr::pe::stats::shown_present();
@@ -4126,6 +4154,7 @@ ID3D12CommandQueue* resolve_unknown_swapchain_queue(IDXGISwapChain* sc, bool kno
 }
 
 void game_present_before(IDXGISwapChain* sc) {
+    if (g_vk_swap_active.load(std::memory_order_acquire)) return;
     g_present.top_seen.fetch_add(1u, std::memory_order_relaxed);
     nr::pe::watchdog::game_beat();
     nr::pe::stats::game_present();
@@ -4398,7 +4427,9 @@ std::atomic<DWORD> game_tid{0};   // the thread of the game's DXGI Present
 double first_ecl = 0.0;      // the game thread's first ExecuteCommandLists on its swap chain's queue since the frame began (under m)
 // the game's frame ends (its Present is called): its start goes to the queue the present takes it from
 void frame_end(int from) {
-    if (from == 2 && api.load() == 1) return;
+    const bool vk_owned = g_vk_standalone.load(std::memory_order_acquire) || g_vk_swap_active.load(std::memory_order_acquire);
+    if (from == 1 && vk_owned) return;
+    if (from == 2 && api.load() == 1 && !vk_owned) return;
     ++frames_total;   // (always: presents still held are taken after both switches went off - a trace read them as 4 a frame)
     if (!on()) return;
     api = from;
@@ -4573,7 +4604,10 @@ void latency(IDXGISwapChain* sc) {
 void latency_forget(const void* sc) { nr::pe::frame_latency::forget(lat_state, sc); }
 // after the game's Present: the next frame starts no sooner than T after this one's start
 void limiter(int from) {
-    if (!on() || (from == 2 && api.load() == 1)) return;
+    if (!on()) return;
+    const bool vk_owned = g_vk_standalone.load(std::memory_order_acquire) || g_vk_swap_active.load(std::memory_order_acquire);
+    if (from == 1 && vk_owned) return;
+    if (from == 2 && api.load() == 1 && !vk_owned) return;
     double target = 0.0, step = 0.0, at = 0.0;
     { std::lock_guard<std::mutex> g(m); if (limit_on() && T > 0.0) { target = s_cur + T; step = q_drain; at = q_drain_at; } }
     const double t0 = now_ms();
@@ -4902,6 +4936,7 @@ void menu_once11() {
     });
 }
 void on_present11(IDXGISwapChain* sc, ID3D11Device* device) {
+    if (g_vk_swap_active.load(std::memory_order_acquire)) return;
     nr::pe::watchdog::beat();
     nr::pe::stats::shown_present();
     frame_generation_line();
@@ -4955,6 +4990,8 @@ void watch_colour(IDXGISwapChain* sc) {
 void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     ID3D12CommandQueue* queue = nullptr;
     if (!device || !sc) return;
+    if (g_vk_standalone.load(std::memory_order_acquire) && g_vk_swap_active.load(std::memory_order_acquire)) return;
+    const bool standalone = g_standalone.load(std::memory_order_acquire);
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) {   // a D3D11 (D3D10) game's: its menu now
         ID3D11Device* d11 = nullptr;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d11))) || !d11) { nr::pe::menu::install(); return; }
@@ -4979,7 +5016,8 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
         }
         if (drop_q) drop_q->Release();
         if (drop11) drop11->Release();
-        bool hooked = hook_slot(sc, 8, kDetourPresent);
+        bool hooked = false;
+        if (!standalone) hooked = hook_slot(sc, 8, kDetourPresent);
         IDXGISwapChain1* sc1 = nullptr;
         if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
             if (static_cast<IDXGISwapChain*>(sc1) != sc) {   // (Present1 is called on that object: the game's too)
@@ -4993,12 +5031,14 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
                 }
                 if (drop1) drop1->Release();
             }
-            hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
+            if (!standalone) hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
             sc1->Release();
         }
         if (self11) d11->Release();
         log("[nr] Present layers: the game's D3D11 swap chain %p found%s", static_cast<void*>(sc),
-            hooked ? "; they run at its Present, before OptiScaler's" : ", but its Present is not hooked (above)");
+            standalone ? "; they run at DXGI Present"
+            : hooked   ? "; they run at its Present, before OptiScaler's"
+                       : ", but its Present is not hooked (above)");
         return;
     }
     struct QueuePin { ID3D12CommandQueue* q; ~QueuePin() { if (q) q->Release(); } } qpin{queue};
@@ -5032,15 +5072,19 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
                      "under it"
                    : "is not frame generation's: the layers may also run at the system's Present again");
     }
-    bool hooked = hook_slot(sc, 8, kDetourPresent);
+    bool hooked = false;
+    if (!standalone) hooked = hook_slot(sc, 8, kDetourPresent);
     IDXGISwapChain1* sc1 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
         if (static_cast<IDXGISwapChain*>(sc1) != sc)   // (Present1 is called on that object: the game's too)
             remember_d3d12_swapchain(sc1, queue, true);
-        hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
+        if (!standalone) hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
         sc1->Release();
     }
-    if (hooked)
+    if (standalone)
+        log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found via standalone DXGI; they run at "
+            "DXGI Present", static_cast<void*>(sc), queue_ptr);
+    else if (hooked)
         log("[nr] Present layers: Present hooks installed for the game's swap chain %p (queue %p)",
             static_cast<void*>(sc), queue_ptr);
     else
@@ -5090,6 +5134,8 @@ void hook_game_dxgi(HMODULE preferred = nullptr) {
     std::lock_guard<std::mutex> guard(lock);
     if (hooked_once) return;
     HMODULE dxgi = preferred ? preferred : GetModuleHandleW(L"dxgi.dll");
+    if (!dxgi && g_standalone.load(std::memory_order_acquire) && !g_vk_standalone.load(std::memory_order_acquire))
+        dxgi = g_opti;
     if (!dxgi) {
         log("[nr] Present layers: no dxgi.dll loaded with OptiScaler; they run under OptiScaler's Present (after its "
             "frame generation)");
@@ -5582,7 +5628,8 @@ VOID NTAPI fg_library_loaded(ULONG reason, const LdrLoaded* data, PVOID) {
     if (reason==1 && _wcsicmp(loaded_name.c_str(),L"d3d12.dll")==0)
         nr::asi::hudcap::d3d12_module(static_cast<HMODULE>(data->base));
     if (reason == 1 && _wcsicmp(loaded_name.c_str(), L"dxgi.dll") == 0) {
-        hook_game_dxgi(static_cast<HMODULE>(data->base));
+        if (!g_vk_standalone.load(std::memory_order_acquire))
+            hook_game_dxgi(static_cast<HMODULE>(data->base));
         return;
     }
     // a Vulkan game that loads the Khronos loader itself after this module's start (OptiScaler preloads it only under
@@ -6744,17 +6791,37 @@ PFN_vkCreateInstance real_export_create_instance = nullptr;
 PFN_vkDestroyInstance real_export_destroy_instance = nullptr;
 PFN_vkCreateDevice real_export_create = nullptr;
 PFN_vkEnumeratePhysicalDevices real_enumerate_physical = nullptr;
+PFN_vkCreateWin32SurfaceKHR real_export_create_win32_surface = nullptr;
+PFN_vkDestroySurfaceKHR real_export_destroy_surface = nullptr;
 std::atomic<PFN_vkCreateInstance> g_next_create_instance{nullptr};
 std::atomic<PFN_vkDestroyInstance> g_next_destroy_instance{nullptr};
 std::atomic<PFN_vkEnumeratePhysicalDevices> g_next_enum_phys{nullptr};
+std::atomic<PFN_vkCreateWin32SurfaceKHR> g_next_create_win32_surface{nullptr};
+std::atomic<PFN_vkDestroySurfaceKHR> g_next_destroy_surface{nullptr};
 std::unordered_map<VkPhysicalDevice, VkInstance> g_physical_instance;   // g_devices_lock
 std::unordered_map<VkInstance, PFN_vkDestroyInstance> g_instance_destroy_procs;   // g_devices_lock
 std::unordered_map<VkInstance, PFN_vkEnumeratePhysicalDevices> g_instance_enum_phys_procs;   // g_devices_lock
 std::unordered_map<VkInstance, PFN_vkCreateDevice> g_internal_create_device_procs;   // OpenRR's instances' (g_devices_lock)
+struct SurfaceRec { VkInstance instance = VK_NULL_HANDLE; HWND hwnd = nullptr; };
+std::mutex g_surfaces_lock;
+std::unordered_map<VkSurfaceKHR, SurfaceRec> g_surface_windows;   // g_surfaces_lock
+std::unordered_map<VkInstance, PFN_vkCreateWin32SurfaceKHR> g_instance_create_win32_surface_procs;   // g_surfaces_lock
+std::unordered_map<VkInstance, PFN_vkDestroySurfaceKHR> g_instance_destroy_surface_procs;   // g_surfaces_lock
+std::unordered_map<VkInstance, PFN_vkCreateWin32SurfaceKHR> g_layer_create_win32_surface_procs;   // g_surfaces_lock
+std::unordered_map<VkInstance, PFN_vkDestroySurfaceKHR> g_layer_destroy_surface_procs;   // g_surfaces_lock
 thread_local int t_in_create = 0;
 thread_local int t_in_create_instance = 0;
 thread_local int t_in_destroy_instance = 0;
 thread_local int t_in_enum_phys = 0;
+thread_local int t_in_create_win32_surface = 0;
+thread_local int t_in_destroy_surface = 0;
+std::atomic<PFN_vkCreateDevice> g_layer_next_create_device{nullptr};
+std::atomic<VkInstance> g_layer_create_instance{VK_NULL_HANDLE};
+
+void hook_native_vk_device_procs(VkDevice device);
+VKAPI_ATTR VkResult VKAPI_CALL nr_layer_create_instance(const VkInstanceCreateInfo* ci,
+                                                        const VkAllocationCallbacks* a, VkInstance* out);
+VKAPI_ATTR void VKAPI_CALL nr_layer_destroy_instance(VkInstance instance, const VkAllocationCallbacks* a);
 
 bool is_internal_vk_instance(VkInstance instance) {
     if (!instance || !g_internal_any.load(std::memory_order_acquire)) return false;
@@ -6785,12 +6852,26 @@ void forget_asi_instance(VkInstance instance) {
     nr::pe::vkdevice::forget_instance(instance);
     VkInstance expected = instance;
     g_create_instance.compare_exchange_strong(expected, VK_NULL_HANDLE, std::memory_order_acq_rel);
-    std::lock_guard<std::mutex> guard(g_devices_lock);
-    g_instance_destroy_procs.erase(instance);
-    g_instance_enum_phys_procs.erase(instance);
-    for (auto it = g_physical_instance.begin(); it != g_physical_instance.end();)
-        if (it->second == instance) it = g_physical_instance.erase(it);
-        else ++it;
+    VkInstance layer_expected = instance;
+    g_layer_create_instance.compare_exchange_strong(layer_expected, VK_NULL_HANDLE, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> guard(g_devices_lock);
+        g_instance_destroy_procs.erase(instance);
+        g_instance_enum_phys_procs.erase(instance);
+        for (auto it = g_physical_instance.begin(); it != g_physical_instance.end();)
+            if (it->second == instance) it = g_physical_instance.erase(it);
+            else ++it;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_surfaces_lock);
+        g_instance_create_win32_surface_procs.erase(instance);
+        g_instance_destroy_surface_procs.erase(instance);
+        g_layer_create_win32_surface_procs.erase(instance);
+        g_layer_destroy_surface_procs.erase(instance);
+        for (auto it = g_surface_windows.begin(); it != g_surface_windows.end();)
+            if (it->second.instance == instance) it = g_surface_windows.erase(it);
+            else ++it;
+    }
 }
 
 VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
@@ -6850,13 +6931,26 @@ VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysica
             d.counts.push_back(ci->pQueueCreateInfos[i].queueCount);
         }
         nr::asi::hudcap::vk_device(*out, d.translator);   // HUD FIX's capture: its creations followed (not a translator's)
-        std::lock_guard<std::mutex> guard(g_devices_lock);
-        g_internal_devices.erase(*out);   // (a handle one of OpenRR's devices had)
-        // the instance that listed this physical device (vkEnumeratePhysicalDevices), else the one the wrapped
-        // vkGetInstanceProcAddr was last asked of
-        const auto it = g_physical_instance.find(phys);
-        d.instance = it != g_physical_instance.end() ? it->second : instance;
-        g_devices.push_back(std::move(d));
+        const bool native = !d.translator;
+        VkInstance layer_inst = VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> lg(g_layer_instances_lock);
+            layer_inst = g_layer_last_instance;
+        }
+        {
+            std::lock_guard<std::mutex> guard(g_devices_lock);
+            g_internal_devices.erase(*out);   // (a handle one of OpenRR's devices had)
+            // the instance that listed this physical device (vkEnumeratePhysicalDevices), else the one the wrapped
+            // vkGetInstanceProcAddr was last asked of, else our layer's instance
+            const auto it = g_physical_instance.find(phys);
+            VkInstance resolved = it != g_physical_instance.end() ? it->second : instance;
+            if (!resolved) resolved = g_create_instance.load(std::memory_order_relaxed);
+            if (!resolved) resolved = g_layer_create_instance.load(std::memory_order_relaxed);
+            if (!resolved) resolved = layer_inst;
+            d.instance = resolved;
+            g_devices.push_back(std::move(d));
+        }
+        if (native) hook_native_vk_device_procs(*out);
     }
     return r;
 }
@@ -6866,6 +6960,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_create_device(VkPhysicalDevice phys, const VkD
     PFN_vkCreateDevice next = g_next_create_device.load();
     if (t_in_create) return next ? next(phys, ci, a, out) : VK_ERROR_INITIALIZATION_FAILED;
     return create_device(next, g_create_instance.load(), phys, ci, a, out, __builtin_return_address(0));
+}
+VKAPI_ATTR VkResult VKAPI_CALL hk_layer_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
+                                                      const VkAllocationCallbacks* a, VkDevice* out) {
+    PFN_vkCreateDevice next = g_layer_next_create_device.load(std::memory_order_acquire);
+    if (!next) return VK_ERROR_INITIALIZATION_FAILED;
+    if (t_in_create) return next(phys, ci, a, out);
+    return create_device(next, g_layer_create_instance.load(std::memory_order_relaxed), phys, ci, a, out,
+                         __builtin_return_address(0));
 }
 VKAPI_ATTR VkResult VKAPI_CALL hk_export_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
                                                        const VkAllocationCallbacks* a, VkDevice* out) {
@@ -6896,6 +6998,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_internal_create_device(VkPhysicalDevice phys, 
 }
 bool is_own_create_device(PFN_vkVoidFunction f) {   // (a GetInstanceProcAddr answer that is ours: never stored as the next)
     return f == reinterpret_cast<PFN_vkVoidFunction>(&hk_create_device) ||
+           f == reinterpret_cast<PFN_vkVoidFunction>(&hk_layer_create_device) ||
            f == reinterpret_cast<PFN_vkVoidFunction>(&hk_export_create_device) ||
            f == reinterpret_cast<PFN_vkVoidFunction>(&hk_internal_create_device);
 }
@@ -7049,12 +7152,137 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_gipa_enumerate_physical(VkInstance instance, u
     return enumerate_physical_common(next, instance, n, list);
 }
 
+VkResult create_win32_surface_common(PFN_vkCreateWin32SurfaceKHR create, VkInstance instance,
+                                     const VkWin32SurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a,
+                                     VkSurfaceKHR* out) {
+    struct Inside { Inside() { ++t_in_create_win32_surface; } ~Inside() { --t_in_create_win32_surface; } } inside;
+    const VkResult r = create(instance, ci, a, out);
+    if (r == VK_SUCCESS && out && *out && ci && ci->hwnd && !nr::pe::bridge::creating_device() &&
+        !is_internal_vk_instance(instance)) {
+        std::lock_guard<std::mutex> guard(g_surfaces_lock);
+        g_surface_windows[*out] = {instance, ci->hwnd};
+    }
+    return r;
+}
+
+void destroy_surface_common(PFN_vkDestroySurfaceKHR destroy, VkInstance instance, VkSurfaceKHR surface,
+                            const VkAllocationCallbacks* a) {
+    struct Inside { Inside() { ++t_in_destroy_surface; } ~Inside() { --t_in_destroy_surface; } } inside;
+    if (surface != VK_NULL_HANDLE && !nr::pe::bridge::creating_device() && !is_internal_vk_instance(instance)) {
+        std::lock_guard<std::mutex> guard(g_surfaces_lock);
+        g_surface_windows.erase(surface);
+    }
+    destroy(instance, surface, a);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_export_create_win32_surface(VkInstance instance,
+                                                              const VkWin32SurfaceCreateInfoKHR* ci,
+                                                              const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
+    if (t_in_create_win32_surface) return real_export_create_win32_surface(instance, ci, a, out);
+    return create_win32_surface_common(real_export_create_win32_surface, instance, ci, a, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL hk_export_destroy_surface(VkInstance instance, VkSurfaceKHR surface,
+                                                     const VkAllocationCallbacks* a) {
+    if (t_in_destroy_surface) {
+        real_export_destroy_surface(instance, surface, a);
+        return;
+    }
+    destroy_surface_common(real_export_destroy_surface, instance, surface, a);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_gipa_create_win32_surface(VkInstance instance,
+                                                            const VkWin32SurfaceCreateInfoKHR* ci,
+                                                            const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
+    PFN_vkCreateWin32SurfaceKHR next = nullptr;
+    if (instance) {
+        std::lock_guard<std::mutex> guard(g_surfaces_lock);
+        if (const auto it = g_instance_create_win32_surface_procs.find(instance);
+            it != g_instance_create_win32_surface_procs.end())
+            next = it->second;
+    }
+    if (!next) next = g_next_create_win32_surface.load(std::memory_order_acquire);
+    if (!next) next = real_export_create_win32_surface;
+    if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (t_in_create_win32_surface) return next(instance, ci, a, out);
+    return create_win32_surface_common(next, instance, ci, a, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL hk_gipa_destroy_surface(VkInstance instance, VkSurfaceKHR surface,
+                                                   const VkAllocationCallbacks* a) {
+    PFN_vkDestroySurfaceKHR next = nullptr;
+    if (instance) {
+        std::lock_guard<std::mutex> guard(g_surfaces_lock);
+        if (const auto it = g_instance_destroy_surface_procs.find(instance);
+            it != g_instance_destroy_surface_procs.end())
+            next = it->second;
+    }
+    if (!next) next = g_next_destroy_surface.load(std::memory_order_acquire);
+    if (!next) next = real_export_destroy_surface;
+    if (!next) return;
+    if (t_in_destroy_surface) {
+        next(instance, surface, a);
+        return;
+    }
+    destroy_surface_common(next, instance, surface, a);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_layer_create_win32_surface(VkInstance instance,
+                                                             const VkWin32SurfaceCreateInfoKHR* ci,
+                                                             const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
+    PFN_vkCreateWin32SurfaceKHR next = nullptr;
+    if (instance) {
+        std::lock_guard<std::mutex> guard(g_surfaces_lock);
+        if (const auto it = g_layer_create_win32_surface_procs.find(instance);
+            it != g_layer_create_win32_surface_procs.end())
+            next = it->second;
+    }
+    if (!next && instance) {
+        PFN_vkGetInstanceProcAddr next_gipa = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(g_layer_instances_lock);
+            if (const auto it = g_layer_instances.find(instance); it != g_layer_instances.end()) next_gipa = it->second;
+        }
+        if (next_gipa) next = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(next_gipa(instance, "vkCreateWin32SurfaceKHR"));
+    }
+    if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (t_in_create_win32_surface) return next(instance, ci, a, out);
+    return create_win32_surface_common(next, instance, ci, a, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL hk_layer_destroy_surface(VkInstance instance, VkSurfaceKHR surface,
+                                                    const VkAllocationCallbacks* a) {
+    PFN_vkDestroySurfaceKHR next = nullptr;
+    if (instance) {
+        std::lock_guard<std::mutex> guard(g_surfaces_lock);
+        if (const auto it = g_layer_destroy_surface_procs.find(instance);
+            it != g_layer_destroy_surface_procs.end())
+            next = it->second;
+    }
+    if (!next && instance) {
+        PFN_vkGetInstanceProcAddr next_gipa = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(g_layer_instances_lock);
+            if (const auto it = g_layer_instances.find(instance); it != g_layer_instances.end()) next_gipa = it->second;
+        }
+        if (next_gipa) next = reinterpret_cast<PFN_vkDestroySurfaceKHR>(next_gipa(instance, "vkDestroySurfaceKHR"));
+    }
+    if (!next) return;
+    if (t_in_destroy_surface) {
+        next(instance, surface, a);
+        return;
+    }
+    destroy_surface_common(next, instance, surface, a);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hk_gipa(VkInstance instance, const char* name) {
     const PFN_vkVoidFunction f = real_gipa(instance, name);
     if (!f || !name) return f;
     if (is_internal_vk_instance(instance)) {   // OpenRR's own instance: its device calls kept apart
         if (!std::strcmp(name, "vkDestroyInstance")) {
-            if (f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_destroy_instance)) return f;
+            if (f == reinterpret_cast<PFN_vkVoidFunction>(&nr_layer_destroy_instance) ||
+                f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_destroy_instance))
+                return f;
             {
                 std::lock_guard<std::mutex> guard(g_devices_lock);
                 g_instance_destroy_procs[instance] = reinterpret_cast<PFN_vkDestroyInstance>(f);
@@ -7080,12 +7308,16 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hk_gipa(VkInstance instance, const char
         return f;
     }
     if (!std::strcmp(name, "vkCreateInstance")) {
-        if (f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_create_instance)) return f;
+        if (f == reinterpret_cast<PFN_vkVoidFunction>(&nr_layer_create_instance) ||
+            f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_create_instance))
+            return f;
         g_next_create_instance.store(reinterpret_cast<PFN_vkCreateInstance>(f), std::memory_order_release);
         return reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_create_instance);
     }
     if (!std::strcmp(name, "vkDestroyInstance")) {
-        if (f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_destroy_instance)) return f;
+        if (f == reinterpret_cast<PFN_vkVoidFunction>(&nr_layer_destroy_instance) ||
+            f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_destroy_instance))
+            return f;
         if (instance) {
             std::lock_guard<std::mutex> guard(g_devices_lock);
             g_instance_destroy_procs[instance] = reinterpret_cast<PFN_vkDestroyInstance>(f);
@@ -7107,6 +7339,28 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hk_gipa(VkInstance instance, const char
         g_next_create_device.store(reinterpret_cast<PFN_vkCreateDevice>(f));
         if (instance) g_create_instance.store(instance);
         return reinterpret_cast<PFN_vkVoidFunction>(&hk_create_device);
+    }
+    if (!std::strcmp(name, "vkCreateWin32SurfaceKHR")) {
+        if (f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_create_win32_surface) ||
+            f == reinterpret_cast<PFN_vkVoidFunction>(&hk_layer_create_win32_surface))
+            return f;
+        if (instance) {
+            std::lock_guard<std::mutex> guard(g_surfaces_lock);
+            g_instance_create_win32_surface_procs[instance] = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(f);
+        }
+        g_next_create_win32_surface.store(reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(f), std::memory_order_release);
+        return reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_create_win32_surface);
+    }
+    if (!std::strcmp(name, "vkDestroySurfaceKHR")) {
+        if (f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_destroy_surface) ||
+            f == reinterpret_cast<PFN_vkVoidFunction>(&hk_layer_destroy_surface))
+            return f;
+        if (instance) {
+            std::lock_guard<std::mutex> guard(g_surfaces_lock);
+            g_instance_destroy_surface_procs[instance] = reinterpret_cast<PFN_vkDestroySurfaceKHR>(f);
+        }
+        g_next_destroy_surface.store(reinterpret_cast<PFN_vkDestroySurfaceKHR>(f), std::memory_order_release);
+        return reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_destroy_surface);
     }
     return f;
 }
@@ -7218,6 +7472,11 @@ void hook_device_creation(HMODULE mod) {
             void* fn = reinterpret_cast<void*>(GetProcAddress(m, name));
             if (!fn || MH_CreateHook(fn, detour, real) != MH_OK || MH_EnableHook(fn) != MH_OK)
                 log("[nr] vulkan-1.dll's %s could not be hooked: the game's queues are known from its vkCreateDevice only", name);
+        }
+        for (auto [name, detour, real] : {std::tuple{"vkCreateWin32SurfaceKHR", reinterpret_cast<void*>(&hk_export_create_win32_surface), reinterpret_cast<void**>(&real_export_create_win32_surface)},
+                                          std::tuple{"vkDestroySurfaceKHR", reinterpret_cast<void*>(&hk_export_destroy_surface), reinterpret_cast<void**>(&real_export_destroy_surface)}}) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(m, name));
+            if (fn && MH_CreateHook(fn, detour, real) == MH_OK) MH_EnableHook(fn);
         }
     }
 }
@@ -7640,7 +7899,9 @@ template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_present(VkQueue q, cons
     // a Vulkan game's own present ends its frame (Anti-Latency / even frame pacing); D3D games' frames end at their DXGI Present
     const bool front = t_front_game;
     t_front_game = false;
-    const bool vk_game = pace::api.load() != 1 && (front || game_caller(__builtin_return_address(0)));
+    const bool vk_owned = g_vk_standalone.load(std::memory_order_acquire) || g_vk_swap_active.load(std::memory_order_acquire);
+    const bool vk_game = (vk_owned || pace::api.load() != 1) && (front || game_caller(__builtin_return_address(0)));
+    if (vk_game && g_vk_standalone.load(std::memory_order_acquire)) pace_chain_refresh();
     if (const VkPresentInfoKHR* mine = vk_present_bottom(q, p, __builtin_return_address(0))) p = mine;
     if (t_present_failure < 0) return t_present_failure;
     if (vk_game) pace::frame_end(2);
@@ -9243,12 +9504,23 @@ struct SwapRec {
     VkSharingMode sharing = VK_SHARING_MODE_EXCLUSIVE;
     std::vector<uint32_t> families;
     std::vector<VkImage> images;   // as the game sees them (asked through the present path's own entry), at first use
+    HWND hwnd = nullptr;
+    bool translator = false;
 };
 std::mutex g_swap_lock;
 std::unordered_map<VkSwapchainKHR, SwapRec> g_swaps;
 VkSwapchainKHR g_swap_latest = VK_NULL_HANDLE;
-PFN_vkCreateSwapchainKHR real_create_swapchain = nullptr;
-PFN_vkDestroySwapchainKHR real_destroy_swapchain = nullptr;
+PFN_vkCreateSwapchainKHR real_create_swapchain[2] = {};
+PFN_vkDestroySwapchainKHR real_destroy_swapchain[2] = {};
+thread_local int t_swap_inside = 0;
+
+void refresh_vk_swap_active_locked() {
+    bool active = false;
+    for (const auto& [sc, rec] : g_swaps)
+        if (!rec.translator) { active = true; break; }
+    g_vk_swap_active.store(active, std::memory_order_release);
+    nr::pe::menu::set_dxgi_suppressed(active);
+}
 
 VkResult present_receipt(PFN_vkQueuePresentKHR present, VkQueue q, const VkPresentInfoKHR* p) {
     static thread_local bool inside = false;
@@ -9791,13 +10063,18 @@ void worker() {
 }
 }  // namespace pace
 
+template <int I>
 VKAPI_ATTR VkResult VKAPI_CALL hk_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR* ci,
                                                    const VkAllocationCallbacks* a, VkSwapchainKHR* out) {
+    if (t_swap_inside) return real_create_swapchain[I](device, ci, a, out);
+    struct Inside { Inside() { ++t_swap_inside; } ~Inside() { --t_swap_inside; } } inside;
     VkSwapchainCreateInfoKHR c = *ci;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
+    bool translator = false;
     {
         std::lock_guard<std::mutex> guard(g_devices_lock);
-        for (const SeenDevice& d : g_devices) if (d.device == device) physical = d.physical;
+        for (const SeenDevice& d : g_devices)
+            if (d.device == device) { physical = d.physical; translator = d.translator; }
     }
     VkSurfaceCapabilitiesKHR caps{};
     static const auto surface_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(reinterpret_cast<void*>(
@@ -9810,26 +10087,43 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_create_swapchain(VkDevice device, const VkSwap
         c.minImageCount += 2;
         if (caps.maxImageCount && c.minImageCount > caps.maxImageCount) c.minImageCount = caps.maxImageCount;
     }
-    VkResult r = real_create_swapchain(device, &c, a, out);
+    if (!translator) {
+        g_vk_swap_active.store(true, std::memory_order_release);
+        nr::pe::menu::set_dxgi_suppressed(true);
+    }
+    VkResult r = real_create_swapchain[I](device, &c, a, out);
     if (r != VK_SUCCESS && (c.imageUsage != ci->imageUsage || c.minImageCount != ci->minImageCount)) {   // as the game asked, rather than none
         c = *ci;
-        r = real_create_swapchain(device, &c, a, out);
+        r = real_create_swapchain[I](device, &c, a, out);
     }
     if (r == VK_SUCCESS && out && *out) {
+        HWND surface_hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> sguard(g_surfaces_lock);
+            if (const auto it = g_surface_windows.find(ci->surface); it != g_surface_windows.end())
+                surface_hwnd = it->second.hwnd;
+        }
         std::lock_guard<std::mutex> guard(g_swap_lock);
         SwapRec& rec = g_swaps[*out];
         rec = SwapRec{};
         rec.device = device; rec.format = c.imageFormat; rec.space = c.imageColorSpace; rec.extent = c.imageExtent;
-        rec.usage = c.imageUsage; rec.sharing = c.imageSharingMode;
+        rec.usage = c.imageUsage; rec.sharing = c.imageSharingMode; rec.hwnd = surface_hwnd; rec.translator = translator;
         if (c.queueFamilyIndexCount) rec.families.assign(c.pQueueFamilyIndices, c.pQueueFamilyIndices + c.queueFamilyIndexCount);
         rec.path = std::make_shared<VkPresentPath>("Vulkan games");
         rec.signals = std::make_shared<PresentSignals>(); rec.signals->device = device;
         g_swap_latest = *out;
+        refresh_vk_swap_active_locked();
+    } else {
+        std::lock_guard<std::mutex> guard(g_swap_lock);
+        refresh_vk_swap_active_locked();
     }
     return r;
 }
 void retire_present_path(VkPresentPath& P);
+template <int I>
 VKAPI_ATTR void VKAPI_CALL hk_destroy_swapchain(VkDevice device, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
+    if (t_swap_inside) { real_destroy_swapchain[I](device, sc, a); return; }
+    struct Inside { Inside() { ++t_swap_inside; } ~Inside() { --t_swap_inside; } } inside;
     const std::vector<VkSemaphore> paced = pace::forget(sc);   // (its held presents first)
     {
         std::lock_guard<std::mutex> route_guard(g_lock);
@@ -9841,21 +10135,45 @@ VKAPI_ATTR void VKAPI_CALL hk_destroy_swapchain(VkDevice device, VkSwapchainKHR 
         }
         g_swaps.erase(sc);
         if (g_swap_latest == sc) g_swap_latest = VK_NULL_HANDLE;
+        refresh_vk_swap_active_locked();
     }
     nr::pe::menu::vulkan_forget(device, sc);
-    real_destroy_swapchain(device, sc, a);
+    real_destroy_swapchain[I](device, sc, a);
     for (VkSemaphore sem : paced) receipts::retire(device, sem);   // (after the swap chain: no present of it waits any more)
 }
 void hook_swapchains(HMODULE m) {
     void* create = reinterpret_cast<void*>(GetProcAddress(m, "vkCreateSwapchainKHR"));
     void* destroy = reinterpret_cast<void*>(GetProcAddress(m, "vkDestroySwapchainKHR"));
     const bool ok = create && destroy &&
-                    MH_CreateHook(create, reinterpret_cast<void*>(&hk_create_swapchain),
-                                  reinterpret_cast<void**>(&real_create_swapchain)) == MH_OK &&
-                    MH_CreateHook(destroy, reinterpret_cast<void*>(&hk_destroy_swapchain),
-                                  reinterpret_cast<void**>(&real_destroy_swapchain)) == MH_OK &&
+                    MH_CreateHook(create, reinterpret_cast<void*>(&hk_create_swapchain<0>),
+                                  reinterpret_cast<void**>(&real_create_swapchain[0])) == MH_OK &&
+                    MH_CreateHook(destroy, reinterpret_cast<void*>(&hk_destroy_swapchain<0>),
+                                  reinterpret_cast<void**>(&real_destroy_swapchain[0])) == MH_OK &&
                     MH_EnableHook(create) == MH_OK && MH_EnableHook(destroy) == MH_OK;
     if (!ok) log("[nr] vulkan-1.dll's swap-chain calls could not be hooked: no Present layers on Vulkan games");
+}
+void hook_native_vk_device_procs(VkDevice device) {
+    HMODULE m = GetModuleHandleW(L"vulkan-1.dll");
+    if (!m || !device) return;
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(reinterpret_cast<void*>(GetProcAddress(m, "vkGetDeviceProcAddr")));
+    if (!gdpa) return;
+    struct Entry { const char* name; void* detour; void** real; };
+    const Entry entries[] = {
+        {"vkCreateSwapchainKHR", reinterpret_cast<void*>(&hk_create_swapchain<1>), reinterpret_cast<void**>(&real_create_swapchain[1])},
+        {"vkDestroySwapchainKHR", reinterpret_cast<void*>(&hk_destroy_swapchain<1>), reinterpret_cast<void**>(&real_destroy_swapchain[1])},
+        {"vkQueuePresentKHR", reinterpret_cast<void*>(&hk_queue_present<1>), reinterpret_cast<void**>(&real_queue_present[1])},
+    };
+    for (const Entry& e : entries) {
+        void* exported = reinterpret_cast<void*>(GetProcAddress(m, e.name));
+        void* asked = reinterpret_cast<void*>(gdpa(device, e.name));
+        if (!asked || asked == exported) continue;
+        if (*e.real) {
+            MH_EnableHook(asked);
+            continue;
+        }
+        const MH_STATUS c = MH_CreateHook(asked, e.detour, e.real);
+        if (c == MH_OK || c == MH_ERROR_ALREADY_CREATED) MH_EnableHook(asked);
+    }
 }
 
 // Whether a present call comes from the game (not from DXVK / vkd3d-proton, OptiScaler, this module, a frame
@@ -10808,6 +11126,7 @@ void forget_vk_swapchains(VkDevice device) {
         if (g_swap_latest == it->first) g_swap_latest = VK_NULL_HANDLE;
         it = g_swaps.erase(it);
     }
+    refresh_vk_swap_active_locked();
 }
 
 // At a Vulkan evaluate while the chain has Present layers: its depth and motion copied (in the game's command buffer,
@@ -11018,6 +11337,7 @@ const VkPresentInfoKHR* vk_present_menu(VkQueue queue, const VkPresentInfoKHR* i
         }
     }
     const nr::asi::hudcap::Own own;
+    if (rec.hwnd && IsWindow(rec.hwnd)) nr::pe::control::menu_window(rec.hwnd);
     return nr::pe::menu::vulkan_present(dev.instance,dev.physical,dev.device,queue,family,sc,rec.format,rec.space,
                                        rec.extent,rec.images,info);
 }
@@ -12216,6 +12536,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
 }
 
 bool hook(const char* name, void* detour, void** real, bool required) {
+    if (g_standalone.load(std::memory_order_acquire)) return false;
     void* fn = reinterpret_cast<void*>(GetProcAddress(g_opti, name));
     if (!fn) {
         if (required) log("[nr] OptiScaler exports no %s", name);
@@ -12280,13 +12601,35 @@ void watch_quit() {
 
 // Called by OptiScaler from its DllMain, under the loader lock: hooks only.
 extern "C" __declspec(dllexport) void InitializeASI() {
+    void* const caller_ret = __builtin_return_address(0);
+    HMODULE caller = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(caller_ret), &caller);
     // The host can enter under the loader lock. Do not wait for another
     // thread or re-enter the hook installer through a nested load.
     static std::atomic_flag started = ATOMIC_FLAG_INIT;
-    if (started.test_and_set(std::memory_order_acq_rel)) return;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(__builtin_return_address(0)), &g_opti);
-    if (!g_opti) g_opti = GetModuleHandleW(nullptr);
+    static std::atomic<bool> minhook_ready{false};
+    static std::atomic<HMODULE> pending_standalone_dxgi{nullptr};
+    if (started.test_and_set(std::memory_order_acq_rel)) {
+        // Late-loaded standalone dxgi.dll after Vulkan layer init: hook its factory entry points only.
+        // Leave menu::install() to adopt_swapchain() so pure Vulkan / Chromium Vulkan processes whose
+        // ICD or ANGLE touches dxgi.dll without presenting a DXGI swap chain never spawn the probe.
+        if (caller && GetProcAddress(caller, "NR_Standalone_DXGI") != nullptr) {
+            pending_standalone_dxgi.store(caller, std::memory_order_seq_cst);
+            if (minhook_ready.load(std::memory_order_seq_cst) && g_standalone.load(std::memory_order_acquire))
+                hook_game_dxgi(caller);
+        }
+        return;
+    }
+    // Pin our own module before installing process-wide hooks or background threads so a
+    // Vulkan loader vkDestroyInstance cannot FreeLibrary us while hooks/threads are live.
+    HMODULE self_pinned = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&InitializeASI), &self_pinned);
+    g_opti = caller ? caller : GetModuleHandleW(nullptr);
+    const bool standalone =
+        g_vk_standalone.load(std::memory_order_acquire) || GetProcAddress(g_opti, "NR_Standalone_DXGI") != nullptr;
+    g_standalone.store(standalone, std::memory_order_release);
     g_opti_range = range_of(g_opti);
     g_self_range = range_of(g_self);
     // frame generation's HUD-less hand-overs: the game's own only (not OptiScaler's own frame generation's calls)
@@ -12336,50 +12679,64 @@ extern "C" __declspec(dllexport) void InitializeASI() {
         log("[nr] MinHook could not start (%s): NR does not run", MH_StatusToString(init));
         return;
     }
+    minhook_ready.store(true, std::memory_order_seq_cst);
     watch_termination();
     watch_quit();
-    const bool ok = hook("NVSDK_NGX_D3D12_EvaluateFeature", reinterpret_cast<void*>(&hk_evaluate),
-                         reinterpret_cast<void**>(&real_evaluate), true) &&
-                    hook("NVSDK_NGX_D3D12_CreateFeature", reinterpret_cast<void*>(&hk_create),
-                         reinterpret_cast<void**>(&real_create), true) &&
-                    hook("NVSDK_NGX_D3D12_ReleaseFeature", reinterpret_cast<void*>(&hk_release),
-                         reinterpret_cast<void**>(&real_release), true);
-    // Vulkan games (the Vulkan route above): optional, OptiScaler exports them all
-    const bool vk_ok = hook("NVSDK_NGX_VULKAN_EvaluateFeature", reinterpret_cast<void*>(&hk_vk_evaluate),
-                            reinterpret_cast<void**>(&real_vk_evaluate), false) &&
-                       hook("NVSDK_NGX_VULKAN_ReleaseFeature", reinterpret_cast<void*>(&hk_vk_release),
-                            reinterpret_cast<void**>(&real_vk_release), false);
-    hook("NVSDK_NGX_VULKAN_CreateFeature1", reinterpret_cast<void*>(&hk_vk_create1), reinterpret_cast<void**>(&real_vk_create1),
-         false);
-    hook("NVSDK_NGX_VULKAN_CreateFeature", reinterpret_cast<void*>(&hk_vk_create), reinterpret_cast<void**>(&real_vk_create),
-         false);
-    if (!vk_ok) log("[nr] OptiScaler's Vulkan evaluate could not be hooked: no NR on Vulkan games");
-    hook("NVSDK_NGX_VULKAN_Init", reinterpret_cast<void*>(&hk_vk_init<0>), reinterpret_cast<void**>(&real_vk_init[0]), false);
-    hook("NVSDK_NGX_VULKAN_Init_Ext", reinterpret_cast<void*>(&hk_vk_init<1>), reinterpret_cast<void**>(&real_vk_init[1]), false);
-    hook("NVSDK_NGX_VULKAN_Init_Ext2", reinterpret_cast<void*>(&hk_vk_init<2>), reinterpret_cast<void**>(&real_vk_init[2]), false);
-    hook("NVSDK_NGX_VULKAN_Init_ProjectID", reinterpret_cast<void*>(&hk_vk_init_project<0>),
-         reinterpret_cast<void**>(&real_vk_init_project[0]), false);
-    hook("NVSDK_NGX_VULKAN_Init_ProjectID_Ext", reinterpret_cast<void*>(&hk_vk_init_project<1>),
-         reinterpret_cast<void**>(&real_vk_init_project[1]), false);
-    // D3D11 games (the D3D11 route above): optional too
-    const bool d11_ok = hook("NVSDK_NGX_D3D11_EvaluateFeature", reinterpret_cast<void*>(&hk_d11_evaluate),
-                             reinterpret_cast<void**>(&real_d11_evaluate), false) &&
-                        hook("NVSDK_NGX_D3D11_ReleaseFeature", reinterpret_cast<void*>(&hk_d11_release),
-                             reinterpret_cast<void**>(&real_d11_release), false);
-    hook("NVSDK_NGX_D3D11_CreateFeature", reinterpret_cast<void*>(&hk_d11_create), reinterpret_cast<void**>(&real_d11_create),
-         false);
-    if (!d11_ok) log("[nr] OptiScaler's D3D11 evaluate could not be hooked: no NR on D3D11 games");
-    hook("NVSDK_NGX_D3D12_Init_ProjectID", reinterpret_cast<void*>(&hk_init_project_id),
-         reinterpret_cast<void**>(&real_init_project_id), false);
-    hook("NVSDK_NGX_D3D12_Init_with_ProjectID", reinterpret_cast<void*>(&hk_init_with_project_id),
-         reinterpret_cast<void**>(&real_init_with_project_id), false);
+    bool ok = false;
+    if (!standalone) {
+        ok = hook("NVSDK_NGX_D3D12_EvaluateFeature", reinterpret_cast<void*>(&hk_evaluate),
+                  reinterpret_cast<void**>(&real_evaluate), true) &&
+             hook("NVSDK_NGX_D3D12_CreateFeature", reinterpret_cast<void*>(&hk_create),
+                  reinterpret_cast<void**>(&real_create), true) &&
+             hook("NVSDK_NGX_D3D12_ReleaseFeature", reinterpret_cast<void*>(&hk_release),
+                  reinterpret_cast<void**>(&real_release), true);
+        // Vulkan games (the Vulkan route above): optional, OptiScaler exports them all
+        const bool vk_ok = hook("NVSDK_NGX_VULKAN_EvaluateFeature", reinterpret_cast<void*>(&hk_vk_evaluate),
+                                reinterpret_cast<void**>(&real_vk_evaluate), false) &&
+                           hook("NVSDK_NGX_VULKAN_ReleaseFeature", reinterpret_cast<void*>(&hk_vk_release),
+                                reinterpret_cast<void**>(&real_vk_release), false);
+        hook("NVSDK_NGX_VULKAN_CreateFeature1", reinterpret_cast<void*>(&hk_vk_create1), reinterpret_cast<void**>(&real_vk_create1),
+             false);
+        hook("NVSDK_NGX_VULKAN_CreateFeature", reinterpret_cast<void*>(&hk_vk_create), reinterpret_cast<void**>(&real_vk_create),
+             false);
+        if (!vk_ok) log("[nr] OptiScaler's Vulkan evaluate could not be hooked: no NR on Vulkan games");
+        hook("NVSDK_NGX_VULKAN_Init", reinterpret_cast<void*>(&hk_vk_init<0>), reinterpret_cast<void**>(&real_vk_init[0]), false);
+        hook("NVSDK_NGX_VULKAN_Init_Ext", reinterpret_cast<void*>(&hk_vk_init<1>), reinterpret_cast<void**>(&real_vk_init[1]), false);
+        hook("NVSDK_NGX_VULKAN_Init_Ext2", reinterpret_cast<void*>(&hk_vk_init<2>), reinterpret_cast<void**>(&real_vk_init[2]), false);
+        hook("NVSDK_NGX_VULKAN_Init_ProjectID", reinterpret_cast<void*>(&hk_vk_init_project<0>),
+             reinterpret_cast<void**>(&real_vk_init_project[0]), false);
+        hook("NVSDK_NGX_VULKAN_Init_ProjectID_Ext", reinterpret_cast<void*>(&hk_vk_init_project<1>),
+             reinterpret_cast<void**>(&real_vk_init_project[1]), false);
+        // D3D11 games (the D3D11 route above): optional too
+        const bool d11_ok = hook("NVSDK_NGX_D3D11_EvaluateFeature", reinterpret_cast<void*>(&hk_d11_evaluate),
+                                 reinterpret_cast<void**>(&real_d11_evaluate), false) &&
+                            hook("NVSDK_NGX_D3D11_ReleaseFeature", reinterpret_cast<void*>(&hk_d11_release),
+                                 reinterpret_cast<void**>(&real_d11_release), false);
+        hook("NVSDK_NGX_D3D11_CreateFeature", reinterpret_cast<void*>(&hk_d11_create), reinterpret_cast<void**>(&real_d11_create),
+             false);
+        if (!d11_ok) log("[nr] OptiScaler's D3D11 evaluate could not be hooked: no NR on D3D11 games");
+        hook("NVSDK_NGX_D3D12_Init_ProjectID", reinterpret_cast<void*>(&hk_init_project_id),
+             reinterpret_cast<void**>(&real_init_project_id), false);
+        hook("NVSDK_NGX_D3D12_Init_with_ProjectID", reinterpret_cast<void*>(&hk_init_with_project_id),
+             reinterpret_cast<void**>(&real_init_with_project_id), false);
+    } else {
+        nr::pe::menu::on_d3d11_present(&on_present11);
+        nr::pe::menu::on_d3d12_present(&on_present);
+        nr::pe::menu::on_d3d12_shown(&on_shown);
+        nr::pe::menu::on_execute(&on_execute);
+        if (!g_vk_standalone.load(std::memory_order_acquire)) nr::pe::menu::install();
+    }
     hook_device_creation();
     hook_present_beat();
-    hook_game_dxgi();
+    hook_game_dxgi(standalone ? pending_standalone_dxgi.load(std::memory_order_seq_cst) : nullptr);
     hook_fg_libraries();
     nr::asi::hudcap::d3d12_module(GetModuleHandleW(L"d3d12.dll"));
-    log("[nr] %s (Unreal Engine by the executable: %s)", ok ? "NR runs in OptiScaler's D3D12 evaluate"
-                                                             : "OptiScaler's D3D12 evaluate could not be hooked: NR does not run",
+    log("[nr] %s (Unreal Engine by the executable: %s)",
+        standalone ? (g_vk_standalone.load(std::memory_order_acquire)
+                          ? "NR runs standalone on Vulkan / DXGI Present (no OptiScaler/upscaler host)"
+                          : "NR runs standalone on DXGI Present (no OptiScaler/upscaler host)")
+        : ok       ? "NR runs in OptiScaler's D3D12 evaluate"
+                   : "OptiScaler's D3D12 evaluate could not be hooked: NR does not run",
         g_unreal_by_exe ? "yes" : "no");
 }
 
@@ -12411,4 +12768,161 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
         nr::pe::remove_crash_watch();   // unloaded while the game runs: the handler must not outlive this module's code
     }
     return TRUE;
+}
+
+namespace {
+VkLayerInstanceCreateInfo* layer_chain_info(const VkInstanceCreateInfo* ci, VkLayerFunction func) {
+    for (const auto* p = static_cast<const VkBaseInStructure*>(ci ? ci->pNext : nullptr); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO) {
+            auto* info = const_cast<VkLayerInstanceCreateInfo*>(reinterpret_cast<const VkLayerInstanceCreateInfo*>(p));
+            if (info->function == func) return info;
+        }
+    }
+    return nullptr;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL nr_layer_create_instance(const VkInstanceCreateInfo* ci,
+                                                        const VkAllocationCallbacks* a, VkInstance* out) {
+    VkLayerInstanceCreateInfo* chain_info = layer_chain_info(ci, VK_LAYER_LINK_INFO);
+    if (!chain_info || !chain_info->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+    const PFN_vkGetInstanceProcAddr next_gipa = chain_info->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    if (!next_gipa) return VK_ERROR_INITIALIZATION_FAILED;
+    chain_info->u.pLayerInfo = chain_info->u.pLayerInfo->pNext;
+    const auto next_ci = reinterpret_cast<PFN_vkCreateInstance>(next_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!next_ci) return VK_ERROR_INITIALIZATION_FAILED;
+
+    g_vk_standalone.store(true, std::memory_order_release);
+    InitializeASI();
+    hook_device_creation();
+    hook_present_beat();
+
+    const VkResult r = next_ci(ci, a, out);
+    if (r == VK_SUCCESS && out && *out) {
+        const bool internal = nr::pe::bridge::creating_device() || is_internal_vk_app(ci);
+        if (internal) {
+            std::lock_guard<std::mutex> guard(g_devices_lock);
+            g_internal_instances.insert(*out);
+            g_internal_any.store(true, std::memory_order_release);
+        } else {
+            if (g_internal_any.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> guard(g_devices_lock);
+                g_internal_instances.erase(*out);
+            }
+            nr::pe::vkdevice::note_instance(*out, ci);
+        }
+        std::lock_guard<std::mutex> guard(g_layer_instances_lock);
+        g_layer_instances[*out] = next_gipa;
+        if (!internal) g_layer_last_instance = *out;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL nr_layer_destroy_instance(VkInstance instance, const VkAllocationCallbacks* a) {
+    PFN_vkGetInstanceProcAddr next_gipa = nullptr;
+    std::vector<VkInstance> candidates;
+    {
+        std::lock_guard<std::mutex> guard(g_layer_instances_lock);
+        if (const auto it = g_layer_instances.find(instance); it != g_layer_instances.end()) {
+            next_gipa = it->second;
+            g_layer_instances.erase(it);
+        }
+        if (g_layer_last_instance == instance) {
+            g_layer_last_instance = VK_NULL_HANDLE;
+            for (const auto& entry : g_layer_instances) candidates.push_back(entry.first);
+        }
+    }
+    if (!candidates.empty()) {
+        VkInstance replacement = VK_NULL_HANDLE;
+        for (VkInstance cand : candidates) {
+            if (!is_internal_vk_instance(cand)) {
+                replacement = cand;
+                break;
+            }
+        }
+        if (replacement) {
+            std::lock_guard<std::mutex> guard(g_layer_instances_lock);
+            if (g_layer_last_instance == VK_NULL_HANDLE && g_layer_instances.count(replacement) != 0)
+                g_layer_last_instance = replacement;
+        }
+    }
+    if (!forget_internal_instance(instance)) forget_asi_instance(instance);
+    if (next_gipa) {
+        if (const auto next_di = reinterpret_cast<PFN_vkDestroyInstance>(next_gipa(instance, "vkDestroyInstance")))
+            next_di(instance, a);
+    }
+}
+}  // namespace
+
+extern "C" __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL
+vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* v);
+
+extern "C" __declspec(dllexport) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+NR_Layer_GetInstanceProcAddr(VkInstance instance, const char* name) {
+    if (name) {
+        if (!std::strcmp(name, "vkGetInstanceProcAddr"))
+            return reinterpret_cast<PFN_vkVoidFunction>(&NR_Layer_GetInstanceProcAddr);
+        if (!std::strcmp(name, "vkCreateInstance"))
+            return reinterpret_cast<PFN_vkVoidFunction>(&nr_layer_create_instance);
+        if (!std::strcmp(name, "vkDestroyInstance"))
+            return reinterpret_cast<PFN_vkVoidFunction>(&nr_layer_destroy_instance);
+        if (!std::strcmp(name, "vkNegotiateLoaderLayerInterfaceVersion"))
+            return reinterpret_cast<PFN_vkVoidFunction>(&vkNegotiateLoaderLayerInterfaceVersion);
+    }
+    if (!instance) return nullptr;
+    PFN_vkGetInstanceProcAddr next_gipa = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_layer_instances_lock);
+        if (const auto it = g_layer_instances.find(instance); it != g_layer_instances.end()) next_gipa = it->second;
+    }
+    if (!next_gipa) return nullptr;
+    const PFN_vkVoidFunction f = next_gipa(instance, name);
+    if (is_internal_vk_instance(instance)) {
+        if (f && name && !std::strcmp(name, "vkCreateDevice")) {
+            if (is_own_create_device(f)) return f;
+            {
+                std::lock_guard<std::mutex> guard(g_devices_lock);
+                g_internal_create_device_procs[instance] = reinterpret_cast<PFN_vkCreateDevice>(f);
+            }
+            return reinterpret_cast<PFN_vkVoidFunction>(&hk_internal_create_device);
+        }
+        return f;
+    }
+    if (f && name && !std::strcmp(name, "vkCreateDevice")) {
+        if (is_own_create_device(f)) return f;
+        g_layer_next_create_device.store(reinterpret_cast<PFN_vkCreateDevice>(f), std::memory_order_release);
+        g_layer_create_instance.store(instance, std::memory_order_relaxed);
+        return reinterpret_cast<PFN_vkVoidFunction>(&hk_layer_create_device);
+    }
+    if (f && name && !std::strcmp(name, "vkCreateWin32SurfaceKHR")) {
+        if (f == reinterpret_cast<PFN_vkVoidFunction>(&hk_layer_create_win32_surface) ||
+            f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_create_win32_surface))
+            return f;
+        {
+            std::lock_guard<std::mutex> guard(g_surfaces_lock);
+            g_layer_create_win32_surface_procs[instance] = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(f);
+        }
+        return reinterpret_cast<PFN_vkVoidFunction>(&hk_layer_create_win32_surface);
+    }
+    if (f && name && !std::strcmp(name, "vkDestroySurfaceKHR")) {
+        if (f == reinterpret_cast<PFN_vkVoidFunction>(&hk_layer_destroy_surface) ||
+            f == reinterpret_cast<PFN_vkVoidFunction>(&hk_gipa_destroy_surface))
+            return f;
+        {
+            std::lock_guard<std::mutex> guard(g_surfaces_lock);
+            g_layer_destroy_surface_procs[instance] = reinterpret_cast<PFN_vkDestroySurfaceKHR>(f);
+        }
+        return reinterpret_cast<PFN_vkVoidFunction>(&hk_layer_destroy_surface);
+    }
+    return f;
+}
+
+extern "C" __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL
+vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* v) {
+    if (!v || v->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT) return VK_ERROR_INITIALIZATION_FAILED;
+    if (v->loaderLayerInterfaceVersion > CURRENT_LOADER_LAYER_INTERFACE_VERSION)
+        v->loaderLayerInterfaceVersion = CURRENT_LOADER_LAYER_INTERFACE_VERSION;
+    v->pfnGetInstanceProcAddr = &NR_Layer_GetInstanceProcAddr;
+    v->pfnGetDeviceProcAddr = nullptr;
+    v->pfnGetPhysicalDeviceProcAddr = nullptr;
+    return VK_SUCCESS;
 }

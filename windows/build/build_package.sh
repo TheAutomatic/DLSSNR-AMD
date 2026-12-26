@@ -341,6 +341,30 @@ cp -- "${NR_IMGUI_ROOT:-toolchain/imgui-nr}/LICENSE.txt" "$op/asi/DearImGui-LICE
 cmp -s <(cd artifacts/windows/asi/shaders/wilsjo2 && sha256sum -- *.spv) <(cd "$pkg/dlssnr-amd/shaders/wilsjo2" && sha256sum -- *.spv) ||
     { echo "the plugin's wilsjo2 shaders are not dlssnr-amd/shaders/wilsjo2's" >&2; exit 1; }
 
+# standalone/ (x86_64 only; removed from package-i686 below): DX11 / DX12 / Vulkan apps without OptiScaler or ReShade.
+# Reuses optiscaler\asi\dlssnr-amd.asi, nr_present_probe.exe and font/ImGui licences (no duplication here).
+st="$pkg/standalone"
+mkdir -p -- "$st/vk-override/implicit_layer"
+cp -- artifacts/windows/asi/dxgi-standalone.dll "$st/dxgi.dll"
+cat > "$st/vk-override/implicit_layer/dlssnr_standalone.json" <<'JSON'
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_DLSSNR_standalone",
+    "type": "GLOBAL",
+    "library_path": "..\\..\\dlssnr-amd.asi",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "DLSSNR-AMD standalone layer",
+    "functions": {
+      "vkGetInstanceProcAddr": "NR_Layer_GetInstanceProcAddr",
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    },
+    "disable_environment": { "NR_DISABLE_VK_STANDALONE": "1" }
+  }
+}
+JSON
+
 # One delta and checksum per network and GPU family.
 for n in CC_SMALL_FP8_OPTIMIZED CC_SILVER_AARDWOLD_OPTIMIZED; do
     mkdir -p -- "$pkg/$n"
@@ -378,7 +402,8 @@ printf '{\n  "component": "dlssnr",\n  "layoutSchema": 3,\n  "minLauncherVersion
 # exe of the other kind.
 pkg32="$out/package-i686"
 rm -rf -- "$pkg32"; cp -a --reflink=auto -- "$pkg" "$pkg32"
-rm -rf -- "$pkg32/optiscaler"
+rm -rf -- "$pkg32/optiscaler" "$pkg32/standalone"
+rm -f -- "$pkg32/ini/dlssnr-amd-standalone.ini"
 for f in dxgi.dll d3d9.dll; do mv -f -- "$pkg32/dxvk/x86/$f" "$pkg32/dxvk/$f"; done
 for f in vulkan-1.dll Vulkan-Loader-LICENSE.txt Vulkan-Loader-PATCHES.diff; do mv -f -- "$pkg32/vulkan/x86/$f" "$pkg32/vulkan/$f"; done
 rmdir -- "$pkg32/dxvk/x86" "$pkg32/vulkan/x86"
@@ -403,10 +428,10 @@ left=$(find "$pkg" "$pkg32" \( -name __pycache__ -o -name '*.pyc' \) -print)
 
 # Slim RedOtter launcher hot-update package (RedOtter-dlssnr-win64-<ver>.zip): drops the bundled
 # OptiScaler runtime (optiscaler/release/) so automatic launcher updates stay small while preserving
-# optiscaler/asi (dlssnr-amd.asi), shaders/ACO, reshade, dxvk, vulkan, model-tools, CC_*_OPTIMIZED,
-# and compat.json, and bundles the 8 signed 32-bit compat files from $pkg32 so RedOtter downloads
-# only one Windows archive. Derived after sign_pe.py and layout/bytecode gates so it inherits signed
-# binaries, layoutSchema 3 compat.json, clean aco/{rdna3,rdna4}, and zero Python bytecode.
+# optiscaler/asi (dlssnr-amd.asi), shaders/ACO, standalone, reshade, dxvk, vulkan, model-tools,
+# CC_*_OPTIMIZED, and compat.json, and bundles the 8 signed 32-bit compat files from $pkg32 so RedOtter
+# downloads only one Windows archive. Derived after sign_pe.py and layout/bytecode gates so it inherits
+# signed binaries, layoutSchema 3 compat.json, clean aco/{rdna3,rdna4}, and zero Python bytecode.
 pkg_launcher="$out/package-launcher-x86_64"
 rm -rf -- "$pkg_launcher"; cp -a --reflink=auto -- "$pkg" "$pkg_launcher"
 rm -rf -- "$pkg_launcher/optiscaler/release" "$pkg_launcher/optiscaler/OptiScaler_LICENSE.txt" "$pkg_launcher/optiscaler/OptiScaler_SOURCE.txt"
