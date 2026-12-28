@@ -57,11 +57,7 @@ auto run(Fn&& fn, size_t min_bytes = kDefaultHeadroom) -> decltype(fn()) {
         struct Job {
             Fn* fn;
             std::exception_ptr err;
-        };
-        Job job{&fn, nullptr};
-        HANDLE t = CreateThread(
-            nullptr, kWorkerStackBytes,
-            [](LPVOID p) -> DWORD {
+            static DWORD WINAPI proc(LPVOID p) {
                 auto* j = static_cast<Job*>(p);
                 try {
                     (*j->fn)();
@@ -69,8 +65,11 @@ auto run(Fn&& fn, size_t min_bytes = kDefaultHeadroom) -> decltype(fn()) {
                     j->err = std::current_exception();
                 }
                 return 0;
-            },
-            &job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+            }
+        };
+        Job job{&fn, nullptr};
+        HANDLE t = CreateThread(nullptr, kWorkerStackBytes, &Job::proc, &job,
+                                STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
         if (!t) {
             fn();
             return;
@@ -83,11 +82,7 @@ auto run(Fn&& fn, size_t min_bytes = kDefaultHeadroom) -> decltype(fn()) {
             Fn* fn;
             std::optional<Ret> ret;
             std::exception_ptr err;
-        };
-        Job job{&fn, std::nullopt, nullptr};
-        HANDLE t = CreateThread(
-            nullptr, kWorkerStackBytes,
-            [](LPVOID p) -> DWORD {
+            static DWORD WINAPI proc(LPVOID p) {
                 auto* j = static_cast<Job*>(p);
                 try {
                     j->ret.emplace((*j->fn)());
@@ -95,8 +90,11 @@ auto run(Fn&& fn, size_t min_bytes = kDefaultHeadroom) -> decltype(fn()) {
                     j->err = std::current_exception();
                 }
                 return 0;
-            },
-            &job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+            }
+        };
+        Job job{&fn, std::nullopt, nullptr};
+        HANDLE t = CreateThread(nullptr, kWorkerStackBytes, &Job::proc, &job,
+                                STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
         if (!t) return fn();
         WaitForSingleObject(t, INFINITE);
         CloseHandle(t);

@@ -183,14 +183,13 @@ void finish_canary(Canary c, const std::string& line) {
 
 // Minimal 2-strike crash marker around the Direct-ELF canary probe (init-time only, zero per-frame cost).
 // Scoped to amdxc64.dll's file identity (size + write time) and GPU architecture so driver updates start fresh.
-// If the process crashes, hangs, or TDRs during the canary twice on the same driver, subsequent launches skip
-// the Direct-ELF canary and fall back cleanly to the Vulkan bridge.
+// Every canary launch appends a strike to `.running` and deletes it on clean completion (resetting consecutive
+// crashes to 0); 2 consecutive crashes, hangs, or TDRs trip the guard and fall back to the Vulkan bridge.
 struct CanaryCrashGuard {
-    std::string run_path, ok_path;
+    std::string run_path;
     HANDLE handle = INVALID_HANDLE_VALUE;
     ID3D12Device* dev = nullptr;
     bool tripped = false;
-    bool passed = false;
     bool stuck = false;
 
     static std::string driver_fingerprint(nr::arch::GpuArch arch) {
@@ -216,9 +215,7 @@ struct CanaryCrashGuard {
         if (sig.empty()) return;
         const std::string dir = nr::u8::writable_data(nr::pe::module_folder()) + "\\aco-cache";
         if (!nr::u8::make_dirs(dir)) return;
-        ok_path = dir + "\\d3d12-canary-" + sig + ".ok";
         run_path = dir + "\\d3d12-canary-" + sig + ".running";
-        if (nr::u8::attributes(ok_path) != INVALID_FILE_ATTRIBUTES) return;
         handle = nr::u8::create_file(run_path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
                                      FILE_FLAG_WRITE_THROUGH, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return;
@@ -243,13 +240,7 @@ struct CanaryCrashGuard {
         CloseHandle(handle);
         handle = INVALID_HANDLE_VALUE;
         if (stuck || (dev && FAILED(dev->GetDeviceRemovedReason()))) return;
-        const std::wstring w_run = nr::u8::wide(run_path);
-        if (passed) {
-            const std::wstring w_ok = nr::u8::wide(ok_path);
-            MoveFileExW(w_run.c_str(), w_ok.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-        } else {
-            DeleteFileW(w_run.c_str());
-        }
+        DeleteFileW(nr::u8::wide(run_path).c_str());
     }
 };
 
@@ -355,11 +346,12 @@ Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch
         if (FAILED(list->Close())) { line = "Close(the canary's list)"; break; }
         ID3D12CommandList* lists[] = {list};
         queue->ExecuteCommandLists(1, lists);
-        if (FAILED(queue->Signal(fence, 1)) || FAILED(fence->SetEventOnCompletion(1, event))) { line = "Signal"; break; }
-        if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) {
+        const bool sig_ok = SUCCEEDED(queue->Signal(fence, 1)) && SUCCEEDED(fence->SetEventOnCompletion(1, event));
+        if (!sig_ok || WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) {
             if (out_stuck) *out_stuck = true;
-            line = "the GPU did not finish the canary within 5 s";
-            // what the GPU may still use is left as it is (never released under it)
+            line = sig_ok ? "the GPU did not finish the canary within 5 s" : "Signal";
+            // Once submitted, any resource the GPU may still use is retained (never released under it).
+            fence = nullptr;
             in = out = table = readback = nullptr; list = nullptr; alloc = nullptr; pso = nullptr; rs = nullptr;
             break;
         }
@@ -405,7 +397,6 @@ Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::Gpu
         else *out_line = plain_line;
     }
     guard.stuck = stuck;
-    guard.passed = (result == Canary::kHit);
     return result;
 }
 
