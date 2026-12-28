@@ -146,6 +146,9 @@ def main():
     for k in RUNTIME:
         glslang(a.arch, R / 'windows/shaders/passes' / f'{k}.comp', [], out / 'runtime' / f'{k}.spv')
     run_queued()
+    # Static gate for AMD LLPC: reject mixed saturating + plain FP8 conversions in one module.
+    subprocess.run([sys.executable, str(R / 'windows/build/fp8_mix_check.py'),
+                    str(out), str(out / 'temporal'), str(out / 'runtime')], check=True)
     print(f'{out}: {len(pipelines) + len(grade["pipelines"])} network pipelines, '
           f'{len(table["variants"]) + len(grade["variants"]) + len(MOTION)} temporal, '
           f'{len(RUNTIME)} runtime')
