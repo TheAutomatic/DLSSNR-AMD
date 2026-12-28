@@ -1450,7 +1450,13 @@ public:
                                       mr0, mr1, mr2, mr3};
             std::memset(ring + uint64_t(b->tables) * kTableBytes, 0, kParamsBytes);
             std::memcpy(ring + uint64_t(b->tables) * kTableBytes, params, sizeof params);
-            params[0] = gate && controls_.pre_history ? 1.0f : 0.0f;
+            // Opt in per process so switching back to other styles retains the layer's Pre history setting.
+            static const bool guard_cinematic = [] {
+                const char* e = std::getenv("NR_CINEMATIC_TONE_GUARD");
+                return e && e[0] == '1' && !e[1];
+            }();
+            params[0] = controls_.use_pre_history(gate, guard_cinematic && grade && b->net == nr::kSmallFp8Optimized)
+                            ? 1.0f : 0.0f;
             std::memcpy(ring + uint64_t(b->tables) * kTableBytes + kPreParamsAt, params, sizeof params);
         }
         const uint32_t lo = n_noise ? 0 : base;
