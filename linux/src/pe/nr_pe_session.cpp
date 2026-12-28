@@ -1415,7 +1415,7 @@ struct Session::Impl {
     // What can run in this run, checked once the game's device is known (NetworkSwitch::unavailable).
     bool availability_checked{};
     // A failed INT4 build can be specific to a working extent (e.g. the extra ViT weights).
-    struct RejectedBuild { uint32_t w{}, h{}; VkFormat format{}; };
+    struct RejectedBuild { uint32_t w{}, h{}; VkFormat format{}; int layer{}; };
     RejectedBuild rejected[nr::kNetworkChoices]{};
     void check_availability();
     uint32_t build_w{}, build_h{};
@@ -2446,7 +2446,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
                 } else if (!build_oom && (build_net == nr::kSmallFp8OptimizedUltra ||
                             (nr::network_silver_aardwold_optimized(build_net) && build_net != nr::kSilverAardwoldOptimizedFp8))) {
                     // Only this tier failed. A user-selected switch must still work.
-                    rejected[build_net] = {build_w, build_h, build_format};
+                    rejected[build_net] = {build_w, build_h, build_format, build_layer};
                     net_switch.unavailable(build_net, status);
                 } else {
                     failed = true;
@@ -2455,14 +2455,20 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
             }
         }
     }
-    if (!net_switch.available(net_want)) {
-        auto& rejected_size = rejected[net_want];
-        if (!rejected_size.w || (rejected_size.w == w && rejected_size.h == h && rejected_size.format == format)) {
-            status = net_switch.reason(net_want);
-            return false;
+    for (int i = 0; i < nr::kNetworkChoices; ++i) {
+        if (!rejected[i].w) continue;
+        if (rejected[i].layer != call_layer) {
+            const auto seen = layer_seen.find(rejected[i].layer);
+            if (seen != layer_seen.end() && last_call - seen->second < kNetIdle) continue;
         }
-        rejected_size = {};
-        net_switch.unavailable(net_want, {});
+        if (rejected[i].w != w || rejected[i].h != h || rejected[i].format != format) {
+            rejected[i] = {};
+            net_switch.unavailable(i, {});
+        }
+    }
+    if (!net_switch.available(net_want)) {
+        status = net_switch.reason(net_want);
+        return false;
     }
     if (select_runtime(w, h, format)) return true;
     // The resize path: a new frame size from a resident network or a cached plan, inside this recording.

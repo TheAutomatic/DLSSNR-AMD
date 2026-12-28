@@ -197,12 +197,18 @@ fi
 # its line in shell-aliases.txt, as nr_pipeline_binary.hpp create_aco looks for it): without one the driver compiles the
 # Linux SPIR-V for the container, and AMD's Windows driver fails on its cooperative-matrix loops (the Windows build
 # unrolls them in its own copies). A kernel without cooperative matrices can omit the template.
-python3 - "$pkg/dlssnr-amd" <<'PY'
-import struct, sys
+# Also check that every RDNA 4 network SPIR-V has its <fnv64>.nrp record, its push_bytes fits the PAL limit, and any
+# block-routed fswin32* kernel with NR_TCHAIN push bytes (>80) is recognised by tchain_kern() in nr_graph.cpp.
+python3 - "$pkg/dlssnr-amd" windows/src/core/nr_graph.cpp <<'PY'
+import re, struct, sys
 from pathlib import Path
-d = Path(sys.argv[1]); aco = d / 'aco' / 'rdna4'
+d = Path(sys.argv[1]); graph_src = Path(sys.argv[2]).read_text(); aco = d / 'aco' / 'rdna4'
 aliases = dict(line.split() for line in (aco / 'shell-aliases.txt').read_text().splitlines() if line.strip())
 dirs = [aco / 'shell', d / 'shaders', d / 'shaders' / 'temporal']
+def fnv64(data):
+    h = 1469598103934665603
+    for b in data: h = ((h ^ b) * 1099511628211) & 0xffffffffffffffff
+    return h
 def template(name):   # as nr_pipeline_binary.hpp create_aco looks for it
     for n in filter(None, (name, aliases.get(name))):
         for t in dirs:
@@ -216,16 +222,46 @@ def cooperative_matrix(data):   # OpCapability CooperativeMatrixKHR in the modul
         if w[p] & 0xffff == 54: break
         p += w[p] >> 16
     return False
-missing = []
+m = re.search(r'static bool tchain_kern\(const std::string&[^)]*\)\s*\{.*?\n\}', graph_src, re.S)
+if not m:
+    raise SystemExit('ACO Mode gate: tchain_kern() not found in windows/src/core/nr_graph.cpp')
+tchain_body = m.group(0)
+missing, missing_rec, bad_push = [], [], []
 for root in [aco / 'shaders'] + sorted(p / 'shaders' for p in d.glob('CC_*')):
+    routed = {}
+    rf = root / 'block-routes.txt'
+    if rf.is_file():
+        for line in rf.read_text().splitlines():
+            parts = line.split()
+            if not parts or ':' not in parts: continue
+            suf = parts[0]
+            for k in parts[1:parts.index(':')]: routed[k + suf] = suf
     for f in sorted(root.rglob('*.spv')):
         if not f.name.startswith(('g_', 'temporal_pre_fp32', 'temporal_post_fp32')): continue   # network_path
         data = f.read_bytes()
-        if b'nr-aco-record ' in data or template(f.name) or not cooperative_matrix(data): continue
-        missing.append(str(f.relative_to(d)))
+        if b'nr-aco-record ' in data: continue
+        rec_path = aco / 'records' / f'{fnv64(data):016x}.nrp'
+        if not rec_path.is_file():
+            missing_rec.append(f'{f.relative_to(d)} ({rec_path.name})')
+        else:
+            rec_pb = struct.unpack_from('<I', rec_path.read_bytes(), 48)[0]
+            if rec_pb > 128 or rec_pb % 4:
+                bad_push.append(f'{f.relative_to(d)}: record push_bytes={rec_pb}')
+            elif f.name.startswith('g_fswin32') and rec_pb > 80:
+                kern = f.name[2:-4]
+                suf = routed.get(kern)
+                if suf and f'"{kern}"' not in tchain_body and f'"{suf}"' not in tchain_body:
+                    bad_push.append(f'{f.relative_to(d)}: record push_bytes={rec_pb} (>80), '
+                                    f'but routed kernel {kern} (suffix {suf}) is not handled in tchain_kern()')
+        if not template(f.name) and cooperative_matrix(data):
+            missing.append(str(f.relative_to(d)))
 if missing:
     raise SystemExit('ACO Mode: cooperative-matrix kernels without a template among the native shaders '
                      '(windows/data/aco/rdna4/shell-aliases.txt):\n  ' + '\n  '.join(missing))
+if missing_rec:
+    raise SystemExit('ACO Mode: RDNA 4 network SPIR-V without matching .nrp records:\n  ' + '\n  '.join(missing_rec))
+if bad_push:
+    raise SystemExit('ACO Mode: RDNA 4 push_bytes / tchain_kern mismatch:\n  ' + '\n  '.join(bad_push))
 PY
 # model-tools/: the extractor install.ps1 runs when the package has no model.
 bash windows/package/model-tools/build_extract_model.sh "$out/extract" > /dev/null

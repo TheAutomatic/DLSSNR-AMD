@@ -417,6 +417,7 @@ inline VkResult create_or_default(VkDevice device,VkPipelineCache cache,const Vk
                                  const std::string& path,const uint32_t* code,size_t bytes,VkPipeline* out,uint32_t push_bytes) {
     auto dir=directory();
     if(dir.empty() || !network_path(path))return nr::stack_guard::run([&]{return vkCreateComputePipelines(device,cache,1,&ci,nullptr,out);});
+    const auto base = path.substr(path.find_last_of("/\\") + 1);
     try {
         return create_aco(device,cache,ci,dir,path,code,bytes,out,push_bytes);
     } catch(const Error&) {
@@ -425,9 +426,9 @@ inline VkResult create_or_default(VkDevice device,VkPipelineCache cache,const Vk
         throw;
     } catch(const VkFailure& e) {
         if(e.result==VK_ERROR_OUT_OF_HOST_MEMORY || e.result==VK_ERROR_OUT_OF_DEVICE_MEMORY || e.result==VK_ERROR_DEVICE_LOST)throw;
-        throw Error(e.what());
+        throw Error(base + ": " + e.what());
     } catch(const std::exception& e) {
-        throw Error(e.what());
+        throw Error(base + ": " + e.what());
     }
 }
 } // namespace nr::binary

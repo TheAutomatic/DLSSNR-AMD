@@ -342,7 +342,9 @@ inline XglLayout xgl_layout(const Value& meta,unsigned push_bytes) {
 }
 inline Bytes splice(const Bytes& binary,const Record& r,unsigned push_bytes=128,
                     std::array<uint32_t,3> workgroup={0,0,0}) {
-    require(push_bytes<=128 && push_bytes%4==0 && r.push_bytes<=push_bytes,"unsupported pipeline push range");
+    if(!(push_bytes<=128 && push_bytes%4==0 && r.push_bytes<=push_bytes))
+        throw std::runtime_error("unsupported pipeline push range (record " + std::to_string(r.push_bytes) +
+                                 ", pipeline " + std::to_string(push_bytes) + ")");
     Elf e(binary);
     // The record's machine code must be for the GPU the template was compiled for (the driver compiles the template on
     // this GPU: its machine is the GPU's). An NRPAL001 record names no machine: it is gfx12 code (the bundle's RDNA4

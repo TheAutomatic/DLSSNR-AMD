@@ -291,8 +291,10 @@ static bool tchain_kern(const std::string& k00) {
 #endif
     const std::string& k = k00;
     if (!nr::binary::directory().empty()) {
+        // "rv" = the same kernel walking its windows backwards (NR_REV_Y), or a block-routed C=32 copy (fswin32rv/fswin32nhrv).
         std::string base = k;
-        if (base.size() > 2 && base.compare(base.size()-2, 2, "nh") == 0) base.resize(base.size()-2);
+        if (base.size() > 2 && base.compare(base.size() - 2, 2, "rv") == 0) base.resize(base.size() - 2);
+        if (base.size() > 2 && base.compare(base.size() - 2, 2, "nh") == 0) base.resize(base.size() - 2);
         return base == "attn" || base == "gemmprojc" || base == "ffwd3" || base == "ffwd3w" ||
                base == "gemmvact" || base == "gemmproj" || base == "gemmprojw" || base == "gemmprojt" ||
                base == "gemmvqkvnorm" || base == "gemmvqkvnorms" || base == "vitattn" ||

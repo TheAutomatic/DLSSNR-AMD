@@ -1557,7 +1557,10 @@ struct Session::Impl {
     // backoff instead of latching `failed` and declining every frame for the
     // rest of the session, which is what used to happen. Every other exception
     // still latches - a device that cannot run this network will not start to.
+    struct RejectedBuild { uint32_t w{}, h{}; VkFormat format{}; int layer{}; };
+    RejectedBuild rejected[nr::kNetworkChoices]{};
     bool build_oom{};
+    bool build_device_lost{};
     unsigned oom_failures{};
     static constexpr unsigned kOomRetries = 4;
     std::chrono::steady_clock::time_point retry_at{};
@@ -2760,11 +2763,27 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
                     retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(wait);
                     events::note(events::kNetwork, "retrying the build in %u s (attempt %u of %u)", wait, oom_failures,
                         kOomRetries);
+                } else if (!build_oom && !build_device_lost &&
+                           (nr::network_small_fp8_optimized(build_net) || nr::network_silver_aardwold_optimized(build_net))) {
+                    // Only this optimized network failed; keep the session alive so switching to another network still works.
+                    rejected[build_net] = {build_w, build_h, build_format, build_layer};
+                    net_switch.unavailable(build_net, status);
                 } else {
                     failed = true;
                 }
                 return false;
             }
+        }
+    }
+    for (int i = 0; i < nr::kNetworkChoices; ++i) {
+        if (!rejected[i].w) continue;
+        if (rejected[i].layer != call_layer) {
+            const auto seen = layer_seen.find(rejected[i].layer);
+            if (seen != layer_seen.end() && last_call - seen->second < kNetIdle) continue;
+        }
+        if (rejected[i].w != w || rejected[i].h != h || rejected[i].format != format) {
+            rejected[i] = {};
+            net_switch.unavailable(i, {});
         }
     }
     if (!net_switch.available(net_want)) {
@@ -2933,6 +2952,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
         std::unique_ptr<Runtime> made;
         std::string error;
         bool oom = false;
+        bool device_lost = false;
         try {
             // The queue lock around each submit of the build, not around the
             // build: held for the whole of it, the pipeline compile (14-24 s
@@ -2997,7 +3017,15 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
             error = std::string("neural rendering unavailable: out of host memory (") + e.what() + "). " +
                     address_space_report();
         } catch (const std::exception& e) {
-            error = std::string("neural rendering unavailable: ") + e.what();
+            auto* v = dynamic_cast<const nr::binary::VkFailure*>(&e);
+            if (v && v->result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+                oom = true;
+                error = std::string("neural rendering unavailable: out of host memory (") + e.what() + "). " +
+                        address_space_report();
+            } else {
+                if (v && v->result == VK_ERROR_DEVICE_LOST) device_lost = true;
+                error = std::string("neural rendering unavailable: ") + e.what();
+            }
         }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         uint64_t bytes[nr::vram::kKinds]{};
@@ -3005,7 +3033,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
         std::lock_guard<std::mutex> guard(build_lock);
         std::copy(std::begin(bytes), std::end(bytes), build_bytes);
         built = std::move(made); build_error = error; build_seconds = seconds; build_done = true;
-        build_oom = oom;
+        build_oom = oom; build_device_lost = device_lost;
     });
     if (net_only && runtime != nullptr) { touch_running(); return true; }   // a network switch: the running one serves until the new one is in
     return false;
@@ -3227,7 +3255,7 @@ bool Session::Impl::start_plan(uint32_t w, uint32_t h, VkFormat f) {
         }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::lock_guard<std::mutex> guard(build_lock);
-        built = std::move(made); build_error = error; build_seconds = seconds; build_done = true; build_oom = false;
+        built = std::move(made); build_error = error; build_seconds = seconds; build_done = true; build_oom = false; build_device_lost = false;
     });
     return true;
 }
@@ -3332,7 +3360,7 @@ void Session::Impl::prefetch() {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::lock_guard<std::mutex> guard(build_lock);
         if (!made && error.empty()) error = "nothing left to plan around this size";
-        built = std::move(made); build_error = error; build_seconds = seconds; build_done = true; build_oom = false;
+        built = std::move(made); build_error = error; build_seconds = seconds; build_done = true; build_oom = false; build_device_lost = false;
     });
 }
 
@@ -3398,7 +3426,7 @@ void Session::Impl::check_availability() {
     if (!handles.device && !g_d3d12_native.load()) return;
     native_epoch = g_native_epoch.load();
     availability_checked = true;
-    for (int i = 0; i < nr::kNetworkChoices; ++i) net_switch.unavailable(i, "");
+    for (int i = 0; i < nr::kNetworkChoices; ++i) { net_switch.unavailable(i, ""); rejected[i] = {}; }
     auto exists = [&](const char* rel) {
         const DWORD a = nr::u8::attributes((root + "\\" + rel).c_str());
         return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
