@@ -780,6 +780,10 @@ bool install_core_method_fn(void* fn, Fn detour, Fn* real, const char* name,
         if (why) *why = std::string("direct state hook refused: ") + name + " outside D3D12 module (" + mod + ")";
         return false;
     }
+    // Pin the hooked D3D12 runtime module (D3D12Core.dll / d3d12.dll) so it cannot be unloaded under active hooks.
+    HMODULE pinned = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(fn), &pinned);
     const MH_STATUS st = nr::hudcap::MethodHook<Fn>::install_raw(fn, detour, real);
     if (st != MH_OK) {
         if (why) *why = std::string("direct state hook failed on ") + name + " (" + MH_StatusToString(st) + ")";
@@ -815,6 +819,9 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
         if (why) *why = "direct state hooks: null device";
         return false;
     }
+    // Also pin d3d12.dll if present in the process so Streamline unload cannot drop D3D12 exports.
+    HMODULE d3d12_pinned = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"d3d12.dll", &d3d12_pinned);
     dev = nr::pe::split::unwrap_d3d12_object(dev);
     cl = nr::pe::split::unwrap_d3d12_object(cl);
     if (g_failed_device.load(std::memory_order_acquire) == dev) {

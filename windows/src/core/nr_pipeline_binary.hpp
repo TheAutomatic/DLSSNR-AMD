@@ -3,6 +3,7 @@
 #include "nr_driver_identity.hpp"
 #include "nr_log.hpp"
 #include "nr_build_cfg.hpp"
+#include "nr_stack_guard.hpp"
 #include <vulkan/vulkan.h>
 #include <cstdio>
 #include <cstdlib>
@@ -248,7 +249,8 @@ inline VkPipeline import_pipeline(Functions& f,VkDevice device,const VkComputePi
     check(f.create(device,&bi,nullptr,&hi),"import binary");
     VkPipelineBinaryInfoKHR input{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR};input.binaryCount=1;input.pPipelineBinaries=imported.handles.data();input.pNext=ci.pNext;
     auto imported_ci=ci;imported_ci.pNext=&input;imported_ci.stage.module=VK_NULL_HANDLE;
-    VkPipeline pipeline{};VkResult result=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&imported_ci,nullptr,&pipeline);
+    VkPipeline pipeline{};
+    VkResult result=nr::stack_guard::run([&]{return vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&imported_ci,nullptr,&pipeline);});
     if(result!=VK_SUCCESS){if(pipeline)vkDestroyPipeline(device,pipeline,nullptr);check(result,"create imported pipeline");}
     return pipeline;
 }
@@ -274,7 +276,7 @@ inline VkPipeline create(VkDevice device,const VkComputePipelineCreateInfo& ci,c
     flags.flags=VkPipelineCreateFlags2KHR(ci.flags)|VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;flags.pNext=ci.pNext;
     auto capture_ci=ci;capture_ci.pNext=&flags;
     step("capture pipeline");
-    check(vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&capture_ci,nullptr,&captured.pipeline),"capture pipeline");
+    check(nr::stack_guard::run([&]{return vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&capture_ci,nullptr,&captured.pipeline);}),"capture pipeline");
     Binaries original(f);VkPipelineBinaryCreateInfoKHR bi{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};bi.pipeline=captured.pipeline;
     VkPipelineBinaryHandlesInfoKHR hi{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
     check(f.create(device,&bi,nullptr,&hi),"count captured binaries");
@@ -383,7 +385,7 @@ inline VkResult create_aco(VkDevice device,VkPipelineCache cache,const VkCompute
         try{
             if(native_shell(name)) {
                 std::fprintf(stderr,"ACO diagnostic native shell: %s\n",name.c_str());
-                check(vkCreateComputePipelines(device,cache,1,&shell_ci,nullptr,out),"create native shell pipeline");
+                check(nr::stack_guard::run([&]{return vkCreateComputePipelines(device,cache,1,&shell_ci,nullptr,out);}),"create native shell pipeline");
             } else {
                 // The cached import is valid for this record, this template, these push/workgroup values,
                 // this GPU + driver and this build (the splice that made it: a plugin replaced by hand keeps
@@ -414,7 +416,7 @@ inline VkResult create_aco(VkDevice device,VkPipelineCache cache,const VkCompute
 inline VkResult create_or_default(VkDevice device,VkPipelineCache cache,const VkComputePipelineCreateInfo& ci,
                                  const std::string& path,const uint32_t* code,size_t bytes,VkPipeline* out,uint32_t push_bytes) {
     auto dir=directory();
-    if(dir.empty() || !network_path(path))return vkCreateComputePipelines(device,cache,1,&ci,nullptr,out);
+    if(dir.empty() || !network_path(path))return nr::stack_guard::run([&]{return vkCreateComputePipelines(device,cache,1,&ci,nullptr,out);});
     try {
         return create_aco(device,cache,ci,dir,path,code,bytes,out,push_bytes);
     } catch(const Error&) {

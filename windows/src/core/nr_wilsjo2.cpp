@@ -3,6 +3,7 @@
 #include "nr_path_u8.hpp"
 #include "nr_number.hpp"
 #include "nr_wilsjo2.hpp"
+#include "nr_stack_guard.hpp"
 #include "nr_gpu_completion.hpp"
 #include "nr_log.hpp"
 
@@ -643,7 +644,7 @@ struct Stage::Impl {
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
         robustness.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
         if (pipeline_robustness) ci.pNext = &robustness;
-        check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline), path.c_str());
+        check(nr::stack_guard::run([&]{ return vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline); }), path.c_str());
     }
 
     void load_fast(nr::fast::Program which, const std::string& path, uint32_t push_bytes) {
@@ -677,13 +678,13 @@ struct Stage::Impl {
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
         robustness.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
         if (pipeline_robustness) ci.pNext = &robustness;
-        check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline), path.c_str());
+        check(nr::stack_guard::run([&]{ return vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline); }), path.c_str());
         for (uint32_t k = 0; k < 8 && step_pipes; ++k) {
             if (!(steps >> k & 1u)) continue;
             const VkSpecializationMapEntry me{0, 0, sizeof(uint32_t)};
             const VkSpecializationInfo sp{1, &me, sizeof(uint32_t), &k};
             ci.stage.pSpecializationInfo = &sp;
-            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &step_pipes[k]), path.c_str());
+            check(nr::stack_guard::run([&]{ return vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &step_pipes[k]); }), path.c_str());
         }
     }
     void il_clear() {

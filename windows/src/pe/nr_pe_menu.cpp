@@ -3,6 +3,7 @@
 #include "nr_vk_receipts.hpp"
 #include "nr_number.hpp"
 #include "nr_pe_menu.hpp"
+#include "nr_stack_guard.hpp"
 #include "nr_swapchain_arbiter.hpp"
 #include "nr_pe_d3d12split.hpp"
 #include "mingw_d3d12_compat.h"
@@ -1274,8 +1275,10 @@ Encoding encoding_of(IDXGISwapChain* sc, DXGI_FORMAT format) {
 ID3DBlob* compile(const char* entry, const char* target) {
     ID3DBlob* code = nullptr;
     ID3DBlob* errors = nullptr;
-    const HRESULT hr = D3DCompile(kComposeHlsl, sizeof kComposeHlsl - 1, "nr_menu_compose", nullptr, nullptr, entry,
-                                  target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+    const HRESULT hr = nr::stack_guard::run([&]() {
+        return D3DCompile(kComposeHlsl, sizeof kComposeHlsl - 1, "nr_menu_compose", nullptr, nullptr, entry,
+                          target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+    });
     std::string why = errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()) : "";
     release(errors);
     if (FAILED(hr) || !code) throw std::runtime_error("the composite shader " + std::string(entry) + " did not compile: " + why);

@@ -20,6 +20,7 @@
 #endif
 #include <vulkan/vulkan.h>
 #include "nr_pipeline_binary.hpp"
+#include "nr_stack_guard.hpp"
 
 #include <cctype>
 #include <cstdint>
@@ -1782,7 +1783,7 @@ struct ComputeBlit {
             cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = module; cpi.stage.pName = "main";
             cpi.layout = layout;
-            NRVK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipeline));
+            NRVK_CHECK(nr::stack_guard::run([&]{ return vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipeline); }));
             for (const VkFilter f : {VK_FILTER_NEAREST, VK_FILTER_LINEAR}) {
                 VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
                 si.magFilter = si.minFilter = f;

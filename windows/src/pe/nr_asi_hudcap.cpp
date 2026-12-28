@@ -3124,7 +3124,15 @@ void d3d12_device(ID3D12Device* device, bool armed_now) {
 
 void d3d12_module(HMODULE module) {
     if (!module) return;
-    void* fn=reinterpret_cast<void*>(GetProcAddress(module,"D3D12CreateDevice"));
+    // Pin d3d12.dll before installing a MinHook detour on D3D12CreateDevice so Streamline or a launcher
+    // cannot unload the module out from under the active hook.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(module), &pinned) || !pinned) {
+        log("[nr] HUD FIX root metadata: d3d12.dll could not be pinned; D3D12CreateDevice not hooked");
+        return;
+    }
+    void* fn=reinterpret_cast<void*>(GetProcAddress(pinned,"D3D12CreateDevice"));
     if (!fn) return;
     static std::mutex lock;
     static std::vector<void*> targets;

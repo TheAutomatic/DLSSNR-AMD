@@ -1,4 +1,5 @@
 #include "nr_pe_bridge.hpp"
+#include "nr_stack_guard.hpp"
 #include "nr_pipeline_binary.hpp"
 #include "nr_gpu_arch.hpp"
 
@@ -1577,7 +1578,7 @@ bool DepthCopyD3D12::ensure(ID3D12Device* device, std::string* why) {
     if (pso_) return true;
     if (failed_) { *why = "the depth copy is unavailable"; return false; }
     failed_ = true;
-    ID3DBlob* code = compile_depth_shader(why);
+    ID3DBlob* code = nr::stack_guard::run([&]() { return compile_depth_shader(why); });
     if (!code) return false;
     D3D12_DESCRIPTOR_RANGE ranges[2] = {};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1606,7 +1607,7 @@ bool DepthCopyD3D12::ensure(ID3D12Device* device, std::string* why) {
         pd.pRootSignature = root_;
         pd.CS.pShaderBytecode = code->GetBufferPointer();
         pd.CS.BytecodeLength = code->GetBufferSize();
-        hr = device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso_));
+        hr = nr::stack_guard::run([&]() { return device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso_)); });
     }
     release(code);
     if (SUCCEEDED(hr)) {
