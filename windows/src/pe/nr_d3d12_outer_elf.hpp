@@ -206,7 +206,8 @@ public:
         return it == by_name_.end() ? nullptr : &entries_[it->second];
     }
 
-    bool build_kernel(ID3D12Device* device, const std::string& name, OuterKernel* out, std::string* why) const {
+    bool build_kernel(ID3D12Device* device, const std::string& name, OuterKernel* out, std::string* why,
+                      ID3D12RootSignature* rs = nullptr) const {
         KernelEntry entry;
         uint32_t gfx11 = 0;
         {
@@ -235,7 +236,7 @@ public:
         }
         uint32_t mach_used = 0;
         ID3D12PipelineState* pso = nullptr;
-        if (!elf::create_pso_from_elf(device, binary.data(), binary.size(), dims, &pso, &err, &mach_used) || !pso) {
+        if (!elf::create_pso_from_elf(device, binary.data(), binary.size(), dims, &pso, &err, &mach_used, rs) || !pso) {
             if (why) *why = name + ": " + err;
             return false;
         }

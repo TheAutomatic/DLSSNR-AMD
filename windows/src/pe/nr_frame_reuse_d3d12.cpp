@@ -268,14 +268,14 @@ struct Stage::Impl {
         arch = d3d12_outer::shared_archive(why);
         if (!arch) return false;
         const std::string suffix = kernel_suffix(c.frame_format);
-        if (!arch->build_kernel(device, "frame_reuse/guides", &k_guides, why) ||
-            !arch->build_kernel(device, c.frame_format==DXGI_FORMAT_R16G16B16A16_UNORM ? "frame_reuse/compose16u" : "frame_reuse/compose", &k_compose, why) ||
-            (c.two_sided && c.context && !arch->build_kernel(device, "frame_reuse/context", &k_context, why)) ||
-            (c.display_filter && !arch->build_kernel(device, "frame_reuse/display" + suffix, &k_display, why)) ||
-            !arch->build_kernel(device, "frame_reuse/frame_copy" + suffix, &k_copy, why))
+        if (!arch->build_kernel(device, "frame_reuse/guides", &k_guides, why, rs) ||
+            !arch->build_kernel(device, c.frame_format==DXGI_FORMAT_R16G16B16A16_UNORM ? "frame_reuse/compose16u" : "frame_reuse/compose", &k_compose, why, rs) ||
+            (c.two_sided && c.context && !arch->build_kernel(device, "frame_reuse/context", &k_context, why, rs)) ||
+            (c.display_filter && !arch->build_kernel(device, "frame_reuse/display" + suffix, &k_display, why, rs)) ||
+            !arch->build_kernel(device, "frame_reuse/frame_copy" + suffix, &k_copy, why, rs))
             return false;
-        if (c.scrgb && (!arch->build_kernel(device, "frame_reuse/scrgb_encode", &k_encode, why) ||
-                        !arch->build_kernel(device, "frame_reuse/scrgb_decode", &k_decode, why))) return false;
+        if (c.scrgb && (!arch->build_kernel(device, "frame_reuse/scrgb_encode", &k_encode, why, rs) ||
+                        !arch->build_kernel(device, "frame_reuse/scrgb_decode", &k_decode, why, rs))) return false;
         if (!pool.init(device, 64, [](const nr::gpu::Ticket& t) { return nr::pe::d3d12_direct::completed(t); },
                        [this](IUnknown* r) { if (retire) retire(r); else r->Release(); }, why))
             return false;
@@ -841,14 +841,14 @@ struct Stage::Impl {
                                              "frame_reuse/uni_quant", "frame_reuse/uni_screen", "frame_reuse/uni_join"};
         for (uint32_t g = 0; g < 9; ++g)
             if (!arch->build_kernel(device, g == 5 && c.frame_format == DXGI_FORMAT_R16G16B16A16_UNORM ? "frame_reuse/uni_shown16u" : group[g],
-                                    &k_uni[g], why)) return false;
+                                    &k_uni[g], why, rs)) return false;
         if (c.uni_filter && !arch->build_kernel(device, c.frame_format == DXGI_FORMAT_R16G16B16A16_UNORM ? "frame_reuse/uni_display16u"
                                                                                                         : "frame_reuse/uni_display",
-                                                &k_uni[9], why)) return false;
-        if (!arch->build_kernel(device, "frame_reuse/guides", &k_guides, why) ||
-            !arch->build_kernel(device, std::string("frame_reuse/frame_copy") + kernel_suffix(c.frame_format), &k_copy, why)) return false;
-        if (c.scrgb && (!arch->build_kernel(device, "frame_reuse/scrgb_encode", &k_encode, why) ||
-                        !arch->build_kernel(device, "frame_reuse/scrgb_decode", &k_decode, why))) return false;
+                                                &k_uni[9], why, rs)) return false;
+        if (!arch->build_kernel(device, "frame_reuse/guides", &k_guides, why, rs) ||
+            !arch->build_kernel(device, std::string("frame_reuse/frame_copy") + kernel_suffix(c.frame_format), &k_copy, why, rs)) return false;
+        if (c.scrgb && (!arch->build_kernel(device, "frame_reuse/scrgb_encode", &k_encode, why, rs) ||
+                        !arch->build_kernel(device, "frame_reuse/scrgb_decode", &k_decode, why, rs))) return false;
         if (!pool.init(device, 64, [](const nr::gpu::Ticket& t) { return nr::pe::d3d12_direct::completed(t); },
                        [this](IUnknown* r) { if (retire) retire(r); else r->Release(); }, why))
             return false;

@@ -1117,19 +1117,19 @@ struct Stage::Impl {
     int il_docc_said = -1;   // the depth disocclusion check last said in the log
     bool load_il(d3d12_outer::OuterArchive& arch, std::string* why) {
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u}) {
-            if (!arch.build_kernel(device, "il/il0_" + std::to_string(step), &il_kernels[0][step], why)) return false;
+            if (!arch.build_kernel(device, "il/il0_" + std::to_string(step), &il_kernels[0][step], why, rs_outer)) return false;
         }
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u, 6u}) {
-            if (!arch.build_kernel(device, "il/il_" + std::to_string(step), &il_kernels[1][step], why)) return false;
+            if (!arch.build_kernel(device, "il/il_" + std::to_string(step), &il_kernels[1][step], why, rs_outer)) return false;
         }
-        if (!arch.build_kernel(device, "il/il_pp", &ilpp_kernel, why)) return false;
+        if (!arch.build_kernel(device, "il/il_pp", &ilpp_kernel, why, rs_outer)) return false;
         il_loaded = true;
         std::string ga_why;
         il_ga_loaded = true;
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u})
-            il_ga_loaded = il_ga_loaded && arch.build_kernel(device, "il/il0_ga_" + std::to_string(step), &il_ga_kernels[0][step], &ga_why);
+            il_ga_loaded = il_ga_loaded && arch.build_kernel(device, "il/il0_ga_" + std::to_string(step), &il_ga_kernels[0][step], &ga_why, rs_outer);
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u, 6u})
-            il_ga_loaded = il_ga_loaded && arch.build_kernel(device, "il/il_ga_" + std::to_string(step), &il_ga_kernels[1][step], &ga_why);
+            il_ga_loaded = il_ga_loaded && arch.build_kernel(device, "il/il_ga_" + std::to_string(step), &il_ga_kernels[1][step], &ga_why, rs_outer);
         if (!il_ga_loaded)
             nr::pe::log("[nr] RenoDX stage (D3D12): no closed-form grade programs for Interleaved (%s): the table form", ga_why.c_str());
         return true;
@@ -1206,7 +1206,7 @@ struct Stage::Impl {
         if (!carry_k[which].pso) {
             std::string why;
             auto arch = d3d12_outer::shared_archive(&why);
-            if (!arch || !arch->build_kernel(device, names[which], &carry_k[which], &why)) {
+            if (!arch || !arch->build_kernel(device, names[which], &carry_k[which], &why, rs_outer)) {
                 record_ok_ = false;
                 nr::pe::log("[nr] RenoDX stage (D3D12): the state carry into a new size could not be made: %s", why.c_str());
                 return;
@@ -1478,7 +1478,7 @@ bool Stage::Impl::build(std::string* why) {
     const auto build_one = [&](P p, const char* key, std::string* w) {
         const uint32_t at = cfg.spatial.active ? fov_offset(p) : 0u;
         fov_at[p] = at;
-        return arch->build_kernel(device, at ? std::string(key) + "_fov" : std::string(key), &kernels[p], w);
+        return arch->build_kernel(device, at ? std::string(key) + "_fov" : std::string(key), &kernels[p], w, rs_outer);
     };
     for (const Entry& e : common) {
         if (!build_one(e.p, e.key, why)) return false;
@@ -1492,16 +1492,16 @@ bool Stage::Impl::build(std::string* why) {
     static const bool lin_enc_fuse_off = [] { const char* e = std::getenv("NR_RDX_LIN_ENC_FUSE"); return e && e[0] == '0'; }();
     if (hdr && !lin_enc_fuse_off) {
         std::string le_why;
-        if (!arch->build_kernel(device, "renodx/v6_lin_enc", &kernels[kLinEnc6], &le_why)) {
+        if (!arch->build_kernel(device, "renodx/v6_lin_enc", &kernels[kLinEnc6], &le_why, rs_outer)) {
             nr::pe::log("[nr] RenoDX stage (D3D12): renodx/v6_lin_enc not made (%s); running separate passes", le_why.c_str());
         }
         le_why.clear();
-        if (!arch->build_kernel(device, "renodx/v6_lin_enc_lin", &kernels[kLinEnc6Lin], &le_why)) {
+        if (!arch->build_kernel(device, "renodx/v6_lin_enc_lin", &kernels[kLinEnc6Lin], &le_why, rs_outer)) {
             nr::pe::log("[nr] RenoDX stage (D3D12): renodx/v6_lin_enc_lin not made (%s); running separate passes", le_why.c_str());
         }
     }
     if (cfg.spatial.active) {
-        if (!arch->build_kernel(device, "renodx/renodx_fov_guides", &kernels[kFovGuides], why)) return false;
+        if (!arch->build_kernel(device, "renodx/renodx_fov_guides", &kernels[kFovGuides], why, rs_outer)) return false;
         fov_at[kFovGuides] = 64;
         fov_motion = make_tex(capNW, capNH, DXGI_FORMAT_R32G32_FLOAT, true, why);
         fov_depth = make_tex(capNW, capNH, DXGI_FORMAT_R32_FLOAT, true, why);

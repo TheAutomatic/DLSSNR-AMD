@@ -181,8 +181,84 @@ void finish_canary(Canary c, const std::string& line) {
         c == Canary::kHit ? " - the D3D12 passthrough may run" : " - the D3D12 passthrough stays off");
 }
 
-// The canary of `arch` on `device` with `queue`: kHit or kFail, and the line saying why.
-Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::GpuArch arch, std::string* out_line) {
+// Minimal 2-strike crash marker around the Direct-ELF canary probe (init-time only, zero per-frame cost).
+// Scoped to amdxc64.dll's file identity (size + write time) and GPU architecture so driver updates start fresh.
+// If the process crashes, hangs, or TDRs during the canary twice on the same driver, subsequent launches skip
+// the Direct-ELF canary and fall back cleanly to the Vulkan bridge.
+struct CanaryCrashGuard {
+    std::string run_path, ok_path;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    ID3D12Device* dev = nullptr;
+    bool tripped = false;
+    bool passed = false;
+    bool stuck = false;
+
+    static std::string driver_fingerprint(nr::arch::GpuArch arch) {
+        HMODULE umd = GetModuleHandleW(L"amdxc64.dll");
+        if (!umd) return {};
+        const std::string path = nr::u8::module_file(umd);
+        if (path.empty()) return {};
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if (!nr::u8::attributes_ex(path, &info)) return {};
+        struct {
+            DWORD sz_lo, sz_hi, wt_lo, wt_hi;
+            int arch_id;
+        } key{info.nFileSizeLow, info.nFileSizeHigh, info.ftLastWriteTime.dwLowDateTime,
+              info.ftLastWriteTime.dwHighDateTime, int(arch)};
+        const uint64_t h = elf::fnv_hash(reinterpret_cast<const uint8_t*>(&key), sizeof key);
+        char b[24];
+        std::snprintf(b, sizeof b, "%s-%016llx", nr::arch::name(arch), (unsigned long long)h);
+        return b;
+    }
+
+    CanaryCrashGuard(ID3D12Device* d, nr::arch::GpuArch arch) : dev(d) {
+        const std::string sig = driver_fingerprint(arch);
+        if (sig.empty()) return;
+        const std::string dir = nr::u8::writable_data(nr::pe::module_folder()) + "\\aco-cache";
+        if (!nr::u8::make_dirs(dir)) return;
+        ok_path = dir + "\\d3d12-canary-" + sig + ".ok";
+        run_path = dir + "\\d3d12-canary-" + sig + ".running";
+        if (nr::u8::attributes(ok_path) != INVALID_FILE_ATTRIBUTES) return;
+        handle = nr::u8::create_file(run_path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                     FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER sz{};
+        if (GetFileSizeEx(handle, &sz) && sz.QuadPart >= 2) {
+            tripped = true;
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+            return;
+        }
+        LARGE_INTEGER zero{};
+        DWORD written = 0;
+        SetFilePointerEx(handle, zero, nullptr, FILE_END);
+        WriteFile(handle, "1", 1, &written, nullptr);
+        FlushFileBuffers(handle);
+    }
+
+    CanaryCrashGuard(const CanaryCrashGuard&) = delete;
+
+    ~CanaryCrashGuard() {
+        if (handle == INVALID_HANDLE_VALUE) return;
+        CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+        if (stuck || (dev && FAILED(dev->GetDeviceRemovedReason()))) return;
+        const std::wstring w_run = nr::u8::wide(run_path);
+        if (passed) {
+            const std::wstring w_ok = nr::u8::wide(ok_path);
+            MoveFileExW(w_run.c_str(), w_ok.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        } else {
+            DeleteFileW(w_run.c_str());
+        }
+    }
+};
+
+// One attempt of the canary of `arch` on `device` with `queue`.
+// When `force_plain` is false, chains our root signature via CreateComputePipelineState so D3D12 Debug Layer
+// Root Signature validation passes; when true, falls back to CreateComputePipelineFromElf.
+Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::GpuArch arch, bool force_plain,
+                       bool* out_stuck, std::string* out_line) {
+    if (out_stuck) *out_stuck = false;
     std::string why;
     ID3D12RootSignature* rs = nullptr;
     ID3D12PipelineState* pso = nullptr;
@@ -219,8 +295,11 @@ Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::Gpu
         if (!elf::create_carrier_root_signature(device, 1, &rs, &why)) { line = why; break; }
         uint32_t taken = 0;
         const ULONGLONG t0 = GetTickCount64();
-        const bool pso_ok = elf::create_pso_from_elf(device, kernel.data(), kernel.size(), dims, &pso, &why, &taken);
-        log("[d3d12] canary (%s): CreateComputePipelineFromElf %s in %llu ms, machine 0x%02x", nr::arch::name(arch),
+        const bool chained = !force_plain && elf::rs_chain_enabled();
+        const bool pso_ok = elf::create_pso_from_elf(device, kernel.data(), kernel.size(), dims, &pso, &why, &taken, rs,
+                                                     force_plain);
+        log("[d3d12] canary (%s): %s %s in %llu ms, machine 0x%02x", nr::arch::name(arch),
+            chained ? "CreateComputePipelineState(ELF)" : "CreateComputePipelineFromElf",
             pso_ok ? "0x00000000" : why.c_str(), (unsigned long long)(GetTickCount64() - t0), unsigned(taken & 0xffu));
         if (!pso_ok) { line = why; break; }
         if (arch == nr::arch::GpuArch::rdna3 && taken && !gfx11_mach()) set_gfx11_mach(taken & 0xffu);
@@ -278,6 +357,7 @@ Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::Gpu
         queue->ExecuteCommandLists(1, lists);
         if (FAILED(queue->Signal(fence, 1)) || FAILED(fence->SetEventOnCompletion(1, event))) { line = "Signal"; break; }
         if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) {
+            if (out_stuck) *out_stuck = true;
             line = "the GPU did not finish the canary within 5 s";
             // what the GPU may still use is left as it is (never released under it)
             in = out = table = readback = nullptr; list = nullptr; alloc = nullptr; pso = nullptr; rs = nullptr;
@@ -300,6 +380,32 @@ Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::Gpu
     release(fence); release(list); release(alloc); release(readback); release(table); release(out); release(in);
     release(pso); release(rs);
     *out_line = line;
+    return result;
+}
+
+// The canary of `arch` on `device` with `queue`: kHit or kFail, and the line saying why.
+Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::GpuArch arch, std::string* out_line) {
+    CanaryCrashGuard guard(device, arch);
+    if (guard.tripped) {
+        log("[d3d12] canary skipped: 2 previous crashes/hangs on this driver (delete %s to retry)",
+            guard.run_path.c_str());
+        *out_line = "skipped after 2 previous canary crashes/hangs on this driver";
+        return Canary::kFail;
+    }
+    bool stuck = false;
+    Canary result = run_canary_once(device, queue, arch, /*force_plain=*/false, &stuck, out_line);
+    if (result != Canary::kHit && !stuck && elf::rs_chain_enabled() &&
+        SUCCEEDED(device->GetDeviceRemovedReason())) {
+        log("[d3d12] canary: CreateComputePipelineState(ELF) path did not pass (%s); retrying CreateComputePipelineFromElf",
+            out_line->c_str());
+        elf::set_rs_chain_enabled(false);
+        std::string plain_line;
+        result = run_canary_once(device, queue, arch, /*force_plain=*/true, &stuck, &plain_line);
+        if (result == Canary::kHit) *out_line = plain_line + " (plain ELF)";
+        else *out_line = plain_line;
+    }
+    guard.stuck = stuck;
+    guard.passed = (result == Canary::kHit);
     return result;
 }
 
@@ -455,6 +561,9 @@ void on_device(ID3D12Device* device) {
         }
     }
     if (g_canary_started.exchange(true)) return;
+    // Pin d3d12.dll once a live D3D12 device is seen so Streamline / late unloads cannot drop it under active hooks.
+    HMODULE d3d12_pinned = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"d3d12.dll", &d3d12_pinned);
     // The architecture decides the network and its canary; each has its own case, none is another's default.
     switch (id.arch) {
     case nr::arch::GpuArch::rdna4:

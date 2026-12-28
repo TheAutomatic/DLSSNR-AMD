@@ -545,8 +545,8 @@ std::shared_ptr<Built> build(ID3D12Device* device, ID3D12RootSignature* rs, uint
         if (!family_of(kern, &k->fam)) { *why = "no binding table for kernel " + kern; return false; }
         std::string err;
         uint32_t mach = 0;
-        if (!elf::create_pso_from_elf(device, c.elf_bytes.data(), c.elf_bytes.size(), c.dims, &k->pso, &err, &mach)) {
-            *why = "CreateComputePipelineFromElf failed for kernel " + kern + ": " + err; return false;
+        if (!elf::create_pso_from_elf(device, c.elf_bytes.data(), c.elf_bytes.size(), c.dims, &k->pso, &err, &mach, rs)) {
+            *why = "Direct-ELF PSO failed for kernel " + kern + ": " + err; return false;
         }
         if (b->rdna3 && !gfx11_mach() && mach) {
             set_gfx11_mach(mach);
@@ -724,7 +724,7 @@ public:
         if (!carry_rs_ && !nr::pe::d3d12_outer::create_outer_root_signature(device_, &carry_rs_, &why)) carry_rs_ = nullptr;
         if (carry_rs_ && !carry_k_[k].pso) {
             auto arch = nr::pe::d3d12_outer::shared_archive(&why);
-            if (!arch || !arch->build_kernel(device_, f16 ? "net/hist_resize16" : "net/hist_resize32", &carry_k_[k], &why))
+            if (!arch || !arch->build_kernel(device_, f16 ? "net/hist_resize16" : "net/hist_resize32", &carry_k_[k], &why, carry_rs_))
                 carry_k_[k] = {};
         }
         if (carry_rs_ && carry_k_[k].pso && !carry_pool_ready_) {

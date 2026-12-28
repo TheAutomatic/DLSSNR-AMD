@@ -118,7 +118,7 @@ public:
 
         {
             std::string err;
-            if (!arch->build_kernel(device, "wilsjo2/half_copy", &kernels_[w2::kHalfCopy], &err))
+            if (!arch->build_kernel(device, "wilsjo2/half_copy", &kernels_[w2::kHalfCopy], &err, rs_outer_))
                 NR_W2D3D12_LOG("[d3d12] wilsjo2 on D3D12: wilsjo2/half_copy %s", err.c_str());
         }
         {
@@ -127,7 +127,7 @@ public:
             };
             for (uint32_t i = 0; i < nr::fast::kProgramCount; ++i) {
                 std::string err;
-                if (!arch->build_kernel(device, fast_keys[i], &fast_kernels_[i], &err))
+                if (!arch->build_kernel(device, fast_keys[i], &fast_kernels_[i], &err, rs_outer_))
                     NR_W2D3D12_LOG("[d3d12] wilsjo2 on D3D12: %s %s", fast_keys[i], err.c_str());
             }
         }
@@ -150,7 +150,7 @@ public:
                 d3d12_outer::OuterKernel k;
                 std::string err;
                 const std::string key = std::string("wilsjo2/") + pf.name;
-                if (!arch->build_kernel(device, key, &k, &err)) {
+                if (!arch->build_kernel(device, key, &k, &err, rs_outer_)) {
                     if (pf.required) { *why = key + " " + err; return false; }
                     NR_W2D3D12_LOG("[d3d12] wilsjo2 on D3D12: %s %s (its feature takes the bridge)", key.c_str(), err.c_str());
                 }
@@ -374,24 +374,24 @@ private:
 
     bool load_il(d3d12_outer::OuterArchive& arch, std::string* why) {
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u, 6u}) {
-            if (!arch.build_kernel(device_, "il/il_" + std::to_string(step), &il_kernels_[0][step], why)) return false;
+            if (!arch.build_kernel(device_, "il/il_" + std::to_string(step), &il_kernels_[0][step], why, rs_outer_)) return false;
         }
-        if (!arch.build_kernel(device_, "il/il_pp", &il_kernels_[1][0], why)) return false;
+        if (!arch.build_kernel(device_, "il/il_pp", &il_kernels_[1][0], why, rs_outer_)) return false;
         // (a dynamic resolution) Interleaved's / Passes (fast) feedback's state into a new frame size (il_carry.comp)
-        if (!arch.build_kernel(device_, "renodx/il_carry16f", &il_kernels_[5][0], why) ||
-            !arch.build_kernel(device_, "renodx/il_carry32f", &il_kernels_[6][0], why) ||
-            !arch.build_kernel(device_, "renodx/il_carryr32f", &il_kernels_[7][0], why))
+        if (!arch.build_kernel(device_, "renodx/il_carry16f", &il_kernels_[5][0], why, rs_outer_) ||
+            !arch.build_kernel(device_, "renodx/il_carry32f", &il_kernels_[6][0], why, rs_outer_) ||
+            !arch.build_kernel(device_, "renodx/il_carryr32f", &il_kernels_[7][0], why, rs_outer_))
             return false;
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u}) {
-            if (!arch.build_kernel(device_, "il/il0_" + std::to_string(step), &il_kernels_[2][step], why)) return false;
+            if (!arch.build_kernel(device_, "il/il0_" + std::to_string(step), &il_kernels_[2][step], why, rs_outer_)) return false;
         }
         il_loaded_ = true;
         std::string ga_why;
         il_ga_loaded_ = true;
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u, 6u})
-            il_ga_loaded_ = il_ga_loaded_ && arch.build_kernel(device_, "il/il_ga_" + std::to_string(step), &il_kernels_[3][step], &ga_why);
+            il_ga_loaded_ = il_ga_loaded_ && arch.build_kernel(device_, "il/il_ga_" + std::to_string(step), &il_kernels_[3][step], &ga_why, rs_outer_);
         for (uint32_t step : {0u, 1u, 3u, 4u, 5u})
-            il_ga_loaded_ = il_ga_loaded_ && arch.build_kernel(device_, "il/il0_ga_" + std::to_string(step), &il_kernels_[4][step], &ga_why);
+            il_ga_loaded_ = il_ga_loaded_ && arch.build_kernel(device_, "il/il0_ga_" + std::to_string(step), &il_kernels_[4][step], &ga_why, rs_outer_);
         if (!il_ga_loaded_)
             NR_W2D3D12_LOG("[d3d12] wilsjo2 on D3D12: no closed-form grade programs for Interleaved (%s): the Style grade in table form", ga_why.c_str());
         return true;

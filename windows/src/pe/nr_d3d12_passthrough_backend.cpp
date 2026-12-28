@@ -479,7 +479,7 @@ bool build(ID3D12Device* device, std::string* why) {
              std::pair{"backend/to_motion", &g.k_to_motion},
              std::pair{"backend/to_depth", &g.k_to_depth},
              std::pair{"backend/copy_depth_r32", &g.k_copy_depth_r32}}) {
-        if (!arch->build_kernel(device, name, k, why)) return false;
+        if (!arch->build_kernel(device, name, k, why, g.outer_rs)) return false;
     }
     if (!g.outer_pool) g.outer_pool = std::make_unique<d3d12_outer::OuterHeapPool>();
     if (!g.outer_pool->init(
