@@ -1256,17 +1256,17 @@ std::mutex g_hook_install_m;
 bool hook(void* object, int slot, void* detour, void** real, const char* name) {
     if (!object) return false;
     std::lock_guard<std::mutex> install_lk(g_hook_install_m);
-    if (*real) return true;
     void* fn = (*reinterpret_cast<void***>(object))[slot];
     if (g_failed_hooks.has(fn)) return false;
+    if (*real) return true;
     void* orig = nullptr;
     MH_STATUS st = MH_CreateHook(fn, detour, &orig);
     if (st == MH_OK) {
-        // Publish *real before enabling; never MH_RemoveHook on enable failure (trampoline may have relocated threads).
+        // Publish *real before enabling and keep it intact on enable failure (MinHook may have
+        // relocated suspended threads into the trampoline before VirtualProtect).
         *real = orig;
         st = MH_EnableHook(fn);
         if (st != MH_OK) {
-            *real = nullptr;
             if (g_failed_hooks.add(fn))
                 log("[nr] HUD FIX capture: %s could not be hooked (%s)", name, MH_StatusToString(st));
             return false;

@@ -16,12 +16,12 @@ template<class R, class... A> struct MethodHook<R(STDMETHODCALLTYPE*)(A...)> {
     static constexpr size_t kMaxStages = 4;
 
     struct Stage {
-        Handler handler = nullptr;
-        Fn raw = nullptr;
+        std::atomic<Handler> handler{nullptr};
+        std::atomic<Fn> raw{nullptr};
     };
     struct Slot {
         void* target = nullptr;
-        Fn original = nullptr;
+        std::atomic<Fn> original{nullptr};
         std::atomic<size_t> depth{0};
         std::array<Stage, kMaxStages> stages{};
     };
@@ -29,14 +29,18 @@ template<class R, class... A> struct MethodHook<R(STDMETHODCALLTYPE*)(A...)> {
     inline static std::array<Slot, kMaxSlots> slots{};
     inline static std::mutex mutex;
 
+    template<size_t I, size_t D> static Fn next_fn_of() {
+        if constexpr (D == 0) return slots[I].original.load(std::memory_order_acquire);
+        else return &stage_thunk<I, D - 1>;
+    }
+
     template<size_t I, size_t D> static R STDMETHODCALLTYPE stage_thunk(A... args) {
-        const auto& s = slots[I];
-        const auto& st = s.stages[D];
-        if (st.handler) {
-            const Fn next = (D == 0) ? s.original : &stage_thunk<I, (D > 0 ? D - 1 : 0)>;
-            return st.handler(next, std::forward<A>(args)...);
-        }
-        return st.raw(std::forward<A>(args)...);
+        const auto& st = slots[I].stages[D];
+        if (const Handler h = st.handler.load(std::memory_order_acquire))
+            return h(next_fn_of<I, D>(), std::forward<A>(args)...);
+        if (const Fn raw = st.raw.load(std::memory_order_acquire))
+            return raw(std::forward<A>(args)...);
+        return next_fn_of<I, D>()(std::forward<A>(args)...);
     }
 
     template<size_t I> static R STDMETHODCALLTYPE call(A... args) {
@@ -45,7 +49,7 @@ template<class R, class... A> struct MethodHook<R(STDMETHODCALLTYPE*)(A...)> {
         case 3: return stage_thunk<I, 2>(std::forward<A>(args)...);
         case 2: return stage_thunk<I, 1>(std::forward<A>(args)...);
         case 1: return stage_thunk<I, 0>(std::forward<A>(args)...);
-        default: return slots[I].original(std::forward<A>(args)...);
+        default: return slots[I].original.load(std::memory_order_acquire)(std::forward<A>(args)...);
         }
     }
 
@@ -87,19 +91,22 @@ template<class R, class... A> struct MethodHook<R(STDMETHODCALLTYPE*)(A...)> {
             if (s.target != target) continue;
             const size_t d = s.depth.load(std::memory_order_relaxed);
             for (size_t k = 0; k < d; ++k) {
-                if (s.stages[k].raw != detour) continue;
-                if (d == 1) {
+                if (s.stages[k].raw.load(std::memory_order_relaxed) != detour) continue;
+                // Tombstone stage k without shifting higher stages: any upper stage's saved
+                // *out_next pointing to stage_thunk<I, k> falls straight through to next_fn_of
+                // instead of recursing or calling nullptr.
+                s.stages[k].raw.store(nullptr, std::memory_order_release);
+                size_t new_d = d;
+                while (new_d > 0 &&
+                       s.stages[new_d - 1].handler.load(std::memory_order_relaxed) == nullptr &&
+                       s.stages[new_d - 1].raw.load(std::memory_order_relaxed) == nullptr) {
+                    --new_d;
+                }
+                if (new_d != d) s.depth.store(new_d, std::memory_order_release);
+                if (new_d == 0) {
+                    // Disable after depth=0 and tombstone are visible so in-flight callers pass
+                    // directly to s.original; keep s.target, s.original, trampoline, and *out_next.
                     MH_DisableHook(target);
-                    s.depth.store(0, std::memory_order_release);
-                    s.stages[0] = {};
-                    // Keep s.target, s.original, the MinHook trampoline, and caller *out_next intact
-                    // so any thread already mid-detour finishes safely and re-installs reuse this slot.
-                } else {
-                    if (k + 1 != d) {
-                        for (size_t j = k; j + 1 < d; ++j) s.stages[j] = s.stages[j + 1];
-                    }
-                    s.depth.store(d - 1, std::memory_order_release);
-                    s.stages[d - 1] = {};
                 }
                 return MH_OK;
             }
@@ -108,16 +115,37 @@ template<class R, class... A> struct MethodHook<R(STDMETHODCALLTYPE*)(A...)> {
     }
 
 private:
+    static void store_next(Fn* out_next, Fn value) {
+#if defined(__GNUC__) || defined(__clang__)
+        __atomic_store_n(out_next, value, __ATOMIC_RELEASE);
+#else
+        *out_next = value;
+        std::atomic_thread_fence(std::memory_order_release);
+#endif
+    }
+
+    static Fn load_next(const Fn* out_next) {
+#if defined(__GNUC__) || defined(__clang__)
+        return __atomic_load_n(out_next, __ATOMIC_ACQUIRE);
+#else
+        return *out_next;
+#endif
+    }
+
+    static void publish_stage(Stage& st, Handler handler, Fn detour) {
+        if (handler) {
+            st.raw.store(nullptr, std::memory_order_relaxed);
+            st.handler.store(handler, std::memory_order_release);
+        } else {
+            st.handler.store(nullptr, std::memory_order_relaxed);
+            st.raw.store(detour, std::memory_order_release);
+        }
+    }
+
     static MH_STATUS install_at(void* target, Handler handler, Fn detour, Fn* out_next) {
-        if (!target || (!handler && !detour)) {
-            if (out_next) *out_next = nullptr;
-            return MH_ERROR_NOT_CREATED;
-        }
+        if (!target || (!handler && !detour)) return MH_ERROR_NOT_CREATED;
         const MH_STATUS init = ensure_init();
-        if (init != MH_OK) {
-            if (out_next) *out_next = nullptr;
-            return init;
-        }
+        if (init != MH_OK) return init;
 
         std::lock_guard<std::mutex> lock(mutex);
         constexpr auto entries = entry_detours(std::make_index_sequence<kMaxSlots>{});
@@ -127,61 +155,71 @@ private:
             Slot& s = slots[i];
             if (s.target != target) continue;
             const size_t d = s.depth.load(std::memory_order_relaxed);
+            const Fn orig = s.original.load(std::memory_order_acquire);
             for (size_t k = 0; k < d; ++k) {
-                if (handler && s.stages[k].handler == handler) return MH_OK;
-                if (detour && s.stages[k].raw == detour) {
-                    if (out_next && !*out_next) *out_next = (k == 0) ? s.original : stages_tbl[i][k - 1];
+                if (handler && s.stages[k].handler.load(std::memory_order_relaxed) == handler) return MH_OK;
+                if (detour && s.stages[k].raw.load(std::memory_order_relaxed) == detour) {
+                    if (out_next && !load_next(out_next))
+                        store_next(out_next, (k == 0) ? orig : stages_tbl[i][k - 1]);
                     return MH_OK;
                 }
             }
-            if (d >= kMaxStages) {
-                if (out_next) *out_next = nullptr;
-                return MH_ERROR_MEMORY_ALLOC;
-            }
-            const Fn next_fn = (d == 0) ? s.original : stages_tbl[i][d - 1];
-            if (out_next) *out_next = next_fn;
-            s.stages[d] = Stage{handler, detour};
-            s.depth.store(d + 1, std::memory_order_release);
             if (d == 0) {
+                // Enable while depth == 0 so any thread entering call<I> passes straight through
+                // to s.original; only publish *out_next and stage 0 once MH_EnableHook succeeds.
                 const MH_STATUS st = MH_EnableHook(target);
-                if (st != MH_OK) {
-                    s.depth.store(0, std::memory_order_release);
-                    s.stages[0] = {};
-                    if (out_next) *out_next = nullptr;
-                    return st;
-                }
+                if (st != MH_OK && st != MH_ERROR_ENABLED) return st;
+                if (out_next) store_next(out_next, orig);
+                publish_stage(s.stages[0], handler, detour);
+                s.depth.store(1, std::memory_order_release);
+                return MH_OK;
             }
+            size_t idx = d;
+            if (idx >= kMaxStages) {
+                idx = kMaxStages;
+                for (size_t k = 0; k < kMaxStages; ++k) {
+                    if (s.stages[k].handler.load(std::memory_order_relaxed) == nullptr &&
+                        s.stages[k].raw.load(std::memory_order_relaxed) == nullptr) {
+                        idx = k;
+                        break;
+                    }
+                }
+                if (idx >= kMaxStages) return MH_ERROR_MEMORY_ALLOC;
+            }
+            const Fn next_fn = (idx == 0) ? orig : stages_tbl[i][idx - 1];
+            if (out_next) store_next(out_next, next_fn);
+            publish_stage(s.stages[idx], handler, detour);
+            if (idx == d) s.depth.store(d + 1, std::memory_order_release);
             return MH_OK;
         }
 
         for (size_t i = 0; i < slots.size(); ++i) {
             Slot& s = slots[i];
             if (s.target) continue;
-            s.stages[0] = Stage{handler, detour};
-            MH_STATUS status = MH_CreateHook(target, reinterpret_cast<void*>(entries[i]),
-                                             reinterpret_cast<void**>(&s.original));
-            if (status != MH_OK) {
-                s.stages[0] = {};
-                if (out_next) *out_next = nullptr;
+            void* orig_tmp = nullptr;
+            MH_STATUS status = MH_CreateHook(target, reinterpret_cast<void*>(entries[i]), &orig_tmp);
+            if (status != MH_OK || !orig_tmp) {
+                if (status == MH_OK) {
+                    MH_RemoveHook(target);
+                    status = MH_ERROR_NOT_CREATED;
+                }
                 return status;
             }
-            if (out_next) *out_next = s.original;
-            s.depth.store(1, std::memory_order_release);
-            status = MH_EnableHook(target);
-            if (status != MH_OK) {
-                // Keep s.target, s.original, and the MinHook trampoline intact (never MH_RemoveHook on
-                // enable failure: MinHook relocates suspended threads into the trampoline before VirtualProtect).
-                // Leaving depth == 0 lets a later retry re-enable this slot without recreating the trampoline.
-                s.depth.store(0, std::memory_order_release);
-                s.stages[0] = {};
-                s.target = target;
-                if (out_next) *out_next = nullptr;
-                return status;
-            }
+            const Fn orig = reinterpret_cast<Fn>(orig_tmp);
+            s.original.store(orig, std::memory_order_release);
+            s.depth.store(0, std::memory_order_release);
+            // Keep s.target, s.original, and the MinHook trampoline intact even if MH_EnableHook
+            // fails (never MH_RemoveHook on enable failure: MinHook relocates suspended threads
+            // into the trampoline before VirtualProtect). While depth == 0, any thread entering
+            // call<I> passes straight through to s.original without touching stages[0] or *out_next.
             s.target = target;
+            status = MH_EnableHook(target);
+            if (status != MH_OK) return status;
+            if (out_next) store_next(out_next, orig);
+            publish_stage(s.stages[0], handler, detour);
+            s.depth.store(1, std::memory_order_release);
             return MH_OK;
         }
-        if (out_next) *out_next = nullptr;
         return MH_ERROR_MEMORY_ALLOC;
     }
 };
