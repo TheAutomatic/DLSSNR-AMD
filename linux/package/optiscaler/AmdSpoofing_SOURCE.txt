@@ -1,0 +1,91 @@
+AmdSpoofing.asi in this package (optiscaler/asi/AmdSpoofing.asi)
+===============================================================
+
+什么是这个插件（中文）
+----------------------
+AmdSpoofing.asi 是 AmdSpoofing 的 Linux/Proton 重写版（MIT 许可），作为 OptiScaler
+的 ASI 插件加载（OptiScaler.ini [Plugins] LoadAsiPlugins=true）。它拦截 SetupAPI /
+D3DKMT / User32 与驱动注册表查询，把 AMD 显卡统一报告为 NVIDIA 显卡（名称、PCI ID、
+UMD、驱动版本一致），使只认 NVIDIA 适配器的游戏也提供 DLSS 超分辨率选项。本包内置
+的是"普适化统一身份版"：适用于任意 AMD 显卡（不再只认 RX 7600 XT），单一配置源。
+
+相对本分支早期 Linux 重写版（只硬编码 RX 7600 XT DEV_7480 -> DEV_2684）的改动：
+- 通用 PCI ID 改写：任意 VEN_1002 + 任意 DEV_xxxx -> VEN_<vendor> / DEV_<device>
+  （输入大小写不敏感，输出统一大写，原地等长替换）；名称/厂商中含 AMD、Radeon、
+  ATI（词边界匹配，避免误伤 COMPATIBILITY）、Advanced Micro Devices 的字符串改写为
+  目标 GPU 名称 / NVIDIA。
+- Hook 面补齐（共 10 个，MinHook）：SetupDiGetDeviceRegistryPropertyW/A（含
+  SPDRP_DRIVER 驱动键路径）、SetupDiGetDevicePropertyW（DeviceDesc / FriendlyName /
+  Manufacturer / HardwareIDs / CompatibleIDs / BusReportedDeviceDesc，以及驱动属性
+  DriverVersion / DriverDesc / DriverProvider / MatchingDeviceId 与驱动键路径，
+  Wine 缺失时直接补全应答）、SetupDiGetDeviceInterfaceDetailW/A、
+  D3DKMTQueryAdapterInfo（Type=1 返回 nvwgf2umx.dll）、EnumDisplayDevicesW/A、
+  RegQueryValueExW/A（重写驱动类键的 DriverDesc / DriverVersion / ProviderName /
+  MatchingDeviceId 返回值）。
+- 单一身份配置：沿用原版 Windows 插件在 OptiScaler.ini [Spoofing] 的键
+  SpoofedVendorId / SpoofedDeviceId / SpoofedGPUName / SpoofedDriverVersion（也兼容
+  OptiScaler 的 RegistryDriver）；"auto" 或缺省保持默认 10DE:2684 /
+  NVIDIA GeForce RTX 4090 / nvwgf2umx.dll / 32.0.15.9155（与 OptiScaler 内置
+  [Spoofing] 默认值一致）；插件旁的 AmdSpoofing.ini 优先级最高；支持 UTF-8(BOM)/
+  UTF-16LE、引号与行内 ;/# 注释。只改 ID 或只改已知 GPU 名称时自动从内置配置表
+  （RTX 4090 = 2684、RTX 5090 = 2B85）补齐配对，名称与 ID 不再不一致。
+- 与 OptiScaler 分工：OptiScaler 管 DXGI/Vulkan/Streamline 运行时伪装；安装脚本与
+  启动器把 Registry/User32/D3DFeatureLevel 固定为 false，系统层只保留本插件一条链。
+- 日志：OptiScaler/plugins/AmdSpoofing.log 的
+  "identity: <name> (VEN_xxxx DEV_xxxx, umd=nvwgf2umx.dll, driver=...)" 及 10 个 hook
+  结果行；"replacement AmdSpoofing loaded" + identity 行可确认加载的是本新版。
+
+English
+-------
+This is the Linux/Proton replacement build of AmdSpoofing (AmdSpoofing "Linux rewrite",
+version 2 - generic), MIT licensed, Copyright (c) 2026 DLSS5-AMD Linux Toolkit
+contributors (see AmdSpoofing_LICENSE.txt). Source: amdspoof.c, built by
+linux/build/build_package.sh with MinHook (BSD-2-Clause). Public source copy and notes:
+https://github.com/mochuan-dev/dlss-5-amd-project/tree/rdna3-linux/tools/linux/amdspoof
+
+It hooks SetupAPI (SetupDiGetDeviceRegistryPropertyW/A, SetupDiGetDevicePropertyW,
+SetupDiGetDeviceInterfaceDetailW/A), D3DKMTQueryAdapterInfo (gdi32),
+EnumDisplayDevicesW/A (user32) and RegQueryValueExW/A (advapi32) through MinHook and
+reports the AMD GPU to the game as one consistent NVIDIA card (name, PCI ids, UMD and
+driver version), so games that require an NVIDIA adapter offer their DLSS option.
+
+Generic for any AMD GPU: every PCI vendor/device id pair (VEN_1002 with any DEV_xxxx)
+and every name containing AMD/Radeon/ATI (word boundary) or Advanced Micro Devices is
+rewritten to the target NVIDIA identity (case-insensitive input, upper-case output,
+same-length in-place rewrite). Default target: NVIDIA GeForce RTX 4090 (VEN_10DE,
+DEV_2684, UMD nvwgf2umx.dll, driver 32.0.15.9155), matching OptiScaler's own
+[Spoofing] defaults. Override with the upstream keys in OptiScaler.ini [Spoofing]:
+SpoofedVendorId / SpoofedDeviceId / SpoofedGPUName / SpoofedDriverVersion (also
+accepts OptiScaler's RegistryDriver); "auto" or missing keeps the default; an
+AmdSpoofing.ini beside the plugin is read as well and wins. Setting only the device id
+or only a known GPU name auto-completes the vendor/device/name pair from a small
+built-in table (RTX 4090 = 2684, RTX 5090 = 2B85), so name and ids never disagree.
+Besides device properties, the plugin fills driver properties
+(DriverVersion/DriverDesc/DriverProvider/MatchingDeviceId and the driver key path)
+even when Wine has no value, and rewrites the matching driver registry values
+(DriverDesc/DriverVersion/ProviderName/MatchingDeviceId). OptiScaler keeps handling
+the runtime DXGI/Vulkan/Streamline spoof while install.sh and the launcher pin
+Registry/User32/D3DFeatureLevel to false, so the two hook chains never overlap.
+It contains no AMD or NVIDIA proprietary code. On the OptiScaler route it
+is installed as OptiScaler/plugins/AmdSpoofing.asi and loaded by OptiScaler
+([Plugins] LoadAsiPlugins=true in OptiScaler.ini); its log is
+OptiScaler/plugins/AmdSpoofing.log ("replacement AmdSpoofing loaded" and
+"identity: <name> (VEN_xxxx DEV_xxxx ..., driver=...)" confirm this build is loaded).
+
+Original upstream plugin and its author
+---------------------------------------
+Original AmdSpoofing.asi (Windows plugin for earlier OptiScaler generations):
+  Author: Overclockers (GitHub: https://github.com/Overclockers)
+  Published in: https://github.com/Overclockers/OptiScaler-Releases/releases/tag/amd_spoofing_enhance_0.0.2
+  Release: "AMD Spoofing enhance_0.0.2" (2026-11-15), asset AmdSpoofing.asi
+  Original binary: 288,256 bytes, sha256 aec35bc796d3cce36d6a77e6c2ee418394d87b3671f594d96918a8dd1f6b322f
+
+That original binary is NOT shipped in this package: under Linux/Proton it reports
+"inactive: no matching AMD display adapter" and never installs its hooks; its source is
+not public. The plugin shipped here is an independent MIT-licensed rewrite of the same
+idea (about 150 KB, source amdspoof.c, written for this fork by mochuan-dev /
+DeepSeek Flash 1214), adding generic AMD support, identity/driver-version consistency,
+the device-interface / bus-reported / driver property / registry hooks and the
+[Spoofing] configuration support described above. It is not derived from
+Overclockers' source code; credit for the original plugin idea/implementation goes to
+Overclockers.

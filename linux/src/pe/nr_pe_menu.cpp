@@ -614,7 +614,7 @@ struct Menu {
         if (now - osd_read > std::chrono::seconds(1)) {
             osd_read = now;
             if (ini.refresh()) loaded = -1;   // the menu loads the rest when it opens
-            const std::string m = ini.get("Network", "OSD", "switch");
+            const std::string m = ini.get("Network", "OSD", "off");
             osd_mode = m == "off" ? 0 : m == "always" ? 2 : m == "cost" ? 3 : 1;
 
         }

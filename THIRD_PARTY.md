@@ -1,6 +1,6 @@
 # Third-party components
 
-Apart from the AMD FSR 1 headers and RenoDX's shaders, none of these are stored in this repository. `fetch_deps.sh` downloads them at pinned versions;
+Apart from the AMD FSR 1 headers, RenoDX's shaders and AmdSpoofing's source (`linux/package/optiscaler/amdspoof.c`), none of these are stored in this repository. `fetch_deps.sh` downloads them at pinned versions;
 the build compiles against some of them and the packages carry some of them unmodified, each with
 its licence file.
 
@@ -13,6 +13,7 @@ its licence file.
 | [reshade-shaders](https://github.com/crosire/reshade-shaders) | BSD-3-Clause | `ReShade.fxh`, `ReShadeUI.fxh` shipped. |
 | [vort_Shaders](https://github.com/vortigern11/vort_Shaders) | MIT | Motion vectors for the ReShade routes, shipped. |
 | [OptiScaler](https://github.com/optiscaler/OptiScaler) | GPL-3.0 | The OptiScaler route's host (Linux and Windows), the original, shipped unchanged with its licence; this project's NR is a separate plugin it loads (`dlssnr-amd.asi`). |
+| [AmdSpoofing](https://github.com/Overclockers/OptiScaler-Releases/releases/tag/amd_spoofing_enhance_0.0.2) (Linux replacement implementation) | MIT | The OptiScaler route's GPU-spoofing plugin (`OptiScaler/plugins/AmdSpoofing.asi`), built from `linux/package/optiscaler/amdspoof.c` (Copyright (c) 2026 DLSS5-AMD Linux Toolkit contributors) with MinHook; it reports the AMD GPU as an NVIDIA card so games offer their DLSS option. The upstream original Windows plugin at that tag is not shipped (it reports `inactive: no matching AMD display adapter` under Linux); the provenance is in `optiscaler/asi/AmdSpoofing_SOURCE.txt` beside the plugin. |
 | [OptiScaler-NR](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass) 0.8.91 | GPL-3.0 | Build only: the source of the Dear ImGui copy above. Not shipped (the OptiScaler route's host up to 0.0.7). |
 | [Inter](https://github.com/rsms/inter) 4.1 | SIL Open Font License 1.1 | NR Control's font (embedded in `dlssnr-amd.asi`); its licence ships beside the plugin. |
 | [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) (`ffx_a.h`, `ffx_fsr1.h`) | MIT | Stored in `linux/shaders/passes/include/fsr1/` and `windows/shaders/passes/include/fsr1/` with its licence; compiled into `wilsjo2_classic.spv` on Linux and `runtime_upscale.spv` on Windows (the Classic enlargement's FSR 1 choice), which ship with the licence beside them. |

@@ -2,6 +2,7 @@
 
 > Current [Linux](../README.txt) and [Windows](../../../windows/package/README.txt) packages use
 > the official OptiScaler with [`dlssnr-amd.asi`](../../../docs/ARCHITECTURE.md) as a plugin.
+> `patch_ini.py` and `amdspoof.c` (the shipped `AmdSpoofing.asi`, MIT; see `AmdSpoofing_SOURCE.txt`) are used.
 > The files, settings and installation steps below describe the earlier fork.
 
 OptiScaler's DLSS-NR forks already know how to find a game's colour, depth and motion vectors, encode
@@ -161,7 +162,13 @@ NvngxPath=<game-dir>\dlssnr_core.dll
   an AMD card, and the GPU reported to the game is an NVIDIA RTX 4090 (`SpoofedVendorId` 0x10de,
   `SpoofedDeviceId` 0x2684), which is what makes a game offer DLSS at all. `Dxgi` depends on the game
   and the system: if the NR page stays at "Waiting for the upscaler to run", try `Dxgi=false`
-  (Dying Light: The Beast has needed it). The package README and install.sh give the same advice.
+  (Dying Light: The Beast has needed it).
+  In addition, the package installs `AmdSpoofing.asi` (generic Linux/Proton replacement build of
+  AmdSpoofing, MIT, source `amdspoof.c`; original Windows plugin by Overclockers, not shipped),
+  which reports any AMD GPU as one consistent NVIDIA card (default RTX 4090 `10DE:2684` / driver
+  `32.0.15.9155`, overridable via `OptiScaler.ini [Spoofing]` or `AmdSpoofing.ini`), so games that
+  require an NVIDIA adapter offer their DLSS option. Provenance and licence:
+  `OptiScaler/Licenses/AmdSpoofing_SOURCE.txt` / `AmdSpoofing_LICENSE.txt`. The package README and install.sh give the same advice.
 - **`[DlssNr] RunBeforeSR` is left at the release default** (`auto`, which is `false`): NR runs after
   the upscaler, where the official pipeline puts it. It is a live control in OptiScaler's own overlay
   and choosing it here would override a decision that is the user's.

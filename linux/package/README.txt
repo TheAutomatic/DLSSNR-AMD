@@ -7,7 +7,9 @@ runtime is neither needed nor called.
 
 Requirements
 ------------
-- RDNA4 graphics card
+- RDNA4 graphics card (RX 9000), or RDNA3 / RDNA3.5 (RX 7000 / 700M / 800M / 8000S, experimental:
+  runs SPIR-V shaders from dlssnr-amd/rdna3/ via Mesa RADV; if auto-detection fails, set
+  [GPU] Architecture = rdna3 or rdna4 in dlssnr-amd.ini)
 - Mesa 26.2 or newer (RADV driver)
 - Proton: tested on GE-Proton 11-11
 - python3 (the installer and the model extraction use it)
@@ -119,8 +121,11 @@ After installation the game folder has
     dlssnr-amd.ini               settings, written at install
     dlssnr-amd-install.txt       the installation record, which remove deletes by
 plus the route's own files: on the OptiScaler route the chosen DLL (default dxgi.dll), OptiScaler.ini
-and OptiScaler/ (the NR plugin is OptiScaler/plugins/dlssnr-amd.asi, OptiScaler's licences are in
-OptiScaler/Licenses/); on the ReShade routes ReShade's DLL, ini files and shaders.
+and OptiScaler/ (the NR plugin is OptiScaler/plugins/dlssnr-amd.asi; OptiScaler/plugins/AmdSpoofing.asi
+is the generic Linux/Proton replacement build of AmdSpoofing (MIT, source and notes in
+OptiScaler/Licenses/AmdSpoofing_SOURCE.txt; original Windows plugin by Overclockers) that reports any
+AMD GPU to games as an NVIDIA card, so games that require one offer their DLSS option; OptiScaler's
+licences are in OptiScaler/Licenses/); on the ReShade routes ReShade's DLL, ini files and shaders.
 Files of the same name already in the game folder are first moved to dlssnr-amd-backup/ and put
 back on uninstall. Other OptiScaler plugins in OptiScaler/plugins/ (OpenRR's, for example) stay
 where they are.
@@ -134,7 +139,9 @@ first (remove), then install the earlier one.
 
 Use
 ---
-optiscaler: turn on DLSS, FSR or XeSS in the game; Insert opens the OptiScaler menu (upscaling and
+optiscaler: turn on DLSS, FSR or XeSS in the game (AmdSpoofing.asi, the MIT Linux replacement
+            build of AmdSpoofing installed as an OptiScaler plugin, makes the game see an NVIDIA
+            card and offer its DLSS option); Insert opens the OptiScaler menu (upscaling and
             frame generation only).
             End opens NR Control, this project's NR menu, which holds every NR setting (another key: the
             Hotkeys page, [NRControl] MenuKey in dlssnr-amd.ini):
@@ -389,7 +396,8 @@ before the upscaler there (for example a wilsjo2 layer with an input it does not
 shown as "After the upscaler (for now)" (orange, explained on hover). The settings file keeps "before", and the
 layer goes back when the frame allows it.
 
-Logs: dlssnr-amd.log (and OptiScaler.log or ReShade.log), all in the game folder.
+Logs: dlssnr-amd.log (and OptiScaler.log or ReShade.log; on the OptiScaler route also
+OptiScaler/plugins/AmdSpoofing.log), all in the game folder.
 
 Known issues
 ------------

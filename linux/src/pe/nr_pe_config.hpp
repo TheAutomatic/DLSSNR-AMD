@@ -43,7 +43,8 @@ struct NetworkConfig {
     int residency = 0;
     bool motion_without_depth = true;
     bool resize_history = false;
-    int osd = 1;   // OSD: 0 off, 1 after a switch, 2 always, 3 always with each layer's cost
+    int osd = 0;   // OSD: 0 off, 1 after a switch, 2 always, 3 always with each layer's cost
+                   // (fork default off: the startup OSD draw through ImGui's D3D12 overlay can stall on a fence)
     bool style_grade = true;   // Style Grade: Natural / Cinematic graded as NVIDIA's DLL (false: the older picture)
     bool style_grade_accel = true;   // Style Grade Acceleration: that grade in closed form (false: step by step)
     bool memory_guard = false;  // Memory Guard (off by default since 0.0.8.3): a network only where its video memory is free (false: no such check)
@@ -204,6 +205,8 @@ void touch_config();
 uint64_t config_epoch();
 // [Log], with its comments (read by nr_pe_log.cpp; every route's file carries it).
 void write_log(FILE* f, bool enabled, bool clear);
+// [GPU] (Architecture = auto | rdna4 | rdna3), with its comments.
+void write_gpu(FILE* f);
 // [NRControl] (NR Control, the OptiScaler route's menu: its key), with its comments.
 void write_nrcontrol(FILE* f);
 // dlssnr-amd.ini missing in `folder`: the copy install.sh keeps (dlssnr-amd/dlssnr-amd.default.ini, the file as

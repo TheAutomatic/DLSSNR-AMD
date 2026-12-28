@@ -236,6 +236,7 @@ collect_logs() {
     mkdir -p "$tmp/logs" "$tmp/settings"
     shopt -s nullglob nocaseglob
     for f in "$game"/*.log; do tail -c 20000000 -- "$f" > "$tmp/logs/$(basename -- "$f")"; done
+    for f in "$game"/OptiScaler/plugins/*.log; do tail -c 20000000 -- "$f" > "$tmp/logs/$(basename -- "$f")"; done
     for f in "$game"/*.ini "$game"/dlssnr-amd-install.txt "$game"/dlssnr-amd/nr-report.txt; do
         [[ -f "$f" ]] && cp -- "$f" "$tmp/settings/" || true
     done
@@ -516,6 +517,40 @@ if [[ $small_fp8_optimized == 1 && $have_small_fp8 == 1 ]]; then
         small_fp8_opt_weights=1
     fi
 fi
+rdna3_silver_opt_weights=0
+if [[ $silver_opt_weights == 1 && -f "$here/CC_SILVER_AARDWOLD_OPTIMIZED/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.delta" ]]; then
+    # RDNA3 / RDNA3.5 (gfx11): the optimized network keeps the RDNA3 weights of the package's rdna3/ difference file
+    # (dlssnr-amd/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.bin; the runtime reads it on RDNA3, CC_SILVER_AARDWOLD_OPTIMIZED.bin on RDNA4).
+    echo "Making CC_SILVER_AARDWOLD_OPTIMIZED's RDNA3 weights ..."
+    silver_r3_tmp=$(mktemp -d)
+    trap 'rm -rf -- ${silver_opt_tmp:+"$silver_opt_tmp"} ${small_fp8_opt_tmp:+"$small_fp8_opt_tmp"} ${silver_r3_tmp:+"$silver_r3_tmp"} ${small_fp8_r3_tmp:+"$small_fp8_r3_tmp"}; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
+    if ! python3 "$here/CC_SILVER_AARDWOLD_OPTIMIZED/delta_weights.py" apply "${model_src:-$pkg_model}" \
+            "$here/CC_SILVER_AARDWOLD_OPTIMIZED/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.delta" "$silver_r3_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" > "$silver_r3_tmp/log.txt" 2>&1; then
+        cat -- "$silver_r3_tmp/log.txt" >&2
+        exit 1
+    elif [[ "$(sha256sum -- "$silver_r3_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" | cut -d' ' -f1)" != \
+            "$(cut -d' ' -f1 "$here/CC_SILVER_AARDWOLD_OPTIMIZED/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256")" ]]; then
+        echo "CC_SILVER_AARDWOLD_OPTIMIZED RDNA3 weights checksum mismatch." >&2; exit 1
+    else
+        rdna3_silver_opt_weights=1
+    fi
+fi
+rdna3_small_fp8_opt_weights=0
+if [[ $small_fp8_opt_weights == 1 && -f "$here/CC_SMALL_FP8_OPTIMIZED/rdna3/CC_SMALL_FP8_OPTIMIZED.delta" ]]; then
+    echo "Making CC_SMALL_FP8_OPTIMIZED's RDNA3 weights ..."
+    small_fp8_r3_tmp=$(mktemp -d)
+    trap 'rm -rf -- ${silver_opt_tmp:+"$silver_opt_tmp"} ${small_fp8_opt_tmp:+"$small_fp8_opt_tmp"} ${silver_r3_tmp:+"$silver_r3_tmp"} ${small_fp8_r3_tmp:+"$small_fp8_r3_tmp"}; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
+    if ! python3 "$here/CC_SMALL_FP8_OPTIMIZED/delta_weights.py" apply "${small_fp8_src:-$pkg_small_fp8}" \
+            "$here/CC_SMALL_FP8_OPTIMIZED/rdna3/CC_SMALL_FP8_OPTIMIZED.delta" "$small_fp8_r3_tmp/CC_SMALL_FP8_OPTIMIZED.bin" > "$small_fp8_r3_tmp/log.txt" 2>&1; then
+        cat -- "$small_fp8_r3_tmp/log.txt" >&2
+        exit 1
+    elif [[ "$(sha256sum -- "$small_fp8_r3_tmp/CC_SMALL_FP8_OPTIMIZED.bin" | cut -d' ' -f1)" != \
+            "$(cut -d' ' -f1 "$here/CC_SMALL_FP8_OPTIMIZED/rdna3/CC_SMALL_FP8_OPTIMIZED.bin.sha256")" ]]; then
+        echo "CC_SMALL_FP8_OPTIMIZED RDNA3 weights checksum mismatch." >&2; exit 1
+    else
+        rdna3_small_fp8_opt_weights=1
+    fi
+fi
 if [[ $small_fp8_opt_weights == 0 && $model == CC_SMALL_FP8_OPTIMIZED ]]; then
     echo "CC_SMALL_FP8_OPTIMIZED weights are missing." >&2; exit 1
 fi
@@ -540,6 +575,8 @@ put_tree "$here/dlssnr-amd" dlssnr-amd
 [[ -n "$small_fp8_src" ]] && cp -- "$small_fp8_src" "$game/dlssnr-amd/CC_SMALL_FP8.bin"
 [[ $small_fp8_opt_weights == 1 ]] && mv -- "$small_fp8_opt_tmp/CC_SMALL_FP8_OPTIMIZED.bin" "$game/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin"
 [[ $silver_opt_weights == 1 ]] && mv -- "$silver_opt_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" "$game/dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin"
+[[ $rdna3_small_fp8_opt_weights == 1 ]] && mv -- "$small_fp8_r3_tmp/CC_SMALL_FP8_OPTIMIZED.bin" "$game/dlssnr-amd/rdna3/CC_SMALL_FP8_OPTIMIZED.bin"
+[[ $rdna3_silver_opt_weights == 1 ]] && mv -- "$silver_r3_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" "$game/dlssnr-amd/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.bin"
 
 case "$kind" in
     optiscaler)
@@ -558,6 +595,9 @@ case "$kind" in
         put_file "$here/optiscaler/OptiScaler_SOURCE.txt" OptiScaler/Licenses/OptiScaler_SOURCE.txt
         put_dir OptiScaler/plugins
         put_file "$here/optiscaler/asi/dlssnr-amd.asi" OptiScaler/plugins/dlssnr-amd.asi
+        put_file "$here/optiscaler/asi/AmdSpoofing.asi" OptiScaler/plugins/AmdSpoofing.asi
+        put_file "$here/optiscaler/asi/AmdSpoofing_LICENSE.txt" OptiScaler/Licenses/AmdSpoofing_LICENSE.txt
+        put_file "$here/optiscaler/asi/AmdSpoofing_SOURCE.txt" OptiScaler/Licenses/AmdSpoofing_SOURCE.txt
         cp -- "$here/optiscaler/asi/nr_present_probe.exe" "$game/dlssnr-amd/"
         # vulkan-1.dll forwarding to winevulkan.dll, as Proton's own: with Proton's native Vulkan loader (which Steam
         # turns on for some games) OptiScaler's menu would not show (linux/vulkan-loader/vulkan1_forwarder.c). A
@@ -568,7 +608,7 @@ case "$kind" in
             put_file "$here/optiscaler/vulkan-1.dll" vulkan-1.dll
         fi
         python3 "$here/optiscaler/patch_ini.py" "$game"
-        record_logs OptiScaler.log dlssnr-amd.log dlssnr-amd.ini
+        record_logs OptiScaler.log dlssnr-amd.log dlssnr-amd.ini OptiScaler/plugins/AmdSpoofing.log
         overrides="${optiscaler_dll%.dll}=n,b"
         ;;
     reshade)
@@ -635,6 +675,8 @@ echo "Steam launch options:  WINEDLLOVERRIDES=\"$overrides\" %command%"
 if [[ "$kind" == optiscaler ]]; then
     echo "In game, turn on DLSS, FSR or XeSS in the game's settings. End opens NR Control (DirectX 11 / 12 and Vulkan games: every NR setting: processing, network, Passes);"
     echo "Insert opens the OptiScaler menu (upscaling and frame generation only)."
+    echo "AmdSpoofing.asi (MIT Linux replacement build, source in OptiScaler/Licenses/AmdSpoofing_SOURCE.txt) is installed as an"
+    echo "OptiScaler plugin: the game sees an NVIDIA card and offers its DLSS option."
     echo "If NR Control keeps waiting for the game's upscaler, set [Spoofing] Dxgi=false in OptiScaler.ini and try again."
     echo "If colours turn green or grainy after NR (007 First Light, for example), try [Preprocess] in dlssnr-amd.ini, or press Ctrl+F10 in the game."
 else

@@ -341,6 +341,12 @@ if [[ "$arch" == x86_64 ]]; then
     # stamped with the package's version (its log line and NR Control's title), not the bare commit
     NR_STAMP=$(bash linux/build/version.sh) bash linux/build/build_asi.sh artifacts/optiscaler/asi > /dev/null
     cp -- artifacts/optiscaler/asi/dlssnr-amd.asi artifacts/optiscaler/asi/nr_present_probe.exe "$pkg/optiscaler/asi/"
+    # AmdSpoofing.asi: the MIT-licensed Linux replacement build of AmdSpoofing (source: amdspoof.c; installed into
+    # OptiScaler\plugins, where OptiScaler loads it with LoadAsiPlugins=true): reports the AMD GPU as an NVIDIA card,
+    # so games that require one offer their DLSS option.
+    "$cc" -shared -O2 -DNDEBUG -I"$minhook/include" -o "$pkg/optiscaler/asi/AmdSpoofing.asi" \
+        linux/package/optiscaler/amdspoof.c "$out"/mh_*.o -static -static-libgcc
+    cp -- linux/package/optiscaler/AmdSpoofing_LICENSE.txt linux/package/optiscaler/AmdSpoofing_SOURCE.txt "$pkg/optiscaler/asi/"
     # the notices of what dlssnr-amd.asi has compiled in: NR Control's font (Inter, SIL OFL 1.1) and Dear ImGui (MIT)
     cp -- "${NR_MENU_FONT_LICENSE:-toolchain/fonts/inter-4.1/LICENSE.txt}" "$pkg/optiscaler/asi/Inter-LICENSE.txt"
     cp -- "${NR_IMGUI_ROOT:-toolchain/imgui-nr}/LICENSE.txt" "$pkg/optiscaler/asi/DearImGui-LICENSE.txt"
@@ -365,6 +371,12 @@ mkdir -p -- "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED"
 cp -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta \
     linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256 linux/build/delta_weights.py \
     "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED/"
+# RDNA3 / RDNA3.5 weight differences (windows/data/aco/rdna3 holds the same RDNA3 deltas Windows' RDNA3 network uses):
+# install.sh makes dlssnr-amd/rdna3/CC_*_OPTIMIZED.bin from them, selected by the runtime on RDNA3.
+for n in CC_SMALL_FP8_OPTIMIZED CC_SILVER_AARDWOLD_OPTIMIZED; do
+    mkdir -p -- "$pkg/$n/rdna3"
+    cp -- "windows/data/aco/rdna3/$n/$n.delta" "windows/data/aco/rdna3/$n/$n.bin.sha256" "$pkg/$n/rdna3/"
+done
 cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py LICENSE NOTICE "$pkg/"
 chmod +x "$pkg/install.sh" "$mt/extract_model.sh"
 # compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).

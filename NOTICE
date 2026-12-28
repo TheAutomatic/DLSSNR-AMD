@@ -29,7 +29,10 @@ License Scope & Upstream / Third-Party Attributions
 3. Third-Party Components
    Third-party libraries, shaders, loaders, fonts, and host runtimes (including
    OptiScaler, ReShade, DLSS5-Feeder, MinHook, Dear ImGui, Inter, AMD FSR 1,
-   RenoDX, Vulkan-Loader, DXVK, and VORT shaders) are distributed as independent
+   RenoDX, Vulkan-Loader, DXVK, VORT shaders, and AmdSpoofing's MIT-licensed
+   Linux replacement implementation (source: linux/package/optiscaler/amdspoof.c,
+   Copyright (c) 2026 DLSS5-AMD Linux Toolkit contributors; provenance beside
+   the plugin in optiscaler/asi/AmdSpoofing_SOURCE.txt)) are distributed as independent
    aggregates strictly under their own licenses, with no additional restrictions
    imposed by this project (see THIRD_PARTY.md and alongside shipped package files).
    In particular, unmodified OptiScaler is licensed under GPL-3.0; corresponding

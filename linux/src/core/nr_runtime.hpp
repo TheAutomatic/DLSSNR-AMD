@@ -3,6 +3,7 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 #include "nr_native_plan.hpp"
+#include "nr_gpu_arch_ids.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -172,6 +173,8 @@ struct HostDevice {
     VkDevice device{};
     VkQueue queue{};
     uint32_t queue_family{};
+    // The GPU's architecture (nr_gpu_arch.hpp); unknown: identified from `physical`.
+    nr::arch::GpuArch arch = nr::arch::GpuArch::unknown;
     // Vulkan layers receive inner physical-device handles. Route physical
     // queries through their next instance dispatch, not the outer loader.
     // Null for ordinary application-owned (outer-loader) handles.
