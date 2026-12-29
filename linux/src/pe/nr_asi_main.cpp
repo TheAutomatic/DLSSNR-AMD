@@ -392,10 +392,11 @@ CreateSizes create_sizes(const NVSDK_NGX_Parameter* p) {
     c.out_subrects = p->Get("DLSS.Enable.Output.Subrects", &e) == NVSDK_NGX_Result_Success && e != 0 ? 1 : 0;
     return c;
 }
-// OpenRR (openrr-amd.asi: DLSS Ray Reconstruction on AMD, an OptiScaler plugin as this one, often installed beside it)
-// loaded in this process. What NR does for it below changes nothing while it is not.
+// OtterRR (OtterRR.asi) / legacy OpenRR (openrr-amd.asi): DLSS Ray Reconstruction on AMD, an OptiScaler plugin as this
+// one, often installed beside it. What NR does for it below changes nothing while it is not loaded.
 bool openrr_loaded() {
-    return GetModuleHandleW(L"openrr-amd.asi") != nullptr || GetModuleHandleW(L"openrr-amd-loadlate.asi") != nullptr;
+    return GetModuleHandleW(L"OtterRR.asi") != nullptr || GetModuleHandleW(L"OtterRR-loadlate.asi") != nullptr ||
+           GetModuleHandleW(L"openrr-amd.asi") != nullptr || GetModuleHandleW(L"openrr-amd-loadlate.asi") != nullptr;
 }
 // A feature's create block: its sizes and DLSS.Feature.Create.Flags. With OpenRR loaded it is read before the create
 // call (a create OpenRR answers may rewrite the block) and what it lacks then is taken from after the call; without
@@ -6274,7 +6275,7 @@ bool is_peer_or_wrapper_module(HMODULE m) {
     const wchar_t* base = path;
     for (const wchar_t* c = path; *c; ++c)
         if (*c == L'\\' || *c == L'/') base = c + 1;
-    return _wcsnicmp(base, L"openrr-amd", 10) == 0;
+    return _wcsnicmp(base, L"openrr-amd", 10) == 0 || _wcsnicmp(base, L"otterrr", 7) == 0;
 }
 // The Vulkan loader's modules a call passes on its way (vulkan-1.dll, winevulkan.dll; by their own file names): skipped
 // in in_translator's walk.
@@ -6322,6 +6323,7 @@ std::atomic<bool> g_internal_any{false};
 bool is_internal_vk_app(const VkInstanceCreateInfo* ci) {
     return ci && ci->pApplicationInfo && ci->pApplicationInfo->pApplicationName &&
            (_strnicmp(ci->pApplicationInfo->pApplicationName, "openrr", 6) == 0 ||
+            _strnicmp(ci->pApplicationInfo->pApplicationName, "otterrr", 7) == 0 ||
             _strnicmp(ci->pApplicationInfo->pApplicationName, "dlssnr-amd", 10) == 0);
 }
 bool is_internal_vk_instance(VkInstance instance) {

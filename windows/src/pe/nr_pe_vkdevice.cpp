@@ -31,6 +31,7 @@ using nr::pe::log;
 bool is_internal_vk_app(const VkInstanceCreateInfo* info) {
     return info && info->pApplicationInfo && info->pApplicationInfo->pApplicationName &&
            (_strnicmp(info->pApplicationInfo->pApplicationName, "openrr", 6) == 0 ||
+            _strnicmp(info->pApplicationInfo->pApplicationName, "otterrr", 7) == 0 ||
             _strnicmp(info->pApplicationInfo->pApplicationName, "dlssnr-amd", 10) == 0);
 }
 
