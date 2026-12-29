@@ -70,12 +70,6 @@ struct D3d12NetControls {
     bool noise_every_frame = false;
     bool seed_fixed = false;       // Controls::seed_fixed, including temporal frames
     bool no_grade = false;         // this call without the Style grade (Passes (fast) Interleaved's plain pass)
-
-    // Only the pre block feeds the previous answer back into the learned residual.
-    // Keep the post blend independent, including when testing the Cinematic workaround.
-    bool use_pre_history(bool gate, bool guard_cinematic) const {
-        return gate && pre_history && !(guard_cinematic && style == 2 && local_tone > 1.0f);
-    }
 };
 
 // nr_runtime.cpp. The network for a `width` x `height` frame of the installation at `root` (the folder with
