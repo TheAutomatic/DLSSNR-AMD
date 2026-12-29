@@ -12562,6 +12562,8 @@ LONG NTAPI hk_terminate(HANDLE process, LONG status) {
     if (self && !g_exiting.load() && !g_terminate_said.exchange(true)) {
         log("[nr] the process is being ended by TerminateProcess (exit status 0x%08lX), thread %lu, called from:",
             static_cast<unsigned long>(status), GetCurrentThreadId());
+        if (const char* st = nr::pe::diag_stage(); st && st[0])
+            log("[nr]   init stage: %s", st);
         void* frames[24] = {};
         const USHORT n = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
         for (USHORT i = 0; i < n; ++i) log("[nr]   from %s", nr::pe::where_address(frames[i]).c_str());

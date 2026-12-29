@@ -8,6 +8,7 @@
 #include "nr_path_u8.hpp"
 #include "nr_path_win.hpp"
 #include "nr_d3d12_direct_state.hpp"
+#include "nr_pe_crash.hpp"
 #include "nr_pe_d3d12split.hpp"
 #include "nr_pe_log.hpp"
 #include "nr_pe_session.hpp"
@@ -181,8 +182,9 @@ void finish_canary(Canary c, const std::string& line) {
         c == Canary::kHit ? " - the D3D12 passthrough may run" : " - the D3D12 passthrough stays off");
 }
 
-// Minimal 2-strike crash marker around the Direct-ELF canary probe (init-time only, zero per-frame cost).
-// Scoped to amdxc64.dll's file identity (size + write time) and GPU architecture so driver updates start fresh.
+// Minimal 2-strike crash marker around the Direct-ELF canary probe and Direct hook installation (init-time only,
+// zero per-frame cost). Scoped to amdxc64.dll + D3D12Core.dll file identities (size + write time) and GPU
+// architecture so driver or Agility SDK updates start fresh.
 // Every canary launch appends a strike to `.running` and deletes it on clean completion (resetting consecutive
 // crashes to 0); 2 consecutive crashes, hangs, or TDRs trip the guard and fall back to the Vulkan bridge.
 struct CanaryCrashGuard {
@@ -192,18 +194,30 @@ struct CanaryCrashGuard {
     bool tripped = false;
     bool stuck = false;
 
-    static std::string driver_fingerprint(nr::arch::GpuArch arch) {
-        HMODULE umd = GetModuleHandleW(L"amdxc64.dll");
-        if (!umd) return {};
-        const std::string path = nr::u8::module_file(umd);
-        if (path.empty()) return {};
+    static void file_identity(const wchar_t* module_name, DWORD out[4]) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        HMODULE mod = GetModuleHandleW(module_name);
+        if (!mod) return;
+        const std::string path = nr::u8::module_file(mod);
+        if (path.empty()) return;
         WIN32_FILE_ATTRIBUTE_DATA info{};
-        if (!nr::u8::attributes_ex(path, &info)) return {};
+        if (!nr::u8::attributes_ex(path, &info)) return;
+        out[0] = info.nFileSizeLow;
+        out[1] = info.nFileSizeHigh;
+        out[2] = info.ftLastWriteTime.dwLowDateTime;
+        out[3] = info.ftLastWriteTime.dwHighDateTime;
+    }
+
+    static std::string driver_fingerprint(nr::arch::GpuArch arch) {
         struct {
-            DWORD sz_lo, sz_hi, wt_lo, wt_hi;
+            DWORD amdxc[4];
+            DWORD d3d12core[4];
             int arch_id;
-        } key{info.nFileSizeLow, info.nFileSizeHigh, info.ftLastWriteTime.dwLowDateTime,
-              info.ftLastWriteTime.dwHighDateTime, int(arch)};
+        } key{};
+        file_identity(L"amdxc64.dll", key.amdxc);
+        file_identity(L"D3D12Core.dll", key.d3d12core);
+        if (!key.amdxc[0] && !key.amdxc[1]) return {};
+        key.arch_id = int(arch);
         const uint64_t h = elf::fnv_hash(reinterpret_cast<const uint8_t*>(&key), sizeof key);
         char b[24];
         std::snprintf(b, sizeof b, "%s-%016llx", nr::arch::name(arch), (unsigned long long)h);
@@ -214,13 +228,21 @@ struct CanaryCrashGuard {
         const std::string sig = driver_fingerprint(arch);
         if (sig.empty()) return;
         const std::string dir = nr::u8::writable_data(nr::pe::module_folder()) + "\\aco-cache";
-        if (!nr::u8::make_dirs(dir)) return;
+        if (!nr::u8::make_dirs(dir)) {
+            log("[d3d12] canary guard: could not create %s (error %lu)", dir.c_str(), GetLastError());
+            return;
+        }
         run_path = dir + "\\d3d12-canary-" + sig + ".running";
         handle = nr::u8::create_file(run_path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
                                      FILE_FLAG_WRITE_THROUGH, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) return;
+        if (handle == INVALID_HANDLE_VALUE) {
+            log("[d3d12] canary guard: could not open %s (error %lu)", run_path.c_str(), GetLastError());
+            return;
+        }
         LARGE_INTEGER sz{};
-        if (GetFileSizeEx(handle, &sz) && sz.QuadPart >= 2) {
+        if (!GetFileSizeEx(handle, &sz)) {
+            log("[d3d12] canary guard: GetFileSizeEx failed for %s (error %lu)", run_path.c_str(), GetLastError());
+        } else if (sz.QuadPart >= 2) {
             tripped = true;
             CloseHandle(handle);
             handle = INVALID_HANDLE_VALUE;
@@ -229,7 +251,8 @@ struct CanaryCrashGuard {
         LARGE_INTEGER zero{};
         DWORD written = 0;
         SetFilePointerEx(handle, zero, nullptr, FILE_END);
-        WriteFile(handle, "1", 1, &written, nullptr);
+        if (!WriteFile(handle, "1", 1, &written, nullptr) || written != 1)
+            log("[d3d12] canary guard: could not write strike to %s (error %lu)", run_path.c_str(), GetLastError());
         FlushFileBuffers(handle);
     }
 
@@ -240,7 +263,8 @@ struct CanaryCrashGuard {
         CloseHandle(handle);
         handle = INVALID_HANDLE_VALUE;
         if (stuck || (dev && FAILED(dev->GetDeviceRemovedReason()))) return;
-        DeleteFileW(nr::u8::wide(run_path).c_str());
+        if (!DeleteFileW(nr::u8::wide(run_path).c_str()))
+            log("[d3d12] canary guard: could not delete %s (error %lu)", run_path.c_str(), GetLastError());
     }
 };
 
@@ -277,16 +301,19 @@ Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch
             break;
         }
         if (!record) { line = std::string("no canary for ") + nr::arch::name(arch); break; }
+        nr::pe::set_diag_stage("canary: build_elf");
         elf::Bytes kernel;
         const uint32_t spv_dims[3] = {64, 1, 1};
         uint32_t dims[3] = {};
         if (!elf::build_model_elf_from_nrp(record, record_bytes, spv_dims, &kernel, dims, &why, gfx11)) {
             line = "the canary's ELF: " + why; break;
         }
+        nr::pe::set_diag_stage("canary: create_rs");
         if (!elf::create_carrier_root_signature(device, 1, &rs, &why)) { line = why; break; }
         uint32_t taken = 0;
         const ULONGLONG t0 = GetTickCount64();
         const bool chained = !force_plain && elf::rs_chain_enabled();
+        nr::pe::set_diag_stage("canary: create_pso");
         const bool pso_ok = elf::create_pso_from_elf(device, kernel.data(), kernel.size(), dims, &pso, &why, &taken, rs,
                                                      force_plain);
         log("[d3d12] canary (%s): %s %s in %llu ms, machine 0x%02x", nr::arch::name(arch),
@@ -294,11 +321,13 @@ Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch
             pso_ok ? "0x00000000" : why.c_str(), (unsigned long long)(GetTickCount64() - t0), unsigned(taken & 0xffu));
         if (!pso_ok) { line = why; break; }
         if (arch == nr::arch::GpuArch::rdna3 && taken && !gfx11_mach()) set_gfx11_mach(taken & 0xffu);
+        nr::pe::set_diag_stage("canary: create_buffers");
         in = buffer(device, D3D12_HEAP_TYPE_UPLOAD, kN * 4, D3D12_RESOURCE_STATE_GENERIC_READ, false);
         table = buffer(device, D3D12_HEAP_TYPE_UPLOAD, elf::kTableGridOff + 256, D3D12_RESOURCE_STATE_GENERIC_READ, false);
         out = buffer(device, D3D12_HEAP_TYPE_DEFAULT, kN * 4, D3D12_RESOURCE_STATE_COMMON, true);
         readback = buffer(device, D3D12_HEAP_TYPE_READBACK, kN * 4, D3D12_RESOURCE_STATE_COPY_DEST, false);
         if (!in || !table || !out || !readback) { line = "the canary's buffers could not be made"; break; }
+        nr::pe::set_diag_stage("canary: map_inputs");
         uint32_t input[kN], push[kWords] = {};
         for (uint32_t i = 0; i < kN; ++i) input[i] = 0x11110000u + i;
         fill_push(push);
@@ -322,10 +351,12 @@ Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch
         std::memcpy(t + elf::kTableGridOff, grid, sizeof grid);
         table->Unmap(0, nullptr);
 
+        nr::pe::set_diag_stage("canary: create_cmdlist");
         if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
             FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list))) ||
             FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
             !(event = CreateEventW(nullptr, FALSE, FALSE, nullptr))) { line = "the canary's command list could not be made"; break; }
+        nr::pe::set_diag_stage("canary: record_dispatch");
         list->SetComputeRootSignature(rs);
         list->SetPipelineState(pso);
         const uint32_t tag = 1;
@@ -345,7 +376,9 @@ Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch
         list->CopyBufferRegion(readback, 0, out, 0, kN * 4);
         if (FAILED(list->Close())) { line = "Close(the canary's list)"; break; }
         ID3D12CommandList* lists[] = {list};
+        nr::pe::set_diag_stage("canary: execute");
         queue->ExecuteCommandLists(1, lists);
+        nr::pe::set_diag_stage("canary: wait_fence");
         const bool sig_ok = SUCCEEDED(queue->Signal(fence, 1)) && SUCCEEDED(fence->SetEventOnCompletion(1, event));
         if (!sig_ok || WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) {
             if (out_stuck) *out_stuck = true;
@@ -355,6 +388,7 @@ Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch
             in = out = table = readback = nullptr; list = nullptr; alloc = nullptr; pso = nullptr; rs = nullptr;
             break;
         }
+        nr::pe::set_diag_stage("canary: readback");
         if (FAILED(readback->Map(0, nullptr, &map))) { line = "Map(readback)"; break; }
         uint32_t got[kN];
         std::memcpy(got, map, sizeof got);
@@ -368,6 +402,7 @@ Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch
         line = text;
         result = mismatch == 0 ? Canary::kHit : Canary::kFail;
     } while (false);
+    nr::pe::set_diag_stage("canary: release_resources");
     if (event) CloseHandle(event);
     release(fence); release(list); release(alloc); release(readback); release(table); release(out); release(in);
     release(pso); release(rs);
@@ -376,14 +411,8 @@ Canary run_canary_once(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch
 }
 
 // The canary of `arch` on `device` with `queue`: kHit or kFail, and the line saying why.
-Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::GpuArch arch, std::string* out_line) {
-    CanaryCrashGuard guard(device, arch);
-    if (guard.tripped) {
-        log("[d3d12] canary skipped: 2 previous crashes/hangs on this driver (delete %s to retry)",
-            guard.run_path.c_str());
-        *out_line = "skipped after 2 previous canary crashes/hangs on this driver";
-        return Canary::kFail;
-    }
+Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::GpuArch arch, bool* out_stuck,
+                  std::string* out_line) {
     bool stuck = false;
     Canary result = run_canary_once(device, queue, arch, /*force_plain=*/false, &stuck, out_line);
     if (result != Canary::kHit && !stuck && elf::rs_chain_enabled() &&
@@ -396,21 +425,44 @@ Canary run_canary(ID3D12Device* device, ID3D12CommandQueue* queue, nr::arch::Gpu
         if (result == Canary::kHit) *out_line = plain_line + " (plain ELF)";
         else *out_line = plain_line;
     }
-    guard.stuck = stuck;
+    if (out_stuck) *out_stuck = stuck;
     return result;
 }
 
 DWORD WINAPI canary_thread(void* p) {
     CanaryJob job = *static_cast<CanaryJob*>(p);
     delete static_cast<CanaryJob*>(p);
+    struct DiagScope {
+        DiagScope() { nr::pe::set_diag_thread(GetCurrentThreadId()); }
+        ~DiagScope() {
+            nr::pe::set_diag_stage(nullptr);
+            nr::pe::set_diag_thread(0);
+        }
+    } diag_scope;
+
+    Canary result = Canary::kFail;
     std::string line;
-    const Canary result = run_canary(job.device, job.queue, job.arch, &line);
-    if (result == Canary::kHit) {
-        std::string hook_why;
-        if (!nr::pe::d3d12_direct::install_hooks(job.device, nullptr, &hook_why) && !hook_why.empty())
-            log("[d3d12] %s", hook_why.c_str());
+    {
+        CanaryCrashGuard guard(job.device, job.arch);
+        if (guard.tripped) {
+            log("[d3d12] canary skipped: 2 previous crashes/hangs on this driver/D3D12Core (delete %s to retry)",
+                guard.run_path.c_str());
+            line = "skipped after 2 previous canary/hook crashes or hangs on this driver/D3D12Core";
+        } else {
+            bool stuck = false;
+            result = run_canary(job.device, job.queue, job.arch, &stuck, &line);
+            guard.stuck = stuck;
+            if (result == Canary::kHit) {
+                nr::pe::set_diag_stage("canary: install_hooks");
+                std::string hook_why;
+                if (!nr::pe::d3d12_direct::install_hooks(job.device, nullptr, &hook_why) && !hook_why.empty())
+                    log("[d3d12] %s", hook_why.c_str());
+            }
+        }
+        nr::pe::set_diag_stage("canary: release_queue");
+        job.queue->Release();
     }
-    job.queue->Release();
+    nr::pe::set_diag_stage("canary: finish");
     finish_canary(result, line);
     job.device->Release();
     return 0;

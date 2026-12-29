@@ -26,6 +26,9 @@ uintptr_t g_host_end = 0;
 std::atomic<int> veh_reports{0};
 std::atomic<int> uef_reports{0};
 std::atomic<int> dump_state{0};   // 0 = idle/retryable, 1 = writing, 2 = written
+std::atomic<DWORD> g_diag_tid{0};
+std::atomic<const char*> g_diag_stage{nullptr};
+std::atomic<DWORD> g_reporting_tid{0};
 // The dump's file when the game's folder cannot be written (nr::u8::writable_folder: Documents\DLSSNR-AMD\<game>),
 // made at install_crash_watch - no heap use at the crash; empty: beside the game's exe, as always.
 wchar_t moved_dump[MAX_PATH * 2] = {};
@@ -52,7 +55,11 @@ bool in_our_modules(uintptr_t addr) {
     return (addr >= g_self_begin && addr < g_self_end) || (addr >= g_host_begin && addr < g_host_end);
 }
 
-bool is_our_context(const EXCEPTION_RECORD* rec, const CONTEXT* ctx) {
+bool is_our_context(const EXCEPTION_RECORD* rec, const CONTEXT* ctx, bool is_fatal) {
+    if (is_fatal) {
+        const DWORD diag_tid = g_diag_tid.load(std::memory_order_acquire);
+        if (diag_tid && diag_tid == GetCurrentThreadId()) return true;
+    }
     if (rec && in_our_modules(reinterpret_cast<uintptr_t>(rec->ExceptionAddress))) return true;
 #if defined(_M_X64) || defined(__x86_64__)
     if (ctx) {
@@ -153,6 +160,12 @@ void write_dump(EXCEPTION_POINTERS* ep) {
 }
 
 void report_exception(const char* label, EXCEPTION_POINTERS* ep, std::atomic<int>& quota) {
+    const DWORD me = GetCurrentThreadId();
+    DWORD expected = 0;
+    if (!g_reporting_tid.compare_exchange_strong(expected, me, std::memory_order_acq_rel)) return;
+    struct ReportTidGuard {
+        ~ReportTidGuard() { g_reporting_tid.store(0, std::memory_order_release); }
+    } tid_guard;
     const EXCEPTION_RECORD* rec = ep ? ep->ExceptionRecord : nullptr;
     if (!rec) return;
     if (quota.fetch_add(1) >= 3) return;
@@ -163,6 +176,8 @@ void report_exception(const char* label, EXCEPTION_POINTERS* ep, std::atomic<int
             static_cast<unsigned long long>(rec->ExceptionInformation[1]), where(at).c_str(), GetCurrentThreadId());
     else
         log("[nr] %s 0x%08lX at %s, thread %lu", label, rec->ExceptionCode, where(at).c_str(), GetCurrentThreadId());
+    if (const char* st = diag_stage(); st && st[0])
+        log("[nr]   init stage: %s", st);
 #if defined(_M_X64) || defined(__x86_64__)
     if (ep->ContextRecord) {
         CONTEXT c = *ep->ContextRecord;
@@ -193,8 +208,9 @@ LONG CALLBACK on_exception(EXCEPTION_POINTERS* ep) {
     LastErrorGuard guard;
     const EXCEPTION_RECORD* rec = ep ? ep->ExceptionRecord : nullptr;
     if (!rec) return EXCEPTION_CONTINUE_SEARCH;
-    if (!is_our_context(rec, ep->ContextRecord)) return EXCEPTION_CONTINUE_SEARCH;
-    if (!fatal(rec->ExceptionCode)) {
+    const bool is_fatal = fatal(rec->ExceptionCode);
+    if (!is_our_context(rec, ep->ContextRecord, is_fatal)) return EXCEPTION_CONTINUE_SEARCH;
+    if (!is_fatal) {
         // After the first evaluate (trace_arm): the first exceptions of any kind but the usual notices (thread names,
         // debug output, breakpoints), first-chance - a C++ exception nobody catches ends the game in abort's fast fail,
         // which no handler sees (PBZ: a game that ended with nothing logged)
@@ -219,6 +235,18 @@ LONG WINAPI on_unhandled_exception(EXCEPTION_POINTERS* ep) {
 }
 
 }  // namespace
+
+void set_diag_thread(unsigned long tid) {
+    g_diag_tid.store(static_cast<DWORD>(tid), std::memory_order_release);
+}
+
+void set_diag_stage(const char* stage) {
+    g_diag_stage.store(stage, std::memory_order_release);
+}
+
+const char* diag_stage() {
+    return g_diag_stage.load(std::memory_order_acquire);
+}
 
 std::string where_address(const void* at) { return where(reinterpret_cast<DWORD64>(at)); }
 

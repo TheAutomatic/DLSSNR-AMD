@@ -1,6 +1,7 @@
 #include "nr_d3d12_direct_state.hpp"
 #include "nr_hud_method_hook.hpp"
 #include "nr_path_u8.hpp"
+#include "nr_pe_crash.hpp"
 #include "nr_pe_d3d12split.hpp"
 #include "nr_pe_log.hpp"
 
@@ -200,13 +201,15 @@ DirectListState* direct_state_of(void* list) {
     const size_t idx = (reinterpret_cast<uintptr_t>(list) >> 4) & 15u;
     DirectStateShard& shard = globals().direct_shards[idx];
     DirectListState* s = nullptr;
+    uint64_t post_ep = 0;
     {
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto& ptr = shard.map[list];
         if (!ptr) ptr = new DirectListState();
         s = ptr;
+        post_ep = g_list_forget_epoch.load(std::memory_order_acquire);
     }
-    t_direct_last_epoch = g_list_forget_epoch.load(std::memory_order_acquire);
+    t_direct_last_epoch = post_ep;
     t_direct_last_key = list;
     t_direct_last_state = s;
     return s;
@@ -342,13 +345,18 @@ QueueFence* completion_fence_locked(ID3D12CommandQueue* q) {
 
 void forget_direct_queue(void* q) {
     if (!q) return;
-    DirectGlobals& d = globals();
-    std::lock_guard<std::mutex> lock(d.track_mutex);
-    const auto it = d.queue_fences.find(static_cast<ID3D12CommandQueue*>(q));
-    if (it != d.queue_fences.end()) {
-        if (it->second.fence) it->second.fence->Release();
-        d.queue_fences.erase(it);
+    ID3D12Fence* fence = nullptr;
+    {
+        DirectGlobals& d = globals();
+        std::lock_guard<std::mutex> lock(d.track_mutex);
+        const auto it = d.queue_fences.find(static_cast<ID3D12CommandQueue*>(q));
+        if (it != d.queue_fences.end()) {
+            fence = it->second.fence;
+            d.queue_fences.erase(it);
+        }
     }
+    // Release outside track_mutex: ID3D12Fence::Release may share CDeviceChild::Release with hooked objects.
+    if (fence) fence->Release();
 }
 
 void stamp_bookings_locked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
@@ -789,6 +797,7 @@ bool install_core_method_fn(void* fn, Fn detour, Fn* real, const char* name,
     HMODULE pinned = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                        reinterpret_cast<LPCWSTR>(fn), &pinned);
+    nr::pe::set_diag_stage(name);
     const MH_STATUS st = nr::hudcap::MethodHook<Fn>::install_raw(fn, detour, real);
     if (st != MH_OK) {
         if (why) *why = std::string("direct state hook failed on ") + name + " (" + MH_StatusToString(st) + ")";
@@ -810,6 +819,11 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
         if (why) *why = "direct state hooks: null device";
         return false;
     }
+    struct ScopedDiagStage {
+        const char* prev;
+        explicit ScopedDiagStage(const char* s) : prev(nr::pe::diag_stage()) { nr::pe::set_diag_stage(s); }
+        ~ScopedDiagStage() { nr::pe::set_diag_stage(prev); }
+    } stage_guard("direct: probe_objects");
     // Also pin d3d12.dll if present in the process so Streamline unload cannot drop D3D12 exports.
     HMODULE d3d12_pinned = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"d3d12.dll", &d3d12_pinned);
@@ -840,7 +854,12 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
         ID3D12GraphicsCommandList* l;
         ID3D12CommandAllocator* a;
         ID3D12CommandQueue* q;
-        ~Hold() { if (l) l->Release(); if (a) a->Release(); if (q) q->Release(); }
+        ~Hold() {
+            nr::pe::set_diag_stage("direct: release_probes");
+            if (l) l->Release();
+            if (a) a->Release();
+            if (q) q->Release();
+        }
     } hold{temp_cl, temp_alloc, temp_q};
 
     if (!cl || !temp_q) {
