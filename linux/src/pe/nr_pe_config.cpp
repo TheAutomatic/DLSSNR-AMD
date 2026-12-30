@@ -1854,16 +1854,18 @@ bool restore_ini(const std::string& folder) {
     return true;
 }
 
-void write_gpu(FILE* f) {
+void write_gpu(FILE* f, const char* arch) {
+    const char* a = (arch && *arch) ? arch : "auto";
     std::fprintf(f,
         "\n[GPU]\n"
         "; Which network the GPU runs is decided by its architecture. Takes effect when the game restarts.\n"
         "\n"
-        "Architecture = auto\n"
+        "Architecture = %s\n"
         "; auto (default) = the GPU's PCI device ID as reported by Vulkan (or Wine's device registry when spoofed)\n"
         "; rdna4 = RDNA4. rdna3 = RDNA3 or RDNA3.5 (SPIR-V via Mesa RADV, experimental)\n"
         "; Set it by hand only where NR says it cannot tell the GPU: it is then used as set, whatever the IDs say\n"
-        "; (a wrong one runs another GPU's shaders and the game may stop - set it back to auto)\n");
+        "; (a wrong one runs another GPU's shaders and the game may stop - set it back to auto)\n",
+        a);
 }
 
 nr::arch::GpuArch gpu_manual(std::string* said) {
@@ -2174,6 +2176,12 @@ bool Config::reload(const std::string& path) {
 static const char* const kClassicScalers[] = {"bilinear", "catmullrom", "lanczos3", "fsr1"};
 
 void Config::save(const std::string& path, bool whole) {
+    char gpu_arch_buf[32] = {};
+    nr::u8::profile("GPU", "Architecture", "auto", gpu_arch_buf, sizeof gpu_arch_buf, path);
+    std::string gpu_arch;
+    for (const char* c = gpu_arch_buf; *c; ++c)
+        if (!std::isspace(static_cast<unsigned char>(*c))) gpu_arch += *c;
+    if (gpu_arch.empty()) gpu_arch = "auto";
     FILE* f = nr::u8::fopen(path.c_str(), "w");
     if (!f) return;
     auto flag = [](bool b) { return b ? "true" : "false"; };
@@ -2285,7 +2293,7 @@ void Config::save(const std::string& path, bool whole) {
         hud.mode = 0;   // HUD FIX off on the ReShade route
         write_hudfix(f, hud);
     }
-    write_gpu(f);
+    write_gpu(f, gpu_arch.c_str());
     write_log(f, log_enabled, log_clear);
     std::fclose(f);
     stamp_ = stamp_of(path);

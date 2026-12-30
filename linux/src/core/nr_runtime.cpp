@@ -1468,7 +1468,6 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     NetworkModel network = NetworkModel::SmallFp8;
     bool small_fp8_optimized = false, silver_aardwold_optimized = false;
     const std::filesystem::path xroot = shader_base / "CC_SMALL_FP8_OPTIMIZED", oroot = shader_base / "CC_SILVER_AARDWOLD_OPTIMIZED";
-    const std::string opt_prefix = rdna3 ? "dlssnr-amd/rdna3/" : "dlssnr-amd/";
     // The optimized networks' weights: RDNA4's from the package's root delta (CC_*_OPTIMIZED.bin), RDNA3's from the
     // RDNA3 delta (dlssnr-amd/rdna3/CC_*_OPTIMIZED.bin; its network is the RDNA3 one, see windows/shaders/rdna3).
     const auto opt_pack = [&](const char* name) { return rdna3 ? data / "rdna3" / name : data / name; };
@@ -1489,7 +1488,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             const char* missing = !installed ? "not an installed tree"
                 : !small_shaders_ready(xroot, rdna3) ? (rdna3 ? "dlssnr-amd/rdna3/CC_SMALL_FP8_OPTIMIZED/ is incomplete" : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/ is incomplete")
                 : !std::filesystem::is_regular_file(opt_pack("CC_SMALL_FP8_OPTIMIZED.bin"), ec)
-                          ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)"
+                          ? (rdna3 ? "dlssnr-amd/rdna3/CC_SMALL_FP8_OPTIMIZED.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)"
+                                   : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)")
                 : nullptr;
             if (missing) throw std::runtime_error(std::string("CC_SMALL_FP8_OPTIMIZED: ") + missing);
             small_fp8_optimized = true;
@@ -1499,7 +1499,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             const char* missing = !installed ? "not an installed tree"
                 : !silver_shaders_ready(oroot, rdna3) ? (rdna3 ? "dlssnr-amd/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete" : "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete")
                 : !std::filesystem::is_regular_file(opt_pack("CC_SILVER_AARDWOLD_OPTIMIZED.bin"), ec)
-                          ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin is missing (run install.sh again)"
+                          ? (rdna3 ? "dlssnr-amd/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.bin is missing (run install.sh again)"
+                                   : "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin is missing (run install.sh again)")
                 : nullptr;
             if (missing) throw std::runtime_error(std::string("CC_SILVER_AARDWOLD_OPTIMIZED: ") + missing);
             silver_aardwold_optimized = true;
@@ -2290,8 +2291,10 @@ bool reload_network(const HostDevice& host, const RuntimeCore& core, const std::
     if (!arena) {
         if (act && act->act && act->act->device == a->device && act->act->cap >= a->act_want) {
             arena = act->act;
-            if (ctx.rdna3 && arena && !arena->twin.handle && arena->cap)
+            if (ctx.rdna3 && arena && !arena->twin.handle && arena->cap) {
+                nr::vram::Scope kind(nr::vram::kActivations);
                 arena->twin = ctx.buffer(VkDeviceSize(arena->cap) * 2);
+            }
         } else {
             auto g = std::make_shared<GraphAct>();
             g->device = a->device; g->cap = size_t(double(a->act_want) * std::max(1.0, slack) + 255) / 256 * 256;
@@ -2301,6 +2304,7 @@ bool reload_network(const HostDevice& host, const RuntimeCore& core, const std::
             arena = std::move(g);
         }
     } else if (ctx.rdna3 && !arena->twin.handle && arena->cap) {
+        nr::vram::Scope kind(nr::vram::kActivations);
         arena->twin = ctx.buffer(VkDeviceSize(arena->cap) * 2);
     }
     nrvk::Buffer w{}, w_e{};
@@ -2312,10 +2316,11 @@ bool reload_network(const HostDevice& host, const RuntimeCore& core, const std::
         if (ctx.rdna3) {
             std::array<uint16_t, 256> to_f16{};
             for (int i = 0; i < 256; ++i) to_f16[size_t(i)] = tin::f_to_f16(tin::e4m3_to_f(uint8_t(i)));
-            std::vector<uint8_t> f16_buf(a->host_weights.size() * 2);
-            uint16_t* out = reinterpret_cast<uint16_t*>(f16_buf.data());
-            for (size_t i = 0; i < a->host_weights.size(); ++i) out[i] = to_f16[a->host_weights[i]];
-            ctx.upload(w_e, 0, f16_buf.data(), f16_buf.size());
+            ctx.upload_with(w_e, 0, VkDeviceSize(a->host_weights.size()) * 2, [&](VkDeviceSize off, VkDeviceSize n, uint8_t* dst) {
+                const size_t base = size_t(off / 2), count = size_t(n / 2);
+                uint16_t* out = reinterpret_cast<uint16_t*>(dst);
+                for (size_t i = 0; i < count; ++i) out[i] = to_f16[a->host_weights[base + i]];
+            });
         }
     } catch (...) {
         if (w.handle) ctx.destroy(w);
