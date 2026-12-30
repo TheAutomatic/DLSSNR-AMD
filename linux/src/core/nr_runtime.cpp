@@ -29,21 +29,29 @@ struct ActArenaRef { std::shared_ptr<GraphAct> act; };
 namespace {
 // The routed encoder blocks need their own kernels. Never run the base
 // kernels in their place on a partial or outdated install.
-bool silver_shaders_ready(const std::filesystem::path& root) {
+bool silver_shaders_ready(const std::filesystem::path& root, bool rdna3) {
     const auto dir = root / "shaders";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(dir / "fixed-attention.txt", ec) ||
         !std::filesystem::is_directory(dir / "temporal", ec)) return false;
+    // RDNA3 / RDNA3.5 (gfx11, windows/shaders/rdna3): its CC_SILVER_AARDWOLD_OPTIMIZED is the gfx11 network (block routes,
+    // its own kernels; no rv / p twins the RDNA4 FP8 network has).
+    if (rdna3) return std::filesystem::is_regular_file(dir / "block-routes.txt", ec);
     for (const char* file : {"block-routes.txt", "g_fswin32p.spv", "g_fswin32nhp.spv",
                              "g_fswin32rv.spv", "g_fswin32nhrv.spv"})
         if (!std::filesystem::is_regular_file(dir / file, ec)) return false;
     return true;
 }
 
-bool small_shaders_ready(const std::filesystem::path& root) {
+bool small_shaders_ready(const std::filesystem::path& root, bool rdna3) {
     const auto dir = root / "shaders";
     std::error_code ec;
     if (!std::filesystem::is_directory(dir / "temporal", ec)) return false;
+    // RDNA3 / RDNA3.5: the gfx11 CC_SMALL_FP8_OPTIMIZED (fixed attention; fswin32 / fswin32nh kernels).
+    if (rdna3)
+        return std::filesystem::is_regular_file(dir / "fixed-attention.txt", ec) &&
+               std::filesystem::is_regular_file(dir / "g_fswin32.spv", ec) &&
+               std::filesystem::is_regular_file(dir / "g_fswin32nh.spv", ec);
     for (const char* file : {"g_fswin32p.spv", "g_fswin32nhp.spv"})
         if (!std::filesystem::is_regular_file(dir / file, ec)) return false;
     std::ifstream routes(nr::u8::path(dir / "block-routes.txt"));
@@ -130,11 +138,21 @@ VkDescriptorSet kernel_set(VkDevice device, VkDescriptorPool pool, const nrvk::K
     VkDescriptorSet set{};
     if (vkAllocateDescriptorSets(device, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
     const uint32_t nb = uint32_t(buffers.size()), ni = uint32_t(images.size());
-    std::vector<VkDescriptorBufferInfo> bi(nb);
+    std::vector<VkBuffer> bound(buffers);
+    if (k.twin_map && !k.twin_map->empty())
+        for (uint32_t b : k.twin_bindings) {
+            const auto twin = b < nb ? k.twin_map->find(buffers[b]) : k.twin_map->end();
+            if (twin != k.twin_map->end()) bound[b] = twin->second;
+        }
+    std::vector<uint32_t> alias_slots;
+    for (uint32_t a : k.alias_bindings)
+        if (a >= nrvk::Kernel::kAliasBase && a - nrvk::Kernel::kAliasBase < nb) alias_slots.push_back(a);
+    const uint32_t na = uint32_t(alias_slots.size());
+    std::vector<VkDescriptorBufferInfo> bi(nb + na);
     std::vector<VkDescriptorImageInfo> ii(ni);
-    std::vector<VkWriteDescriptorSet> w(nb + ni);
+    std::vector<VkWriteDescriptorSet> w(nb + ni + na);
     for (uint32_t i = 0; i < nb; ++i) {
-        bi[i] = {buffers[i], 0, VK_WHOLE_SIZE};
+        bi[i] = {bound[i], 0, VK_WHOLE_SIZE};
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = set; w[i].dstBinding = i; w[i].descriptorCount = 1;
         w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &bi[i];
@@ -147,7 +165,13 @@ VkDescriptorSet kernel_set(VkDevice device, VkDescriptorPool pool, const nrvk::K
                                                       : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         w[nb + i].pImageInfo = &ii[i];
     }
-    vkUpdateDescriptorSets(device, nb + ni, w.data(), 0, nullptr);
+    for (uint32_t i = 0; i < na; ++i) {
+        bi[nb + i] = {buffers[alias_slots[i] - nrvk::Kernel::kAliasBase], 0, VK_WHOLE_SIZE};
+        w[nb + ni + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[nb + ni + i].dstSet = set; w[nb + ni + i].dstBinding = alias_slots[i]; w[nb + ni + i].descriptorCount = 1;
+        w[nb + ni + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nb + ni + i].pBufferInfo = &bi[nb + i];
+    }
+    vkUpdateDescriptorSets(device, nb + ni + na, w.data(), 0, nullptr);
     return set;
 }
 
@@ -1421,7 +1445,19 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // development tree has build/ and artifacts/ at its root instead.
     const auto data = std::filesystem::is_directory(root / "dlssnr-amd") ? root / "dlssnr-amd" : root;
     const bool installed = data != root;
-    const auto network_shaders = installed ? data / "shaders" : root / "build";
+    std::string arch_how;
+    const nr::arch::GpuArch gpu_arch = host.arch != nr::arch::GpuArch::unknown
+        ? host.arch : nr::arch::of(host.physical, &arch_how);
+    const bool rdna3 = gpu_arch == nr::arch::GpuArch::rdna3;
+    nr::logf("[nr] GPU architecture: %s%s%s", nr::arch::name(gpu_arch),
+             arch_how.empty() ? "" : " (", arch_how.empty() ? "" : (arch_how + ")").c_str());
+    if (!nr::arch::has_network(gpu_arch))
+        throw std::runtime_error(std::string("NR has no network for this GPU's architecture (") +
+                                 nr::arch::name(gpu_arch) + (arch_how.empty() ? "" : ": " + arch_how) + ")");
+    const std::filesystem::path shader_base = installed
+        ? (rdna3 ? data / "rdna3" : data)
+        : (rdna3 ? root / "build/linux/rdna3/network" : root / "build");
+    const auto network_shaders = installed ? shader_base / "shaders" : shader_base;
     // The network runs at the frame's own extent; the composition around it is its callers' (nr_renodx.cpp,
     // nr_wilsjo2_flow.hpp): the runtime hands back the post block's answer, the DLL's own composition.
     const uint32_t mw = config.width, mh = config.height;
@@ -1431,7 +1467,11 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // tree; missing: CC_SILVER_AARDWOLD, and the log says why.
     NetworkModel network = NetworkModel::SmallFp8;
     bool small_fp8_optimized = false, silver_aardwold_optimized = false;
-    const std::filesystem::path xroot = data / "CC_SMALL_FP8_OPTIMIZED", oroot = data / "CC_SILVER_AARDWOLD_OPTIMIZED";
+    const std::filesystem::path xroot = shader_base / "CC_SMALL_FP8_OPTIMIZED", oroot = shader_base / "CC_SILVER_AARDWOLD_OPTIMIZED";
+    const std::string opt_prefix = rdna3 ? "dlssnr-amd/rdna3/" : "dlssnr-amd/";
+    // The optimized networks' weights: RDNA4's from the package's root delta (CC_*_OPTIMIZED.bin), RDNA3's from the
+    // RDNA3 delta (dlssnr-amd/rdna3/CC_*_OPTIMIZED.bin; its network is the RDNA3 one, see windows/shaders/rdna3).
+    const auto opt_pack = [&](const char* name) { return rdna3 ? data / "rdna3" / name : data / name; };
     {
         std::string env;
 #ifdef _WIN32
@@ -1447,8 +1487,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         std::error_code ec;
         if (v == 2) {
             const char* missing = !installed ? "not an installed tree"
-                : !small_shaders_ready(xroot) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/ is incomplete"
-                : !std::filesystem::is_regular_file(data / "CC_SMALL_FP8_OPTIMIZED.bin", ec)
+                : !small_shaders_ready(xroot, rdna3) ? (rdna3 ? "dlssnr-amd/rdna3/CC_SMALL_FP8_OPTIMIZED/ is incomplete" : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/ is incomplete")
+                : !std::filesystem::is_regular_file(opt_pack("CC_SMALL_FP8_OPTIMIZED.bin"), ec)
                           ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)"
                 : nullptr;
             if (missing) throw std::runtime_error(std::string("CC_SMALL_FP8_OPTIMIZED: ") + missing);
@@ -1457,8 +1497,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         if (v == 3) {
             network = NetworkModel::SilverAardwold;
             const char* missing = !installed ? "not an installed tree"
-                : !silver_shaders_ready(oroot) ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete"
-                : !std::filesystem::is_regular_file(data / "CC_SILVER_AARDWOLD_OPTIMIZED.bin", ec)
+                : !silver_shaders_ready(oroot, rdna3) ? (rdna3 ? "dlssnr-amd/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete" : "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete")
+                : !std::filesystem::is_regular_file(opt_pack("CC_SILVER_AARDWOLD_OPTIMIZED.bin"), ec)
                           ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin is missing (run install.sh again)"
                 : nullptr;
             if (missing) throw std::runtime_error(std::string("CC_SILVER_AARDWOLD_OPTIMIZED: ") + missing);
@@ -1539,6 +1579,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     if (transfer != Transfer::Identical && !(props[host.queue_family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
         throw std::invalid_argument("NR colour format conversion requires a graphics-capable queue");
     std::string why;
+    if (!s.ctx.set_arch(gpu_arch, &why)) throw std::runtime_error(why);
     if (!s.ctx.adopt(host.instance, host.physical, host.device, host.queue, host.queue_family, &why))
         throw std::runtime_error("NR device unsupported: " + why);
     s.ctx.queue_lock = host.queue_lock; s.ctx.queue_unlock = host.queue_unlock;
@@ -1592,7 +1633,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         "--spv-dir", network_shaders.string(),
         "--host-boundary", arena_reuse() ? "--reuse" : "--no-reuse", "--source-width", std::to_string(mw),
         "--source-height", std::to_string(mh), "--accumulation", config.accumulation,
-        "--pipeline-cache", (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache").string(),
+        "--pipeline-cache", (installed ? shader_base / "pipeline.cache" : root / (rdna3 ? "dlssnr-amd-rdna3.pipelinecache" : "dlssnr-amd.pipelinecache")).string(),
         "--lazy-images"};
     if (small_fp8_optimized || silver_aardwold_optimized) {   // CC_SMALL_FP8_OPTIMIZED, CC_SILVER_AARDWOLD_OPTIMIZED: their own shaders and pipeline caches
         const std::filesystem::path own = small_fp8_optimized ? xroot : oroot;
@@ -1604,9 +1645,9 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // The weights as one file (linux/package/model-tools/pack_model.py); the names inside are
     // the relative paths the graph asks for under --unpacked.
     if (installed) {
-        const auto pack = data / (small_fp8_optimized ? "CC_SMALL_FP8_OPTIMIZED.bin"
-                                  : silver_aardwold_optimized ? "CC_SILVER_AARDWOLD_OPTIMIZED.bin"
-                                  : network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8.bin" : "CC_SILVER_AARDWOLD.bin");
+        const auto pack = small_fp8_optimized ? opt_pack("CC_SMALL_FP8_OPTIMIZED.bin")
+                        : silver_aardwold_optimized ? opt_pack("CC_SILVER_AARDWOLD_OPTIMIZED.bin")
+                        : data / (network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8.bin" : "CC_SILVER_AARDWOLD.bin");
         if (!std::filesystem::is_regular_file(pack))
             throw std::runtime_error("missing " + pack.string() + " (run install.sh again)");
         arguments.push_back("--model-pack"); arguments.push_back(pack.string());
@@ -1769,7 +1810,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                                  impl_->graph_post->push_range, {&s.surf0, &s.surf1, &s.tex_in});
         impl_->style_grade = true;
         const std::filesystem::path accel_spv = grade_spv.parent_path() / "g_fswinimagepost32_grade_accel.spv";
-        impl_->style_grade_accel = std::filesystem::exists(accel_spv);
+        impl_->style_grade_accel = !rdna3 && std::filesystem::exists(accel_spv);
         if (impl_->style_grade_accel)
             impl_->post_grade_accel.create(s.ctx, accel_spv.string(),
                                            {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle},
@@ -1779,7 +1820,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     if (temporal_config.enable) {
         auto& t = impl_->temporal;
         auto shaders = std::filesystem::canonical(temporal_config.shaders.empty()
-            ? (installed ? data / "shaders/temporal" : root / "build/linux/rdna4/network/temporal")
+            ? (installed ? shader_base / "shaders/temporal" : root / (rdna3 ? "build/linux/rdna3/network/temporal" : "build/linux/rdna4/network/temporal"))
             : std::filesystem::path(temporal_config.shaders));
         if (small_fp8_optimized) shaders = std::filesystem::canonical(xroot / "shaders" / "temporal");
         if (silver_aardwold_optimized) shaders = std::filesystem::canonical(oroot / "shaders" / "temporal");
@@ -2186,7 +2227,8 @@ uint64_t network_ram_bytes(const RuntimeCore& core) {
 
 static bool adopt_for(nrvk::Context& ctx, const HostDevice& host) {
     std::string why;
-    if (!ctx.adopt(host.instance, host.physical, host.device, host.queue, host.queue_family, &why)) {
+    const nr::arch::GpuArch arch = host.arch != nr::arch::GpuArch::unknown ? host.arch : nr::arch::of(host.physical, &why);
+    if (!ctx.set_arch(arch, &why) || !ctx.adopt(host.instance, host.physical, host.device, host.queue, host.queue_family, &why)) {
         nr::logf("[nr] the network's memory cannot be moved: %s", why.c_str());
         return false;
     }
@@ -2222,6 +2264,10 @@ void release_network(const RuntimeCore& core, std::vector<uint8_t>&& weights) {
     vkDestroyBuffer(a->device, a->wgt.handle, nullptr);
     vkFreeMemory(a->device, a->wgt.memory, nullptr);
     a->wgt = nrvk::Buffer{};
+    if (a->wgt_e.mapped) vkUnmapMemory(a->device, a->wgt_e.memory);
+    if (a->wgt_e.handle) vkDestroyBuffer(a->device, a->wgt_e.handle, nullptr);
+    if (a->wgt_e.memory) vkFreeMemory(a->device, a->wgt_e.memory, nullptr);
+    a->wgt_e = nrvk::Buffer{};
     a->act_want = a->act_need ? a->act_need : a->act ? a->act->cap : a->act_want;
     a->act.reset();
     a->loaded = 0;
@@ -2244,25 +2290,40 @@ bool reload_network(const HostDevice& host, const RuntimeCore& core, const std::
     if (!arena) {
         if (act && act->act && act->act->device == a->device && act->act->cap >= a->act_want) {
             arena = act->act;
+            if (ctx.rdna3 && arena && !arena->twin.handle && arena->cap)
+                arena->twin = ctx.buffer(VkDeviceSize(arena->cap) * 2);
         } else {
             auto g = std::make_shared<GraphAct>();
             g->device = a->device; g->cap = size_t(double(a->act_want) * std::max(1.0, slack) + 255) / 256 * 256;
             nr::vram::Scope kind(nr::vram::kActivations);
             g->buf = ctx.buffer(g->cap);   // freed by ~GraphAct if what follows throws
+            if (ctx.rdna3) g->twin = ctx.buffer(VkDeviceSize(g->cap) * 2);
             arena = std::move(g);
         }
+    } else if (ctx.rdna3 && !arena->twin.handle && arena->cap) {
+        arena->twin = ctx.buffer(VkDeviceSize(arena->cap) * 2);
     }
-    nrvk::Buffer w = [&] {
-        nr::vram::Scope kind(nr::vram::kWeights);
-        return ctx.buffer(a->wgt_cap);
-    }();
+    nrvk::Buffer w{}, w_e{};
+    nr::vram::Scope kind(nr::vram::kWeights);
     try {
+        w = ctx.buffer(a->wgt_cap);
+        if (ctx.rdna3) w_e = ctx.buffer(VkDeviceSize(a->wgt_cap) * 2);
         ctx.upload(w, 0, a->host_weights.data(), a->host_weights.size());
+        if (ctx.rdna3) {
+            std::array<uint16_t, 256> to_f16{};
+            for (int i = 0; i < 256; ++i) to_f16[size_t(i)] = tin::f_to_f16(tin::e4m3_to_f(uint8_t(i)));
+            std::vector<uint8_t> f16_buf(a->host_weights.size() * 2);
+            uint16_t* out = reinterpret_cast<uint16_t*>(f16_buf.data());
+            for (size_t i = 0; i < a->host_weights.size(); ++i) out[i] = to_f16[a->host_weights[i]];
+            ctx.upload(w_e, 0, f16_buf.data(), f16_buf.size());
+        }
     } catch (...) {
-        ctx.destroy(w);
+        if (w.handle) ctx.destroy(w);
+        if (w_e.handle) ctx.destroy(w_e);
         throw;
     }
     a->wgt = w;
+    if (ctx.rdna3) a->wgt_e = w_e;
     a->act = std::move(arena);
     a->loaded = 0;   // the tail and the noise fields: the first recording (retarget)
     std::vector<uint8_t>().swap(a->host_weights);

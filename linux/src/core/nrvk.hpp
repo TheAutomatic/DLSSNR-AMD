@@ -12,6 +12,7 @@
 // allocate the same arenas out of device-local memory.
 #pragma once
 #include "nr_path_u8.hpp"
+#include "nr_gpu_arch.hpp"
 #include "nr_gpu_completion.hpp"
 #include "nr_log.hpp"   // (nrvk::blit's lines; the int4 path's too)
 #if NR_INT4
@@ -34,6 +35,8 @@
 #include <stdexcept>
 #include <string>
 #include <algorithm>
+#include <cctype>
+#include <set>
 #include <vector>
 
 namespace nrvk {
@@ -88,6 +91,32 @@ struct ImageHeap {
 struct SharedPipeline;   // below; Context::pin
 
 struct Context {
+    nr::arch::GpuArch arch = nr::arch::GpuArch::unknown;
+    bool rdna3 = false;
+    bool set_arch(nr::arch::GpuArch a, std::string* why = nullptr) {
+        switch (a) {
+        case nr::arch::GpuArch::rdna4: arch = a; rdna3 = false; return true;
+        case nr::arch::GpuArch::rdna3: arch = a; rdna3 = true; return true;
+        case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: case nr::arch::GpuArch::rdna2: break;
+        }
+        arch = nr::arch::GpuArch::unknown; rdna3 = false;
+        if (why) *why = std::string("NR has no network for this GPU's architecture (") + nr::arch::name(a) + ")";
+        return false;
+    }
+    const char* target_name() const {
+        switch (arch) {
+        case nr::arch::GpuArch::rdna4: return "RDNA4 (FP8 matrices)";
+        case nr::arch::GpuArch::rdna3: return "RDNA3 (FP16 matrices)";
+        case nr::arch::GpuArch::unknown: case nr::arch::GpuArch::rdna1: case nr::arch::GpuArch::rdna2: break;
+        }
+        return "no architecture set";
+    }
+    bool target_float8() const { return arch == nr::arch::GpuArch::rdna4; }
+    VkComponentTypeKHR target_matrix_ab() const {
+        return rdna3 ? VK_COMPONENT_TYPE_FLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT;
+    }
+    // RDNA3: an arena's FP16 twin holding e4m3 values as FP16 elements at the same element index.
+    std::map<VkBuffer, VkBuffer> fp16_twin;
     VkInstance instance{};
     VkPhysicalDevice physical{};
     VkDevice device{};
@@ -125,17 +154,23 @@ struct Context {
         std::vector<VkPhysicalDevice> devices(count);
         NRVK_CHECK(vkEnumeratePhysicalDevices(instance, &count, devices.data()));
         const char* forced = getenv("NR_GPU");
+        std::string seen;
         for (uint32_t i = 0; i < count; ++i) {
-            VkPhysicalDeviceProperties p;
+            VkPhysicalDeviceProperties p{};
             vkGetPhysicalDeviceProperties(devices[i], &p);
-            const bool want = forced ? (i == uint32_t(atoi(forced)))
-                                     : (p.vendorID == 0x1002 && p.deviceID == 0x7550);
+            const nr::arch::GpuArch a = forced || p.vendorID != 0x1002 ? nr::arch::GpuArch::unknown : nr::arch::of(devices[i], nullptr, false);
+            const bool want = forced ? (i == uint32_t(atoi(forced))) : nr::arch::has_network(a);
             if (!want) continue;
-            if (physical) throw std::runtime_error("more than one candidate GPU; set NR_GPU");
+            if (physical) throw std::runtime_error("more than one candidate GPU: " + seen + " and " + p.deviceName + "; set NR_GPU");
             physical = devices[i];
             gpu_name = p.deviceName;
+            seen = p.deviceName;
         }
-        if (!physical) throw std::runtime_error("RX 9070 XT (1002:7550) not found; set NR_GPU");
+        if (!physical) throw std::runtime_error("no RDNA4 or RDNA3 GPU found; set NR_GPU");
+        {
+            std::string how, why;
+            if (!set_arch(nr::arch::of(physical, &how), &why)) throw std::runtime_error(why + ": " + how);
+        }
 
         require_matrix_config();
 
@@ -149,16 +184,17 @@ struct Context {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         features.pNext = &coop; coop.pNext = &fp8; fp8.pNext = &f11; f11.pNext = &f12; f12.pNext = &f13;
         vkGetPhysicalDeviceFeatures2(physical, &features);
+        const bool no_fp8 = !target_float8();
         struct { bool have; const char* name; } required[] = {
-            {bool(coop.cooperativeMatrix),            "cooperativeMatrix"},
-            {bool(fp8.shaderFloat8),                  "shaderFloat8"},
-            {bool(fp8.shaderFloat8CooperativeMatrix), "shaderFloat8CooperativeMatrix"},
-            {bool(f12.storageBuffer8BitAccess),       "storageBuffer8BitAccess"},
-            {bool(f12.shaderFloat16),                 "shaderFloat16"},
-            {bool(f12.shaderInt8),                    "shaderInt8"},
-            {bool(f12.vulkanMemoryModel),             "vulkanMemoryModel"},
-            {bool(f13.subgroupSizeControl),           "subgroupSizeControl"},
-            {bool(f11.storageBuffer16BitAccess),      "storageBuffer16BitAccess"},
+            {bool(coop.cooperativeMatrix),                     "cooperativeMatrix"},
+            {no_fp8 || bool(fp8.shaderFloat8),                 "shaderFloat8"},
+            {no_fp8 || bool(fp8.shaderFloat8CooperativeMatrix), "shaderFloat8CooperativeMatrix"},
+            {bool(f12.storageBuffer8BitAccess),                "storageBuffer8BitAccess"},
+            {bool(f12.shaderFloat16),                          "shaderFloat16"},
+            {bool(f12.shaderInt8),                             "shaderInt8"},
+            {bool(f12.vulkanMemoryModel),                      "vulkanMemoryModel"},
+            {bool(f13.subgroupSizeControl),                    "subgroupSizeControl"},
+            {bool(f11.storageBuffer16BitAccess),               "storageBuffer16BitAccess"},
         };
         for (const auto& r : required)
             if (!r.have) throw std::runtime_error(std::string("device feature missing: ") + r.name);
@@ -167,7 +203,7 @@ struct Context {
         coop = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
         coop.cooperativeMatrix = VK_TRUE;
         fp8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
-        fp8.shaderFloat8 = VK_TRUE; fp8.shaderFloat8CooperativeMatrix = VK_TRUE;
+        if (target_float8()) { fp8.shaderFloat8 = VK_TRUE; fp8.shaderFloat8CooperativeMatrix = VK_TRUE; }
         f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
         f11.storageBuffer16BitAccess = VK_TRUE;
         f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -225,12 +261,11 @@ struct Context {
         wml.pNext = nullptr;
         wml.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_FALSE;
         if (have_wml) f13.pNext = &wml;
-        const char* exts[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
-                              VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
-                              VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME};
+        std::vector<const char*> ext_list{VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        if (target_float8()) ext_list.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+        if (have_wml) ext_list.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         di.pNext = &coop; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
-        std::vector<const char*> ext_list(exts, exts + (have_wml ? 3 : 2));
         // Our pipelines ask for no robust buffer / image access (Kernel::create); the feature that allows it.
         VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
         {
@@ -303,6 +338,7 @@ struct Context {
             if (why) *why = n;
             return false;
         };
+        if (!nr::arch::has_network(arch)) return no("the GPU's architecture was not set (nr_gpu_arch.hpp)");
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR c{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
         VkPhysicalDeviceShaderFloat8FeaturesEXT f8{
@@ -324,9 +360,9 @@ struct Context {
         // DXVK and vkd3d-proton create their devices with robustBufferAccess2 and without this feature; RADV
         // compiles a pipeline by its own VkPipelineRobustnessCreateInfo whether or not the device enabled it.
         pipeline_robustness = prf.pipelineRobustness;
-        if (!c.cooperativeMatrix)             return no("cooperativeMatrix");
-        if (!f8.shaderFloat8)                 return no("shaderFloat8");
-        if (!f8.shaderFloat8CooperativeMatrix) return no("shaderFloat8CooperativeMatrix");
+        if (!c.cooperativeMatrix)                             return no("cooperativeMatrix");
+        if (target_float8() && !f8.shaderFloat8)                 return no("shaderFloat8");
+        if (target_float8() && !f8.shaderFloat8CooperativeMatrix) return no("shaderFloat8CooperativeMatrix");
         if (!v11.storageBuffer16BitAccess)    return no("storageBuffer16BitAccess");
         if (!v12.storageBuffer8BitAccess)     return no("storageBuffer8BitAccess");
         if (!v12.shaderFloat16)               return no("shaderFloat16");
@@ -439,34 +475,39 @@ struct Context {
     // The extensions and features a host `vkCreateDevice` has to have enabled
     // for `adopt` to succeed. A layer adds these to the application's own
     // create info on the way through; nothing else can.
-    static const char* const* required_device_extensions(uint32_t& n) {
-        static const char* const e[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
-                                        VK_EXT_SHADER_FLOAT8_EXTENSION_NAME};
-        n = 2;
-        return e;
+    const char* const* required_device_extensions(uint32_t& n) const {
+        static const char* const with_fp8[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+                                               VK_EXT_SHADER_FLOAT8_EXTENSION_NAME};
+        static const char* const without_fp8[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        if (target_float8()) { n = 2; return with_fp8; }
+        n = 1;
+        return without_fp8;
     }
 
-    // The FP8 configuration the whole port rests on. Asserting it here means a
-    // driver that quietly stops reporting it fails at startup with a name,
-    // rather than in a kernel with wrong numbers.
-    void require_matrix_config() const {
+    static bool has_matrix_config(VkInstance inst, VkPhysicalDevice pd, VkComponentTypeKHR ab) {
         auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
-            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
-        if (!query) throw std::runtime_error("vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR absent");
+            vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+        if (!query) return false;
         uint32_t n = 0;
-        NRVK_CHECK(query(physical, &n, nullptr));
+        if (query(pd, &n, nullptr) != VK_SUCCESS || !n) return false;
         std::vector<VkCooperativeMatrixPropertiesKHR> p(
             n, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
-        NRVK_CHECK(query(physical, &n, p.data()));
+        if (query(pd, &n, p.data()) != VK_SUCCESS) return false;
         for (const auto& m : p)
             if (m.MSize == 16 && m.NSize == 16 && m.KSize == 16 &&
                 m.scope == VK_SCOPE_SUBGROUP_KHR &&
-                m.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
-                m.BType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
+                m.AType == ab && m.BType == ab &&
                 m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                 m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && !m.saturatingAccumulation)
-                return;
-        throw std::runtime_error("e4m3 x e4m3 -> fp32 16x16x16 subgroup config not reported");
+                return true;
+        return false;
+    }
+
+    // The matrix configuration the target architecture rests on (e4m3 on RDNA4, f16 on RDNA3).
+    void require_matrix_config() const {
+        if (!has_matrix_config(instance, physical, target_matrix_ab()))
+            throw std::runtime_error(rdna3 ? "fp16 x fp16 -> fp32 16x16x16 subgroup config not reported"
+                                           : "e4m3 x e4m3 -> fp32 16x16x16 subgroup config not reported");
     }
 
     // Arenas are plain DEVICE_LOCAL, never host-visible, and the host reaches
@@ -864,6 +905,44 @@ inline std::vector<uint32_t> read_spirv(const std::string& path) {
     return code;
 }
 
+// The storage-buffer bindings of a module that hold e4m3 data, by the name of their
+// block: `*E4M3*`, `*Pair4`, and the small kernels' `Act` / `Act4`. On RDNA3 the e4m3
+// values live in FP16 twins of the arenas (`Context::fp16_twin`).
+inline std::set<uint32_t> e4m3_view_bindings(const std::vector<uint32_t>& code,
+                                             std::set<uint32_t>* all_bindings = nullptr) {
+    std::map<uint32_t, std::string> names;
+    std::map<uint32_t, uint32_t> pointee, var_type, binding;
+    for (size_t i = 5; i < code.size();) {
+        const uint32_t op = code[i] & 0xFFFFu, wc = code[i] >> 16;
+        if (!wc || i + wc > code.size()) break;
+        if (op == 5 && wc >= 3) {
+            const char* raw = reinterpret_cast<const char*>(&code[i + 2]);
+            const size_t max_bytes = size_t(wc - 2) * sizeof(uint32_t);
+            if (const void* nul = std::memchr(raw, '\0', max_bytes))
+                names[code[i + 1]].assign(raw, static_cast<const char*>(nul) - raw);
+        }
+        else if (op == 32 && wc == 4 && code[i + 2] == 12)
+            pointee[code[i + 1]] = code[i + 3];
+        else if (op == 59 && wc >= 4 && code[i + 3] == 12)
+            var_type[code[i + 2]] = code[i + 1];
+        else if (op == 71 && wc >= 4 && code[i + 2] == 33)
+            binding[code[i + 1]] = code[i + 3];
+        i += wc;
+    }
+    std::set<uint32_t> out;
+    for (const auto& v : var_type) {
+        const auto b = binding.find(v.first);
+        const auto p = pointee.find(v.second);
+        if (b == binding.end() || p == pointee.end()) continue;
+        const std::string& n = names[p->second];
+        if (all_bindings) all_bindings->insert(b->second);
+        if (n.find("E4M3") != std::string::npos || n.find("Pair4") != std::string::npos ||
+            n == "Act" || n == "Act4")
+            out.insert(b->second);
+    }
+    return out;
+}
+
 // One compute pipeline over N storage-buffer bindings in set 0 plus a push
 // constant block. That is decision 6's binding model, which is also the one
 // that maps onto a D3D12 root signature.
@@ -908,8 +987,12 @@ struct Kernel {
     uint32_t buffer_bindings{};
     std::vector<VkImageView> image_views;
     std::vector<VkDescriptorPoolSize> pool_sizes;
-    std::vector<uint32_t> binding_ids;   // every binding of the set
-    std::vector<VkBuffer> buffers;       // the buffer bindings' buffers, in binding order
+    std::vector<uint32_t> binding_ids;   // every binding of the set (the RDNA3 aliases' too)
+    std::vector<VkBuffer> buffers;       // the buffer bindings' buffers as bound (twins in place), in binding order
+    // RDNA3: which bindings read the FP16 twin of their arena and which are raw alias views.
+    std::vector<uint32_t> twin_bindings, alias_bindings;
+    const std::map<VkBuffer, VkBuffer>* twin_map{};
+    static constexpr uint32_t kAliasBase = 16;
 
     // **Image bindings follow the buffers**, in set 0, continuing the binding
     // numbers. The two image adapters are the only layers that need them - a
@@ -925,9 +1008,38 @@ struct Kernel {
                 const std::vector<Context::Image*>& images = {}) {
         device = ctx.device;
         push_range = push_bytes;
-        const uint32_t nb = uint32_t(bindings.size());
+        const std::vector<uint32_t> code = read_spirv(spirv_path);
+        std::vector<VkBuffer> bound(bindings);
+        std::set<uint32_t> declared;
+        const std::set<uint32_t> e4m3 = e4m3_view_bindings(code, &declared);
+        twin_map = &ctx.fp16_twin;
+        twin_bindings.assign(e4m3.begin(), e4m3.end());
+        if (!ctx.fp16_twin.empty())
+            for (uint32_t b : e4m3) {
+                const auto twin = b < bound.size() ? ctx.fp16_twin.find(bound[b]) : ctx.fp16_twin.end();
+                if (twin != ctx.fp16_twin.end()) bound[b] = twin->second;
+            }
+        // Alias bindings (kAliasBase + k) are raw-word views of bindings[k], never its FP16 twin.
+        std::vector<std::pair<uint32_t, VkBuffer>> aliases;
+        for (uint32_t b : declared)
+            if (b >= kAliasBase && b - kAliasBase < bindings.size())
+                aliases.push_back({b, bindings[b - kAliasBase]});
+        alias_bindings.clear();
+        for (const auto& alias : aliases) alias_bindings.push_back(alias.first);
+        const auto persistent_swin = [&] {
+            std::string k = spirv_path.substr(spirv_path.find_last_of("/\\") + 1);
+            if (k.rfind("g_", 0) == 0) k.erase(0, 2);
+            if (k.size() < 7 || k.rfind("fswinp", 0) != 0) return false;
+            return std::isdigit(static_cast<unsigned char>(k[6])) != 0 || k.compare(6, 2, "ds") == 0 ||
+                   k.compare(6, 2, "up") == 0;
+        };
+        uint32_t declared_end = uint32_t(bindings.size());
+        if (!aliases.empty() && images.empty() && persistent_swin())
+            while (declared_end > 0 && !declared.count(declared_end - 1)) --declared_end;
+        const uint32_t nb = declared_end;
         const uint32_t ni = uint32_t(images.size());
-        const uint32_t n = nb + ni;
+        const uint32_t na = uint32_t(aliases.size());
+        const uint32_t n = nb + ni + na;
         std::vector<VkDescriptorSetLayoutBinding> lb(n);
         for (uint32_t i = 0; i < nb; ++i)
             lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -935,6 +1047,8 @@ struct Kernel {
             lb[nb + i] = {nb + i, images[i]->sampler ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                                      : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                           1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 0; i < na; ++i)
+            lb[nb + ni + i] = {aliases[i].first, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         // The shared part: found by device, file, binding types, push range and robustness, or made here.
         std::string key = std::to_string(reinterpret_cast<uintptr_t>(device)) + "|" + spirv_path + "|" +
                           std::to_string(push_bytes) + "|" + (ctx.pipeline_robustness ? "r" : "-") + "|";
@@ -948,7 +1062,7 @@ struct Kernel {
         if (!shared) {
             auto made = std::make_shared<SharedPipeline>();
             made->device = device;
-            make_pipeline(ctx, spirv_path, push_bytes, lb, *made);
+            make_pipeline(ctx, spirv_path, code, push_bytes, lb, *made);
             std::lock_guard<std::mutex> guard(shared_pipelines_lock());
             auto& slot = shared_pipelines()[key];
             shared = slot.lock();   // another thread made it meanwhile: theirs, ours goes
@@ -964,27 +1078,28 @@ struct Kernel {
 #endif
 
         std::vector<VkDescriptorPoolSize> ps;
-        if (nb) ps.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nb});
+        if (nb + na) ps.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nb + na});
         for (uint32_t i = 0; i < ni; ++i)
             ps.push_back({images[i]->sampler ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                              : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1});
         buffer_bindings = nb; pool_sizes = ps;
-        buffers = bindings;
+        buffers.assign(bound.begin(), bound.begin() + std::min<size_t>(bound.size(), nb));
         image_views.clear();
         for (uint32_t i = 0; i < ni; ++i) image_views.push_back(images[i]->view);
         binding_ids.clear();
         for (uint32_t b = 0; b < nb + ni; ++b) binding_ids.push_back(b);
+        for (uint32_t i = 0; i < na; ++i) binding_ids.push_back(aliases[i].first);
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpi.maxSets = 1; dpi.poolSizeCount = uint32_t(ps.size()); dpi.pPoolSizes = ps.data();
         NRVK_CHECK(vkCreateDescriptorPool(device, &dpi, nullptr, &pool));
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dai.descriptorPool = pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &dsl;
         NRVK_CHECK(vkAllocateDescriptorSets(device, &dai, &set));
-        std::vector<VkDescriptorBufferInfo> bi(nb);
+        std::vector<VkDescriptorBufferInfo> bi(nb + na);
         std::vector<VkDescriptorImageInfo> ii(ni);
         std::vector<VkWriteDescriptorSet> w(n);
         for (uint32_t i = 0; i < nb; ++i) {
-            bi[i] = {bindings[i], 0, VK_WHOLE_SIZE};
+            bi[i] = {bound[i], 0, VK_WHOLE_SIZE};
             w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w[i].dstSet = set; w[i].dstBinding = i; w[i].descriptorCount = 1;
             w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &bi[i];
@@ -998,11 +1113,18 @@ struct Kernel {
                 : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             w[nb + i].pImageInfo = &ii[i];
         }
+        for (uint32_t i = 0; i < na; ++i) {
+            bi[nb + i] = {aliases[i].second, 0, VK_WHOLE_SIZE};
+            w[nb + ni + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w[nb + ni + i].dstSet = set; w[nb + ni + i].dstBinding = aliases[i].first; w[nb + ni + i].descriptorCount = 1;
+            w[nb + ni + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nb + ni + i].pBufferInfo = &bi[nb + i];
+        }
         vkUpdateDescriptorSets(device, n, w.data(), 0, nullptr);
     }
 
     // The shared part of create: layouts, module, pipeline (from the pipeline cache, or an int4 rewrite).
-    void make_pipeline(Context& ctx, const std::string& spirv_path, uint32_t push_bytes,
+    void make_pipeline(Context& ctx, const std::string& spirv_path, const std::vector<uint32_t>& code,
+                       uint32_t push_bytes,
                        const std::vector<VkDescriptorSetLayoutBinding>& lb, SharedPipeline& out) {
         VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         li.bindingCount = uint32_t(lb.size()); li.pBindings = lb.data();
@@ -1014,7 +1136,6 @@ struct Kernel {
         pli.pushConstantRangeCount = push_bytes ? 1 : 0; pli.pPushConstantRanges = &pcr;
         NRVK_CHECK(vkCreatePipelineLayout(device, &pli, nullptr, &out.layout));
 
-        const std::vector<uint32_t> code = read_spirv(spirv_path);
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smi.codeSize = code.size() * 4; smi.pCode = code.data();
         NRVK_CHECK(vkCreateShaderModule(device, &smi, nullptr, &out.module));
@@ -1041,7 +1162,7 @@ struct Kernel {
         if (iu4) {
             int want = -1; iu4 >> want;
             if (!ctx.pipeline_binary) throw std::runtime_error("int4 pipeline needs VK_KHR_pipeline_binary: " + spirv_path);
-            create_iu4(cpi, want, spirv_path, ctx.physical, code);
+            create_iu4(cpi, want, spirv_path, ctx.physical, code, ctx.rdna3);
             out.pipeline = pipeline; pipeline = VK_NULL_HANDLE;
             out.iu4_rewrites = iu4_rewrites;
             return;
@@ -1053,7 +1174,7 @@ struct Kernel {
 
     int iu4_rewrites = 0;
     void create_iu4(VkComputePipelineCreateInfo cpi, int want, const std::string& path, VkPhysicalDevice physical,
-                    const std::vector<uint32_t>& code) {
+                    const std::vector<uint32_t>& code, bool rdna3) {
 #define NRVK_PB(n) auto n = reinterpret_cast<PFN_##n>(vkGetDeviceProcAddr(device, #n))
         NRVK_PB(vkCreatePipelineBinariesKHR); NRVK_PB(vkGetPipelineBinaryDataKHR);
         NRVK_PB(vkDestroyPipelineBinaryKHR); NRVK_PB(vkReleaseCapturedPipelineDataKHR);
@@ -1067,6 +1188,8 @@ struct Kernel {
             uint64_t h = 1469598103934665603ull;
             auto mix = [&](const void* p, size_t n) { auto b = static_cast<const uint8_t*>(p); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } };
             mix(code.data(), code.size() * 4); mix(pp.pipelineCacheUUID, VK_UUID_SIZE); mix(&pp.driverVersion, 4); mix(&pp.deviceID, 4);
+            if (rdna3) mix("3v2", 3);
+            else mix("4", 1);
             if (cpi.pNext) mix("no robustness", 13);   // compiled with Kernel::create's VkPipelineRobustnessCreateInfo
             char hx[24]; std::snprintf(hx, sizeof hx, "%016llx", (unsigned long long)h);
             const size_t sl = path.find_last_of("/\\");
@@ -1109,6 +1232,10 @@ struct Kernel {
         VkPipelineBinaryHandlesInfoKHR hi{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
         NRVK_CHECK(vkCreatePipelineBinariesKHR(device, &bci, nullptr, &hi));
         std::vector<VkPipelineBinaryKHR> bins(hi.pipelineBinaryCount); hi.pPipelineBinaries = bins.data();
+        struct BinGuard {
+            VkDevice dev; PFN_vkDestroyPipelineBinaryKHR destroy; std::vector<VkPipelineBinaryKHR>& v;
+            ~BinGuard() { for (auto b : v) if (b) destroy(dev, b, nullptr); }
+        } bin_guard{device, vkDestroyPipelineBinaryKHR, bins};
         NRVK_CHECK(vkCreatePipelineBinariesKHR(device, &bci, nullptr, &hi));
         VkReleaseCapturedPipelineDataInfoKHR rel{VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR}; rel.pipeline = cap;
         vkReleaseCapturedPipelineDataKHR(device, &rel, nullptr);
@@ -1117,23 +1244,56 @@ struct Kernel {
         std::vector<VkPipelineBinaryKeyKHR> keys(bins.size());
         std::vector<VkPipelineBinaryDataKHR> pdata(bins.size());
         int n = 0;
+        int marked = 0;
         for (size_t i = 0; i < bins.size(); ++i) {
             VkPipelineBinaryDataInfoKHR gi{VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR}; gi.pipelineBinary = bins[i];
             keys[i] = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR}; size_t sz = 0;
             NRVK_CHECK(vkGetPipelineBinaryDataKHR(device, &gi, &keys[i], &sz, nullptr));
             data[i].resize(sz);
             NRVK_CHECK(vkGetPipelineBinaryDataKHR(device, &gi, &keys[i], &sz, data[i].data()));
-            for (size_t o = 0; o + 8 <= sz; o += 4) {
-                uint32_t d; std::memcpy(&d, &data[i][o], 4);
-                if ((d >> 16) == 0xcc44u) { d = (d & 0xffffu) | (0xcc4au << 16); std::memcpy(&data[i][o], &d, 4); ++n; o += 4; }
+            if (rdna3) {
+                // gfx11 (RDNA3 / RDNA3.5): v_wmma_i32_16x16x16_iu8 (0xcc44) -> iu4 (0xcc45). On the clamp-marked
+                // second op of each NR_I4_MMA2 pair: clear clamp and move A/B to the operands' last two registers
+                // (mirrors windows/build/build_aco_records.py iu4_gfx11).
+                for (size_t o = 0; o + 8 <= sz;) {
+                    uint32_t d1 = 0, d2 = 0;
+                    std::memcpy(&d1, &data[i][o], 4);
+                    std::memcpy(&d2, &data[i][o + 4], 4);
+                    if ((d1 >> 16) != 0xcc44u) { o += 4; continue; }
+                    const uint32_t src0 = d2 & 0x1ffu, src1 = (d2 >> 9) & 0x1ffu, src2 = (d2 >> 18) & 0x1ffu;
+                    if ((d1 & 0x7f00u) != 0x4000u || (d2 >> 29) != 3u || src0 < 256u || src1 < 256u || (src2 < 256u && src2 != 128u)) {
+                        o += 4; continue;
+                    }
+                    if (d1 & 0x8000u) {
+                        if (src0 + 2u >= 512u || src1 + 2u >= 512u)
+                            throw std::runtime_error("int4 gfx11 operand out of range: " + path);
+                        d1 &= ~0x8000u;
+                        d2 += 2u + (2u << 9);
+                        ++marked;
+                    }
+                    d1 = (d1 & 0xffffu) | (0xcc45u << 16);
+                    std::memcpy(&data[i][o], &d1, 4);
+                    std::memcpy(&data[i][o + 4], &d2, 4);
+                    ++n;
+                    o += 8;
+                }
+            } else {
+                // gfx12 (RDNA4): v_wmma_i32_16x16x16_iu8 (0xcc44) -> v_wmma_i32_16x16x32_iu4 (0xcc4a).
+                for (size_t o = 0; o + 8 <= sz; o += 4) {
+                    uint32_t d; std::memcpy(&d, &data[i][o], 4);
+                    if ((d >> 16) == 0xcc44u) { d = (d & 0xffffu) | (0xcc4au << 16); std::memcpy(&data[i][o], &d, 4); ++n; o += 4; }
+                }
             }
             for (uint32_t k = 0; k < keys[i].keySize; ++k) keys[i].key[k] ^= 0x5a;   // never aliases the original
             pdata[i] = {sz, data[i].data()};
             vkDestroyPipelineBinaryKHR(device, bins[i], nullptr);
+            bins[i] = VK_NULL_HANDLE;
         }
         iu4_rewrites = n;
-        if (n == 0 || (want > 0 && n != want))
-            throw std::runtime_error("int4 rewrite count " + std::to_string(n) + " (want " + std::to_string(want) + "): " + path);
+        if (n == 0 || (rdna3 && 2 * marked != n) || (want > 0 && n != want))
+            throw std::runtime_error("int4 rewrite count " + std::to_string(n) +
+                                     (rdna3 ? " (marked " + std::to_string(marked) + ")" : "") +
+                                     " (want " + std::to_string(want) + "): " + path);
         VkPipelineBinaryKeysAndDataKHR kd{uint32_t(bins.size()), keys.data(), pdata.data()};
         VkPipelineBinaryCreateInfoKHR bci2{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR}; bci2.pKeysAndDataInfo = &kd;
         VkPipelineBinaryHandlesInfoKHR hi2{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
@@ -1144,7 +1304,6 @@ struct Kernel {
         bi.pNext = fl.pNext;
         cpi.pNext = &bi;
         NRVK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipeline));
-        for (auto b : bins) vkDestroyPipelineBinaryKHR(device, b, nullptr);
         nr::logf("[nr] int4 pipeline %s: %d WMMA rewrites", path.c_str(), n);
         if (!cfile.empty()) {
             const std::string tmpf = cfile + ".tmp";
@@ -1409,6 +1568,8 @@ struct Runner {
     // one of them destroys a whole accumulator tile of the next MMA. Every layer
     // whose producer has no kernel yet reads such a slot.
     VkBuffer zero_buffer{};
+    VkBuffer zero_twin{};              // RDNA3: the FP16 twin of zero_buffer, zeroed with it
+    VkDeviceSize zero_twin_bytes{};
     // Arena-reuse diagnostics (nr_graph.cpp, NR_ARENA_UNWRITTEN): ranges filled
     // after the zero fill, and with what.
     uint32_t zero_value = 0;
@@ -1493,6 +1654,7 @@ struct Runner {
             }
             if (zero_buffer && zero_bytes) {
                 vkCmdFillBuffer(cmd, zero_buffer, 0, zero_bytes, zero_value);
+                if (zero_twin && zero_twin_bytes) vkCmdFillBuffer(cmd, zero_twin, 0, zero_twin_bytes, zero_value);
                 for (const auto& pr : poison)
                     vkCmdFillBuffer(cmd, zero_buffer, pr.first, pr.second, poison_value);
                 VkMemoryBarrier zb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

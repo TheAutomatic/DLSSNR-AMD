@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Build the Linux network for one GPU architecture from linux/shaders/<arch>/pipelines.json.
+"""Build the Linux network for one GPU architecture from its pipelines.json.
+
+RDNA4 sources live in linux/shaders/rdna4; RDNA3 / RDNA3.5 reuse the shared windows/shaders/rdna3 sources.
 
     build_network.py <arch> [--network NAME] [--out DIR] [--check DIR]
 
@@ -59,9 +61,15 @@ def glslang(*a, **k):
     _queue.append((a, k))
 
 
+def shader_root(arch):
+    # RDNA3 / RDNA3.5 share the Windows build's RDNA3 shader sources (like windows/data/aco/rdna3 weights).
+    base = 'windows' if arch == 'rdna3' else 'linux'
+    return R / base / 'shaders' / arch
+
+
 def _compile(arch, src, defines, out):
     cmd = [str(R / 'toolchain/glslang/bin/glslang'), '-V', '--target-env', 'vulkan1.3',
-           '-I' + str(R / 'linux/shaders' / arch / 'include'), '-I' + str(R / 'linux/shaders/passes/include')]
+           '-I' + str(shader_root(arch) / 'include'), '-I' + str(R / 'linux/shaders/passes/include')]
     cmd += ['-D' + d for d in defines] + [str(src), '-o', str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
@@ -75,10 +83,11 @@ def main():
     ap.add_argument('--out', type=Path)
     ap.add_argument('--check', type=Path)
     a = ap.parse_args()
-    table = json.loads((R / 'linux/shaders' / a.arch / 'pipelines.json').read_text())
+    src_root = shader_root(a.arch)
+    table = json.loads((src_root / 'pipelines.json').read_text())
     overlay = a.network or ''
     if overlay:
-        i4 = json.loads((R / 'linux/shaders' / a.arch / f'pipelines-{overlay}.json').read_text())
+        i4 = json.loads((src_root / f'pipelines-{overlay}.json').read_text())
         default = table['pipelines']
         def derive(e, c):
             return dict(e, defines=[x for x in e['defines'] if x not in c.get('remove', [])] + c.get('add', []))
@@ -103,21 +112,24 @@ def main():
     if consts.get('post_no_out1') == '1' and 'NR_POST_NO_OUT1=1' not in pipelines['fswinimagepost32']['defines']:
         sys.exit('pipelines.json: post_no_out1 1, but fswinimagepost32 is built without NR_POST_NO_OUT1=1')
     for name, e in pipelines.items():
-        glslang(a.arch, R / 'linux/shaders' / a.arch / e['source'], e['defines'], out / f'g_{name}.spv')
+        glslang(a.arch, src_root / e['source'], e['defines'], out / f'g_{name}.spv')
     for name, text in table['markers'].items():
         (out / name).write_text('\n'.join(text) + '\n' if isinstance(text, list) else text + '\n')
     for name, v in table['variants'].items():
         base = pipelines[v['base']]
-        glslang(a.arch, R / 'linux/shaders' / a.arch / base['source'], base['defines'] + v['add'],
+        glslang(a.arch, src_root / base['source'], base['defines'] + v['add'],
                 out / 'temporal' / f'{name}.spv')
     grade = table['style_grade']
-    for suffix, add in (('_grade', grade['add']), ('_grade_accel', grade['accel_add'])):
+    grade_variants = [('_grade', grade['add'])]
+    if 'accel_add' in grade:
+        grade_variants.append(('_grade_accel', grade['accel_add']))
+    for suffix, add in grade_variants:
         for name in grade['pipelines']:
             e = pipelines[name]
-            glslang(a.arch, R / 'linux/shaders' / a.arch / e['source'], e['defines'] + add, out / f'g_{name}{suffix}.spv')
+            glslang(a.arch, src_root / e['source'], e['defines'] + add, out / f'g_{name}{suffix}.spv')
         for name in grade['variants']:
             base = pipelines[table['variants'][name]['base']]
-            glslang(a.arch, R / 'linux/shaders' / a.arch / base['source'],
+            glslang(a.arch, src_root / base['source'],
                     base['defines'] + table['variants'][name]['add'] + add, out / 'temporal' / f'{name}{suffix}.spv')
     for k in MOTION:
         glslang(a.arch, R / 'linux/shaders/passes' / f'{k}.comp', [], out / 'temporal' / f'{k}.spv')

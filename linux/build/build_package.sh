@@ -365,6 +365,12 @@ mkdir -p -- "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED"
 cp -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta \
     linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256 linux/build/delta_weights.py \
     "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED/"
+# RDNA3 / RDNA3.5 weight differences (windows/data/aco/rdna3 holds the same RDNA3 deltas Windows' RDNA3 network uses):
+# install.sh makes dlssnr-amd/rdna3/CC_*_OPTIMIZED.bin from them, selected by the runtime on RDNA3.
+for n in CC_SMALL_FP8_OPTIMIZED CC_SILVER_AARDWOLD_OPTIMIZED; do
+    mkdir -p -- "$pkg/$n/rdna3"
+    cp -- "windows/data/aco/rdna3/$n/$n.delta" "windows/data/aco/rdna3/$n/$n.bin.sha256" "$pkg/$n/rdna3/"
+done
 cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py LICENSE NOTICE "$pkg/"
 chmod +x "$pkg/install.sh" "$mt/extract_model.sh"
 # compat.json: what this package is, for a tool that installs it (an outside launcher recognises the package by it).

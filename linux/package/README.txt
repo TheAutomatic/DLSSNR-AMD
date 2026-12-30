@@ -7,7 +7,9 @@ runtime is neither needed nor called.
 
 Requirements
 ------------
-- RDNA4 graphics card
+- RDNA4 graphics card (RX 9000), or RDNA3 / RDNA3.5 (RX 7000 / 700M / 800M / 8000S, experimental:
+  runs SPIR-V shaders from dlssnr-amd/rdna3/ via Mesa RADV; if auto-detection fails, set
+  [GPU] Architecture = rdna3 or rdna4 in dlssnr-amd.ini)
 - Mesa 26.2 or newer (RADV driver)
 - Proton: tested on GE-Proton 11-11
 - python3 (the installer and the model extraction use it)

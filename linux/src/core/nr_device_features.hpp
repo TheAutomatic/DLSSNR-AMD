@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "nr_device_chain_sizes.hpp"
+#include "nr_gpu_arch_ids.hpp"
 
 namespace nr {
 // Own only the additions and the prefix that needs editing. The remainder, including
