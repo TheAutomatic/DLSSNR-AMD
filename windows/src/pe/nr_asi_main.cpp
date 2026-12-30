@@ -11641,6 +11641,7 @@ bool d11_bridge_ready(ID3D11Device* device) {
     std::string why;
     nr::pe::bridge::Device* bdev = nr::pe::bridge::Device::get(luid, &why);
     if (!bdev) {
+        nr::pe::control::route_state(("D3D11 bridge unavailable: " + why).c_str());
         log("[nr] D3D11 route: no Vulkan device of our own on the game's adapter (%s); NR does not run on D3D11",
             why.c_str());
         return false;
@@ -11660,6 +11661,9 @@ bool d11_bridge_ready(ID3D11Device* device) {
     g_route_family.store(g_d11.family);
     g_route_device.store(hd.device);
     if (rc != int(NVSDK_NGX_Result_Success)) {
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "D3D11 route init failed (0x%08X)", unsigned(rc));
+        nr::pe::control::route_state(msg);
         log("[nr] D3D11 route: the model's Vulkan session could not be made on our device (0x%08X); NR does not run - "
             "tried again in 5 s", unsigned(rc));
         g_d11.retry_ms = GetTickCount64() + 5000;
@@ -11671,6 +11675,7 @@ bool d11_bridge_ready(ID3D11Device* device) {
     g_d11.device = device;
     g_d11.bdev = bdev;
     g_d11.ready = true;
+    nr::pe::control::route_state("");
     log("[nr] D3D11 route: NR runs in OptiScaler's D3D11 evaluate, on a Vulkan device of its own beside the game's "
         "D3D11 (queue family %u)", g_d11.family);
     return true;
@@ -11697,24 +11702,26 @@ bool d11_route_ready(ID3D11Device* device) {
     g_d11.tried = true;
     g_d11.tried_on = device;
     if (g_vk.tried) {
+        nr::pe::control::route_state("D3D11 route unavailable: Vulkan session already active");
         log("[nr] D3D11 route: the model's Vulkan session already serves a Vulkan device; NR does not run on D3D11 here");
         return false;
     }
-    nr::pe::vulkan_entry_points();
-    IDXGIVkInteropDevice* interop = nullptr;
-    const nr::pe::DeviceHandles hd = nr::pe::d3d11_handles(device, &interop);
     static const bool forced = [] {
         char v[4] = {};
         const DWORD n = GetEnvironmentVariableA("NR_BRIDGE", v, sizeof v);
         return n > 0 && n < sizeof v && v[0] == '1';
     }();
-    if (!hd.valid() || !interop || forced) {
+    if (forced) return d11_bridge_ready(device);
+    IDXGIVkInteropDevice* interop = nullptr;
+    const nr::pe::DeviceHandles hd = nr::pe::d3d11_handles(device, &interop);
+    if (!hd.valid() || !interop) {
         if (interop) interop->Release();
         return d11_bridge_ready(device);
     }
     interop->GetSubmissionQueue(&g_d11.queue, &g_d11.family);
     if (!g_d11.queue) {
         interop->Release();
+        nr::pe::control::route_state("D3D11 route unavailable: DXVK gave no submission queue");
         log("[nr] D3D11 route: DXVK gave no submission queue; NR does not run on D3D11 (tried again in 5 s)");
         g_d11.retry_ms = GetTickCount64() + 5000;
         return false;
@@ -11752,6 +11759,9 @@ bool d11_route_ready(ID3D11Device* device) {
         }
     }
     if (!made) {
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "D3D11 route init failed on DXVK (0x%08X)", unsigned(rc));
+        nr::pe::control::route_state(msg);
         log("[nr] D3D11 route: the model's Vulkan session or our command buffers could not be made on DXVK's device "
             "(0x%08X); NR does not run - tried again in 5 s", unsigned(rc));
         g_d11.retry_ms = GetTickCount64() + 5000;   // what was made goes with d11_route_release before the next try
@@ -11765,6 +11775,7 @@ bool d11_route_ready(ID3D11Device* device) {
     // submissions: its lock, then the per-queue one inside our detour of vkQueueSubmit - the same order)
     nr::dlssnr::vk_queue_lock([interop] { interop->LockSubmissionQueue(); }, [interop] { interop->ReleaseSubmissionQueue(); });
     g_d11.ready = true;
+    nr::pe::control::route_state("");
     log("[nr] D3D11 route: NR runs in OptiScaler's D3D11 evaluate (DXVK device %p, queue family %u)",
         static_cast<void*>(hd.device), g_d11.family);
     return true;

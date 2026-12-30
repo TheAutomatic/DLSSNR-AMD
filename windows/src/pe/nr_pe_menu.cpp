@@ -893,6 +893,14 @@ struct Menu {
     // What runs, as it ran last (the DLL's status)
     void draw_status_page(const nr::control::Shared* s) {
         if (!s || !s->route) {
+            if (s && s->state[0]) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.3f, 1.0f));
+                ImGui::TextWrapped("%s", tr_text(std::string(s->state, strnlen(s->state, sizeof s->state))).c_str());
+                ImGui::PopStyleColor();
+                ImGui::Spacing();
+                ImGui::TextDisabled("%s", tr("See dlssnr-amd.log for details."));
+                return;
+            }
             ImGui::TextWrapped(tr("Waiting for the game's upscaler: DLSS, FSR or XeSS in the game's settings (OptiScaler's "
                                "own menu, for the upscaler and frame generation: Insert)."));
             return;

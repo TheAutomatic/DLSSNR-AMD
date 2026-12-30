@@ -29,6 +29,68 @@ std::atomic<int> dump_state{0};   // 0 = idle/retryable, 1 = writing, 2 = writte
 std::atomic<DWORD> g_diag_tid{0};
 std::atomic<const char*> g_diag_stage{nullptr};
 std::atomic<DWORD> g_reporting_tid{0};
+constexpr DWORD kDelayLoadModNotFound = 0xC06D007Eu;
+constexpr DWORD kDelayLoadProcNotFound = 0xC06D007Fu;
+std::atomic<int> delayload_reports{0};
+
+struct DelayLoadInfoProbe {
+    DWORD cb;
+    const void* pidd;
+    void** ppfn;
+    const char* szDll;
+    BOOL fImportByName;
+    union {
+        const char* szProcName;
+        DWORD dwOrdinal;
+    } dlp;
+    HMODULE hmodCur;
+    void* pfnCur;
+    DWORD dwLastError;
+};
+
+void read_cstr_safe(const char* src, char* dst, size_t cap) {
+    if (!cap) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t i = 0;
+    for (; i + 1 < cap; ++i) {
+        char ch = '\0';
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), src + i, &ch, 1, &got) || got != 1 || ch == '\0') break;
+        dst[i] = ch;
+    }
+    dst[i] = '\0';
+}
+
+bool format_delay_load(const EXCEPTION_RECORD* rec, char* out, size_t out_sz) {
+    if (!rec || !out || !out_sz) return false;
+    if ((rec->ExceptionCode != kDelayLoadModNotFound && rec->ExceptionCode != kDelayLoadProcNotFound) ||
+        rec->NumberParameters < 1 || !rec->ExceptionInformation[0])
+        return false;
+    DelayLoadInfoProbe info{};
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rec->ExceptionInformation[0]), &info,
+                           sizeof info, &got) ||
+        got != sizeof info || info.cb < sizeof info)
+        return false;
+    char dll[128] = {};
+    read_cstr_safe(info.szDll, dll, sizeof dll);
+    if (!dll[0]) std::strcpy(dll, "?");
+    char proc[128] = {};
+    if (info.fImportByName) {
+        read_cstr_safe(info.dlp.szProcName, proc, sizeof proc);
+        if (!proc[0]) std::strcpy(proc, "?");
+    } else {
+        std::snprintf(proc, sizeof proc, "#%lu", static_cast<unsigned long>(info.dlp.dwOrdinal));
+    }
+    if (rec->ExceptionCode == kDelayLoadModNotFound)
+        std::snprintf(out, out_sz, "delay-load missing DLL '%s' (proc=%s, err=%lu)", dll, proc,
+                      static_cast<unsigned long>(info.dwLastError));
+    else
+        std::snprintf(out, out_sz, "delay-load missing proc '%s' in '%s' (err=%lu)", proc, dll,
+                      static_cast<unsigned long>(info.dwLastError));
+    return true;
+}
 // The dump's file when the game's folder cannot be written (nr::u8::writable_folder: Documents\DLSSNR-AMD\<game>),
 // made at install_crash_watch - no heap use at the crash; empty: beside the game's exe, as always.
 wchar_t moved_dump[MAX_PATH * 2] = {};
@@ -145,6 +207,7 @@ void write_dump(EXCEPTION_POINTERS* ep) {
                        MINIDUMP_TYPE(MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo |
                                      MiniDumpWithUnloadedModules),
                        &info, nullptr, nullptr);
+    const DWORD dump_err = ok ? 0 : GetLastError();
     CloseHandle(f);
     if (!ok) {
         DeleteFileW(path);
@@ -156,7 +219,8 @@ void write_dump(EXCEPTION_POINTERS* ep) {
     // cut); into a buffer of the module's own, not the stack (written once: `dumped` / dump_state)
     static char shown[MAX_PATH * 6];
     if (!WideCharToMultiByte(CP_UTF8, 0, path, -1, shown, int(sizeof shown), nullptr, nullptr)) std::strcpy(shown, "?");
-    log("[nr]   minidump %s: %s", shown, ok ? "written" : "FAILED");
+    if (ok) log("[nr]   minidump %s: written", shown);
+    else log("[nr]   minidump %s: FAILED (err=%lu)", shown, static_cast<unsigned long>(dump_err));
 }
 
 void report_exception(const char* label, EXCEPTION_POINTERS* ep, std::atomic<int>& quota) {
@@ -170,10 +234,14 @@ void report_exception(const char* label, EXCEPTION_POINTERS* ep, std::atomic<int
     if (!rec) return;
     if (quota.fetch_add(1) >= 3) return;
     const DWORD64 at = reinterpret_cast<DWORD64>(rec->ExceptionAddress);
+    char dl_detail[320] = {};
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
         log("[nr] %s 0x%08lX (%s 0x%llx) at %s, thread %lu", label, rec->ExceptionCode,
             rec->ExceptionInformation[0] == 1 ? "write" : rec->ExceptionInformation[0] == 8 ? "execute" : "read",
             static_cast<unsigned long long>(rec->ExceptionInformation[1]), where(at).c_str(), GetCurrentThreadId());
+    else if (format_delay_load(rec, dl_detail, sizeof dl_detail))
+        log("[nr] %s 0x%08lX (%s) at %s, thread %lu", label, rec->ExceptionCode, dl_detail, where(at).c_str(),
+            GetCurrentThreadId());
     else
         log("[nr] %s 0x%08lX at %s, thread %lu", label, rec->ExceptionCode, where(at).c_str(), GetCurrentThreadId());
     if (const char* st = diag_stage(); st && st[0])
@@ -181,6 +249,21 @@ void report_exception(const char* label, EXCEPTION_POINTERS* ep, std::atomic<int
 #if defined(_M_X64) || defined(__x86_64__)
     if (ep->ContextRecord) {
         CONTEXT c = *ep->ContextRecord;
+        if (!c.Rip) {
+            log("[nr]   regs: rsp=0x%llx rbp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx",
+                static_cast<unsigned long long>(c.Rsp), static_cast<unsigned long long>(c.Rbp),
+                static_cast<unsigned long long>(c.Rax), static_cast<unsigned long long>(c.Rcx),
+                static_cast<unsigned long long>(c.Rdx), static_cast<unsigned long long>(c.R8),
+                static_cast<unsigned long long>(c.R9));
+            DWORD64 ret = 0;
+            SIZE_T got = 0;
+            if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(c.Rsp), &ret, sizeof ret, &got) &&
+                got == sizeof ret && ret) {
+                c.Rip = ret;
+                c.Rsp += 8;
+                log("[nr]   from %s (top of stack)", where(c.Rip).c_str());
+            }
+        }
         for (int i = 0; i < 20 && c.Rip; ++i) {
             DWORD64 base = 0;
             if (PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(c.Rip, &base, nullptr)) {
@@ -208,6 +291,19 @@ LONG CALLBACK on_exception(EXCEPTION_POINTERS* ep) {
     LastErrorGuard guard;
     const EXCEPTION_RECORD* rec = ep ? ep->ExceptionRecord : nullptr;
     if (!rec) return EXCEPTION_CONTINUE_SEARCH;
+    if (rec->ExceptionCode == kDelayLoadModNotFound || rec->ExceptionCode == kDelayLoadProcNotFound) {
+        if (delayload_reports.fetch_add(1, std::memory_order_relaxed) < 4) {
+            char detail[320] = {};
+            const DWORD64 at = reinterpret_cast<DWORD64>(rec->ExceptionAddress);
+            if (format_delay_load(rec, detail, sizeof detail))
+                log("[nr] delay-load exception 0x%08lX (%s) at %s, thread %lu", rec->ExceptionCode, detail,
+                    where(at).c_str(), GetCurrentThreadId());
+            else
+                log("[nr] delay-load exception 0x%08lX at %s, thread %lu", rec->ExceptionCode,
+                    where(at).c_str(), GetCurrentThreadId());
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     const bool is_fatal = fatal(rec->ExceptionCode);
     if (!is_our_context(rec, ep->ContextRecord, is_fatal)) return EXCEPTION_CONTINUE_SEARCH;
     if (!is_fatal) {

@@ -81,6 +81,8 @@ struct LayerEvaluation {
 void present_layers(); // clear running rows with no recording since the preceding presentation
 // The .asi's build and its frame-generation line, for NR Control (and its report).
 void asi_facts(const char* build, const char* frame_gen);
+// Route-level status/error line shown when no route is active (Shared::state).
+void route_state(const char* text);
 // HUD FIX's line for NR Control: what it does now (null: unchanged) and why Mode 2 / 3 / 4 cannot run (null: unchanged,
 // "" it can).
 void hud_facts(const char* now, const char* why_game, const char* why_captured, const char* why_estimated);

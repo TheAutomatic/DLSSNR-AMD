@@ -1120,6 +1120,8 @@ inline std::string report_text(const nr::control::Shared* s, const char* module,
             add("  No layer is on: NR does not run");
         }
         if (s->state[0]) add("State: %.*s", int(sizeof s->state), s->state);
+    } else if (s && s->state[0]) {
+        add("State: %.*s", int(sizeof s->state), s->state);
     }
     if (s && s->vram_known) {
         static const char* const kKind[] = {"images/buffers or route", "weights", "activations", "frame copies",

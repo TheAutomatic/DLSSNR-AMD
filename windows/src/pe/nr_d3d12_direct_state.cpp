@@ -789,21 +789,42 @@ bool validate_core_method_fn(void* fn, const char* name, std::string* why) {
     return true;
 }
 
+struct HookCommit {
+    const char* name;
+    std::function<MH_STATUS()> fn;
+};
+
 template <class Fn>
-bool install_core_method_fn(void* fn, Fn detour, Fn* real, const char* name,
-                            std::vector<std::function<void()>>& undo, std::string* why) {
+bool queue_core_method_fn(void* fn, Fn detour, Fn* real, const char* name,
+                          std::vector<std::function<void()>>& cancels,
+                          std::vector<HookCommit>& commits,
+                          std::vector<std::function<void()>>& undo,
+                          bool& any_queued,
+                          std::string* why) {
     if (!validate_core_method_fn(fn, name, why)) return false;
     // Pin the hooked D3D12 runtime module (D3D12Core.dll / d3d12.dll) so it cannot be unloaded under active hooks.
     HMODULE pinned = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                        reinterpret_cast<LPCWSTR>(fn), &pinned);
     nr::pe::set_diag_stage(name);
-    const MH_STATUS st = nr::hudcap::MethodHook<Fn>::install_raw(fn, detour, real);
+    typename nr::hudcap::MethodHook<Fn>::QueuedRaw pending{};
+    const MH_STATUS st = nr::hudcap::MethodHook<Fn>::queue_raw(fn, detour, real, &pending);
     if (st != MH_OK) {
         if (why) *why = std::string("direct state hook failed on ") + name + " (" + MH_StatusToString(st) + ")";
         return false;
     }
-    undo.push_back([fn, detour, real]() { nr::hudcap::MethodHook<Fn>::remove_raw(fn, detour, real); });
+    if (pending.queued_mh) {
+        any_queued = true;
+        cancels.push_back([pending]() { nr::hudcap::MethodHook<Fn>::cancel_raw(pending); });
+    }
+    if (pending.needs_commit) {
+        commits.push_back({name, [pending, fn, detour, real, &undo]() -> MH_STATUS {
+            const MH_STATUS commit_st = nr::hudcap::MethodHook<Fn>::commit_raw(pending);
+            if (commit_st == MH_OK)
+                undo.push_back([fn, detour, real]() { nr::hudcap::MethodHook<Fn>::remove_raw(fn, detour, real); });
+            return commit_st;
+        }});
+    }
     return true;
 }
 
@@ -952,46 +973,72 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
         }
     }
 
+    std::vector<std::function<void()>> cancels;
+    std::vector<HookCommit> commits;
     std::vector<std::function<void()>> undo;
+    bool any_queued = false;
+    void* hooked_cl_rel = nullptr;
     if (ok) {
-        ok = ok && install_core_method_fn(ca_reset_fn, &hk_ca_reset, &real_ca_reset, "Allocator::Reset", undo, why);
-        if (ok) {
-            ok = install_core_method_fn(ca_rel_fn, &hk_ca_release, &real_ca_release, "Allocator::Release", undo, why);
-            if (ok) g_hooked_ca_release_fn = ca_rel_fn;
-        }
-        ok = ok && install_core_method_fn(dev_cmd_sig_fn, &hk_dev_create_cmd_sig, &real_dev_create_cmd_sig, "CreateCommandSignature", undo, why);
-        ok = ok && install_core_method_fn(reset_fn, &hk_cl_reset, &real_cl_reset, "Reset", undo, why);
-        ok = ok && install_core_method_fn(clear_state_fn, &hk_cl_clear_state, &real_cl_clear_state, "ClearState", undo, why);
-        ok = ok && install_core_method_fn(set_pso_fn, &hk_cl_set_pso, &real_cl_set_pso, "SetPipelineState", undo, why);
-        ok = ok && install_core_method_fn(exec_bundle_fn, &hk_cl_exec_bundle, &real_cl_exec_bundle, "ExecuteBundle", undo, why);
-        ok = ok && install_core_method_fn(set_heaps_fn, &hk_cl_set_heaps, &real_cl_set_heaps, "SetDescriptorHeaps", undo, why);
-        ok = ok && install_core_method_fn(set_compute_rs_fn, &hk_cl_set_compute_rs, &real_cl_set_compute_rs, "SetComputeRootSignature", undo, why);
-        ok = ok && install_core_method_fn(set_compute_table_fn, &hk_cl_set_compute_table, &real_cl_set_compute_table, "SetComputeRootDescriptorTable", undo, why);
-        ok = ok && install_core_method_fn(set_compute_const_fn, &hk_cl_set_compute_const, &real_cl_set_compute_const, "SetComputeRoot32BitConstant", undo, why);
-        ok = ok && install_core_method_fn(set_compute_consts_fn, &hk_cl_set_compute_consts, &real_cl_set_compute_consts, "SetComputeRoot32BitConstants", undo, why);
-        ok = ok && install_core_method_fn(set_compute_cbv_fn, &hk_cl_set_compute_cbv, &real_cl_set_compute_cbv, "SetComputeRootConstantBufferView", undo, why);
-        ok = ok && install_core_method_fn(set_compute_srv_fn, &hk_cl_set_compute_srv, &real_cl_set_compute_srv, "SetComputeRootShaderResourceView", undo, why);
-        ok = ok && install_core_method_fn(set_compute_uav_fn, &hk_cl_set_compute_uav, &real_cl_set_compute_uav, "SetComputeRootUnorderedAccessView", undo, why);
-        ok = ok && install_core_method_fn(exec_indirect_fn, &hk_cl_exec_indirect, &real_cl_exec_indirect, "ExecuteIndirect", undo, why);
-        if (ok && cl_rel_fn != g_hooked_ca_release_fn) {
-            ok = install_core_method_fn(cl_rel_fn, &hk_cl_release, &real_cl_release, "CommandList::Release", undo, why);
-            if (ok) g_hooked_cl_release_fn = cl_rel_fn;
+        ok = ok && queue_core_method_fn(ca_reset_fn, &hk_ca_reset, &real_ca_reset, "Allocator::Reset", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(ca_rel_fn, &hk_ca_release, &real_ca_release, "Allocator::Release", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(dev_cmd_sig_fn, &hk_dev_create_cmd_sig, &real_dev_create_cmd_sig, "CreateCommandSignature", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(reset_fn, &hk_cl_reset, &real_cl_reset, "Reset", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(clear_state_fn, &hk_cl_clear_state, &real_cl_clear_state, "ClearState", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_pso_fn, &hk_cl_set_pso, &real_cl_set_pso, "SetPipelineState", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(exec_bundle_fn, &hk_cl_exec_bundle, &real_cl_exec_bundle, "ExecuteBundle", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_heaps_fn, &hk_cl_set_heaps, &real_cl_set_heaps, "SetDescriptorHeaps", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_compute_rs_fn, &hk_cl_set_compute_rs, &real_cl_set_compute_rs, "SetComputeRootSignature", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_compute_table_fn, &hk_cl_set_compute_table, &real_cl_set_compute_table, "SetComputeRootDescriptorTable", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_compute_const_fn, &hk_cl_set_compute_const, &real_cl_set_compute_const, "SetComputeRoot32BitConstant", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_compute_consts_fn, &hk_cl_set_compute_consts, &real_cl_set_compute_consts, "SetComputeRoot32BitConstants", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_compute_cbv_fn, &hk_cl_set_compute_cbv, &real_cl_set_compute_cbv, "SetComputeRootConstantBufferView", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_compute_srv_fn, &hk_cl_set_compute_srv, &real_cl_set_compute_srv, "SetComputeRootShaderResourceView", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(set_compute_uav_fn, &hk_cl_set_compute_uav, &real_cl_set_compute_uav, "SetComputeRootUnorderedAccessView", cancels, commits, undo, any_queued, why);
+        ok = ok && queue_core_method_fn(exec_indirect_fn, &hk_cl_exec_indirect, &real_cl_exec_indirect, "ExecuteIndirect", cancels, commits, undo, any_queued, why);
+        if (ok && cl_rel_fn != ca_rel_fn) {
+            ok = queue_core_method_fn(cl_rel_fn, &hk_cl_release, &real_cl_release, "CommandList::Release", cancels, commits, undo, any_queued, why);
+            if (ok) hooked_cl_rel = cl_rel_fn;
         }
         if (ok && has_cl4) {
-            ok = install_core_method_fn(cl4_pso1_fn, &hk_cl_set_pso1, &real_cl_set_pso1, "SetPipelineState1", undo, why);
+            ok = queue_core_method_fn(cl4_pso1_fn, &hk_cl_set_pso1, &real_cl_set_pso1, "SetPipelineState1", cancels, commits, undo, any_queued, why);
         }
-        ok = ok && install_core_method_fn(dev_create_cl_fn, &hk_dev_create_cl, &real_dev_create_cl, "CreateCommandList", undo, why);
+        ok = ok && queue_core_method_fn(dev_create_cl_fn, &hk_dev_create_cl, &real_dev_create_cl, "CreateCommandList", cancels, commits, undo, any_queued, why);
         if (ok && has_dev4) {
-            ok = install_core_method_fn(dev4_create_cl1_fn, &hk_dev4_create_cl1, &real_dev4_create_cl1, "CreateCommandList1", undo, why);
+            ok = queue_core_method_fn(dev4_create_cl1_fn, &hk_dev4_create_cl1, &real_dev4_create_cl1, "CreateCommandList1", cancels, commits, undo, any_queued, why);
         }
-        ok = ok && install_core_method_fn(queue_exec_fn, &hk_queue_execute, &real_queue_execute, "ExecuteCommandLists", undo, why);
-        if (ok && q_rel_fn != g_hooked_ca_release_fn && q_rel_fn != g_hooked_cl_release_fn) {
-            ok = install_core_method_fn(q_rel_fn, &hk_queue_release, &real_queue_release, "CommandQueue::Release", undo, why);
+        ok = ok && queue_core_method_fn(queue_exec_fn, &hk_queue_execute, &real_queue_execute, "ExecuteCommandLists", cancels, commits, undo, any_queued, why);
+        if (ok && q_rel_fn != ca_rel_fn && q_rel_fn != hooked_cl_rel) {
+            ok = queue_core_method_fn(q_rel_fn, &hk_queue_release, &real_queue_release, "CommandQueue::Release", cancels, commits, undo, any_queued, why);
+        }
+    }
+
+    bool apply_attempted = false;
+    if (ok && any_queued) {
+        nr::pe::set_diag_stage("direct: MH_ApplyQueued");
+        apply_attempted = true;
+        const MH_STATUS apply_st = MH_ApplyQueued();
+        if (apply_st != MH_OK) {
+            ok = false;
+            if (why) *why = std::string("direct state hooks MH_ApplyQueued failed (") + MH_StatusToString(apply_st) + ")";
+        }
+    }
+
+    if (ok) {
+        for (const auto& c : commits) {
+            nr::pe::set_diag_stage(c.name);
+            const MH_STATUS commit_st = c.fn();
+            if (commit_st != MH_OK) {
+                ok = false;
+                if (why) *why = std::string("direct state hook commit failed on ") + c.name + " (" + MH_StatusToString(commit_st) + ")";
+                break;
+            }
         }
     }
 
     if (!ok) {
         for (auto it = undo.rbegin(); it != undo.rend(); ++it) (*it)();
+        for (auto it = cancels.rbegin(); it != cancels.rend(); ++it) (*it)();
+        if (apply_attempted) MH_ApplyQueued();
         g_hooked_ca_release_fn = nullptr;
         g_hooked_cl_release_fn = nullptr;
         g_hooked_cl_close_fn = nullptr;
@@ -1002,6 +1049,8 @@ bool install_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, std::string
         return false;
     }
 
+    g_hooked_ca_release_fn = ca_rel_fn;
+    g_hooked_cl_release_fn = hooked_cl_rel;
     g_hooked_cl_close_fn = close_fn;
     g_hooked_cl_reset_fn = reset_fn;
     g_failed_device.store(nullptr, std::memory_order_release);

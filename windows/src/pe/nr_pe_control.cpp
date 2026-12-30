@@ -628,6 +628,13 @@ void asi_facts(const char* build, const char* frame_gen) {
     if (frame_gen) std::snprintf(s->frame_gen, sizeof s->frame_gen, "%s", frame_gen);
 }
 
+void route_state(const char* text) {
+    nr::control::Shared* s = shared();
+    if (!s) s = page();
+    std::snprintf(s->state, sizeof s->state, "%s", text ? text : "");
+    ++s->status_seq;
+}
+
 void hud_facts(const char* now, const char* why_game, const char* why_captured, const char* why_estimated) {
     nr::control::Shared* s = shared();
     if (!s) s = page();
@@ -759,6 +766,7 @@ void report(const Status& st) {
     }
     std::snprintf(s->screenshot, sizeof s->screenshot, "%s", nr::pe::screenshot::status());
     s->route = st.route;
+    if (st.route && s->state[0]) s->state[0] = 0;
     s->renodx = st.renodx;
     s->nr_on = st.nr_on;
     s->gpu_ms = st.gpu_ms;

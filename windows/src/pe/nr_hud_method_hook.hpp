@@ -114,6 +114,124 @@ template<class R, class... A> struct MethodHook<R(STDMETHODCALLTYPE*)(A...)> {
         return MH_OK;
     }
 
+    struct QueuedRaw {
+        void* target = nullptr;
+        size_t slot_index = kMaxSlots;
+        Fn detour = nullptr;
+        Fn* out_next = nullptr;
+        bool queued_mh = false;
+        bool needs_commit = false;
+    };
+
+    static MH_STATUS queue_raw(void* target, Fn detour, Fn* out_next, QueuedRaw* out) {
+        if (out) *out = QueuedRaw{};
+        if (!target || !detour || !out) return MH_ERROR_NOT_CREATED;
+        const MH_STATUS init = ensure_init();
+        if (init != MH_OK) return init;
+
+        std::lock_guard<std::mutex> lock(mutex);
+        constexpr auto entries = entry_detours(std::make_index_sequence<kMaxSlots>{});
+        constexpr auto stages_tbl = all_stage_fns(std::make_index_sequence<kMaxSlots>{});
+
+        for (size_t i = 0; i < slots.size(); ++i) {
+            Slot& s = slots[i];
+            if (s.target != target) continue;
+            const size_t d = s.depth.load(std::memory_order_relaxed);
+            const Fn orig = s.original.load(std::memory_order_acquire);
+            for (size_t k = 0; k < d; ++k) {
+                if (s.stages[k].raw.load(std::memory_order_relaxed) == detour) {
+                    if (out_next && !load_next(out_next))
+                        store_next(out_next, (k == 0) ? orig : stages_tbl[i][k - 1]);
+                    return MH_OK;
+                }
+            }
+            if (d == 0) {
+                const MH_STATUS st = MH_QueueEnableHook(target);
+                if (st != MH_OK) return st;
+                *out = QueuedRaw{target, i, detour, out_next, true, true};
+                return MH_OK;
+            }
+            bool has_room = d < kMaxStages;
+            if (!has_room) {
+                for (size_t k = 0; k < kMaxStages; ++k) {
+                    if (s.stages[k].handler.load(std::memory_order_relaxed) == nullptr &&
+                        s.stages[k].raw.load(std::memory_order_relaxed) == nullptr) {
+                        has_room = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_room) return MH_ERROR_MEMORY_ALLOC;
+            *out = QueuedRaw{target, i, detour, out_next, false, true};
+            return MH_OK;
+        }
+
+        for (size_t i = 0; i < slots.size(); ++i) {
+            Slot& s = slots[i];
+            if (s.target) continue;
+            void* orig_tmp = nullptr;
+            MH_STATUS status = MH_CreateHook(target, reinterpret_cast<void*>(entries[i]), &orig_tmp);
+            if (status != MH_OK || !orig_tmp) {
+                if (status == MH_OK) {
+                    MH_RemoveHook(target);
+                    status = MH_ERROR_NOT_CREATED;
+                }
+                return status;
+            }
+            const Fn orig = reinterpret_cast<Fn>(orig_tmp);
+            s.original.store(orig, std::memory_order_release);
+            s.depth.store(0, std::memory_order_release);
+            s.target = target;
+            status = MH_QueueEnableHook(target);
+            if (status != MH_OK) return status;
+            *out = QueuedRaw{target, i, detour, out_next, true, true};
+            return MH_OK;
+        }
+        return MH_ERROR_MEMORY_ALLOC;
+    }
+
+    static MH_STATUS commit_raw(const QueuedRaw& q) {
+        if (!q.needs_commit || !q.target || !q.detour || q.slot_index >= slots.size()) return MH_OK;
+        std::lock_guard<std::mutex> lock(mutex);
+        constexpr auto stages_tbl = all_stage_fns(std::make_index_sequence<kMaxSlots>{});
+        Slot& s = slots[q.slot_index];
+        if (s.target != q.target) return MH_ERROR_NOT_CREATED;
+        const size_t d = s.depth.load(std::memory_order_relaxed);
+        const Fn orig = s.original.load(std::memory_order_acquire);
+        for (size_t k = 0; k < d; ++k) {
+            if (s.stages[k].raw.load(std::memory_order_relaxed) == q.detour) {
+                if (q.out_next && !load_next(q.out_next))
+                    store_next(q.out_next, (k == 0) ? orig : stages_tbl[q.slot_index][k - 1]);
+                return MH_OK;
+            }
+        }
+        size_t idx = d;
+        if (idx >= kMaxStages) {
+            idx = kMaxStages;
+            for (size_t k = 0; k < kMaxStages; ++k) {
+                if (s.stages[k].handler.load(std::memory_order_relaxed) == nullptr &&
+                    s.stages[k].raw.load(std::memory_order_relaxed) == nullptr) {
+                    idx = k;
+                    break;
+                }
+            }
+            if (idx >= kMaxStages) return MH_ERROR_MEMORY_ALLOC;
+        }
+        const Fn next_fn = (idx == 0) ? orig : stages_tbl[q.slot_index][idx - 1];
+        if (q.out_next) store_next(q.out_next, next_fn);
+        publish_stage(s.stages[idx], nullptr, q.detour);
+        if (idx == d) s.depth.store(d + 1, std::memory_order_release);
+        return MH_OK;
+    }
+
+    static void cancel_raw(const QueuedRaw& q) {
+        if (!q.queued_mh || !q.target || q.slot_index >= slots.size()) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        Slot& s = slots[q.slot_index];
+        if (s.target == q.target && s.depth.load(std::memory_order_relaxed) == 0)
+            MH_QueueDisableHook(q.target);
+    }
+
 private:
     static void store_next(Fn* out_next, Fn value) {
 #if defined(__GNUC__) || defined(__clang__)
