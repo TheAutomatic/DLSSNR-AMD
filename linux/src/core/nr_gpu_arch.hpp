@@ -208,21 +208,44 @@ inline bool registry_amd_device_id(const uint8_t* luid, uint32_t reported_vendor
         if (c.first == 0x1002u) amd_devs.push_back(c.second);
     if (amd_devs.empty()) return false;
     const GpuArch first_arch = from_device_id(0x1002u, amd_devs[0]);
+    bool all_same = true;
     for (size_t i = 1; i < amd_devs.size(); ++i) {
         if (from_device_id(0x1002u, amd_devs[i]) != first_arch) {
-            conflict_how = "ambiguous AMD display adapters in Wine's device registry (";
-            for (size_t j = 0; j < amd_devs.size(); ++j) {
-                char buf[32];
-                std::snprintf(buf, sizeof buf, "%s1002:%04x=%s", j ? ", " : "",
-                              unsigned(amd_devs[j]), name(from_device_id(0x1002u, amd_devs[j])));
-                conflict_how += buf;
-            }
-            conflict_how += ")";
-            return false;
+            all_same = false;
+            break;
         }
     }
-    out_dev = amd_devs[0];
-    return true;
+    if (all_same) {
+        out_dev = amd_devs[0];
+        return true;
+    }
+    std::vector<uint32_t> supported_devs;
+    for (uint32_t dev : amd_devs) {
+        if (has_network(from_device_id(0x1002u, dev))) supported_devs.push_back(dev);
+    }
+    if (!supported_devs.empty()) {
+        const GpuArch sup_arch = from_device_id(0x1002u, supported_devs[0]);
+        bool sup_same = true;
+        for (size_t i = 1; i < supported_devs.size(); ++i) {
+            if (from_device_id(0x1002u, supported_devs[i]) != sup_arch) {
+                sup_same = false;
+                break;
+            }
+        }
+        if (sup_same) {
+            out_dev = supported_devs[0];
+            return true;
+        }
+    }
+    conflict_how = "ambiguous AMD display adapters in Wine's device registry (";
+    for (size_t j = 0; j < amd_devs.size(); ++j) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%s1002:%04x=%s", j ? ", " : "",
+                      unsigned(amd_devs[j]), name(from_device_id(0x1002u, amd_devs[j])));
+        conflict_how += buf;
+    }
+    conflict_how += ")";
+    return false;
 }
 #endif
 }  // namespace detail

@@ -79,20 +79,6 @@ std::atomic<int> g_frames_delay{0};            // ... and by how many frames its
 
 using nr::pe::log;
 
-// The GPU's architecture (nr_gpu_arch.hpp: PCI IDs, or dlssnr-amd.ini [GPU] Architecture by hand), asked of the
-// physical device once and kept (the raw recorders ask every frame).
-nr::arch::GpuArch host_arch(VkPhysicalDevice physical) {
-    if (!physical) return nr::arch::GpuArch::unknown;
-    static std::mutex mutex;
-    static std::map<VkPhysicalDevice, nr::arch::GpuArch> cache;
-    std::lock_guard<std::mutex> guard(mutex);
-    auto it = cache.find(physical);
-    if (it != cache.end()) return it->second;
-    const nr::arch::GpuArch a = nr::arch::of(physical);
-    cache.emplace(physical, a);
-    return a;
-}
-
 // `f` at the end of the scope unless disarmed: a command buffer of ours recorded and then not submitted (any early
 // return, or a failed submit) has its timing discarded (Session::Impl::discard_timing).
 template <class F> struct OnExit {
@@ -1241,6 +1227,20 @@ struct Session::Impl {
     uint32_t width{}, height{};
     VkFormat format{VK_FORMAT_UNDEFINED};
     DeviceHandles handles{};
+    VkPhysicalDevice cached_arch_phys = VK_NULL_HANDLE;
+    nr::arch::GpuArch cached_arch = nr::arch::GpuArch::unknown;
+    nr::arch::GpuArch session_arch() {
+        if (!handles.physical) return nr::arch::GpuArch::unknown;
+        if (cached_arch_phys != handles.physical) {
+            cached_arch = nr::arch::of(handles.physical);
+            cached_arch_phys = handles.physical;
+        }
+        return cached_arch;
+    }
+    void reset_arch_cache() {
+        cached_arch_phys = VK_NULL_HANDLE;
+        cached_arch = nr::arch::GpuArch::unknown;
+    }
     // Our own render-resolution image, handed to the upscaler in place of the
     // game's colour. Owned as a D3D12 resource so the upscaler can take it, and
     // used as a VkImage so the network can write it - the same allocation seen
@@ -3289,6 +3289,7 @@ bool Session::Impl::ensure_d3d12_device(ID3D12Device* device) {
     if (handles.valid() && access.valid()) return true;
     if (!handles.valid()) {
         handles = device_handles(device);
+        reset_arch_cache();
         if (!handles.valid()) {
             status = "no Vulkan device underneath; not running on vkd3d-proton";
             failed = true;
@@ -4208,7 +4209,7 @@ renodx::Stage* Session::Impl::renodx_stage(uint64_t feature, uint32_t w, uint32_
     if (e.spatial.active) sc.spatial = e.spatial;   // NRSpatialCompression: the packed grid (nw x nh its extent)
     HostDevice host{};
     host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
-    host.arch = host_arch(handles.physical);
+    host.arch = session_arch();
     host.queue = access.queue; host.queue_family = access.family;
     // a dynamic resolution: the same kind of stage at another size inside its capacity - resized in place (its images and
     // histories stay); else a new one, made for sizes up to the capacity
@@ -4558,7 +4559,7 @@ frame_reuse::Stage* Session::Impl::reuse_stage_for(VkCommandBuffer cmd, ReuseFie
         }
         HostDevice host{};
         host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
-        host.arch = host_arch(handles.physical);
+        host.arch = session_arch();
         host.queue = access.queue; host.queue_family = access.family;
         try {
             nr::vram::Scope kind(nr::vram::kRenoDX, -1);   // the RenoDX processing's memory, not a network's
@@ -6196,7 +6197,7 @@ bool Session::record_raw(ID3D12Device* device, ID3D12GraphicsCommandList* list, 
     if (!cmd) return false;
     HostDevice host{};
     host.instance = s.handles.instance; host.physical = s.handles.physical; host.device = s.handles.device;
-    host.arch = host_arch(s.handles.physical);
+    host.arch = s.session_arch();
     host.queue = s.access.queue; host.queue_family = s.access.family;
     const RawLookup lookup = [device](ID3D12Resource* r, D3D12_RESOURCE_STATES state, bool colour) {
         RawImage out{};
@@ -6239,7 +6240,7 @@ bool Session::record_raw_vk(VkCommandBuffer cmd, const RawRecorderVk& recorder) 
     if (!cmd || !recorder || !s.handles.valid() || !s.access.queue) return false;
     HostDevice host{};
     host.instance = s.handles.instance; host.physical = s.handles.physical; host.device = s.handles.device;
-    host.arch = host_arch(s.handles.physical);
+    host.arch = s.session_arch();
     host.queue = s.access.queue; host.queue_family = s.access.family;
     const auto everything = [&] {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -6291,7 +6292,7 @@ bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) 
     auto unsubmitted = on_exit([&s] { s.discard_timing(); });
     HostDevice host{};
     host.instance = s.handles.instance; host.physical = s.handles.physical; host.device = s.handles.device;
-    host.arch = host_arch(s.handles.physical);
+    host.arch = s.session_arch();
     host.queue = s.access.queue; host.queue_family = s.access.family;
     const auto everything = [&] {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -6376,6 +6377,7 @@ bool Session::Impl::dxvk_setup(IUnknown* device) {
     if (failed) return false;
     log("[nr] d3d11: asking DXVK for its Vulkan handles");
     handles = d3d11_handles(device, &dxvk);
+    reset_arch_cache();
     log("[nr] d3d11: instance %p physical %p device %p interop %p",
         static_cast<void*>(handles.instance), static_cast<void*>(handles.physical),
         static_cast<void*>(handles.device), static_cast<void*>(dxvk));
@@ -6702,7 +6704,10 @@ void Session::set_queue_lock(std::function<void()> lock, std::function<void()> u
 }
 
 void Session::set_vulkan_handles(const DeviceHandles& handles) {
-    if (handles.valid()) impl_->handles = handles;
+    if (handles.valid()) {
+        impl_->handles = handles;
+        impl_->reset_arch_cache();
+    }
 }
 
 void Session::run_waiting_parts(uint64_t present, VkQueue queue, uint32_t family) {

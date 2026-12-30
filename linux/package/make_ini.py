@@ -180,7 +180,7 @@ inspect = render("void write_inspect(", {"i": struct("InspectConfig")})[0]   # e
 hudfix = render("void write_hudfix(", {"h": struct("HudFixConfig")})[0]   # off (the struct's default)
 hudfix_addon = render("void write_hudfix(", {"h": dict(struct("HudFixConfig"), mode=0)})[0]   # off on the ReShade route
 nrcontrol = formats(body_of("void write_nrcontrol("))[0][0]   # NR Control's key (the OptiScaler route's menu)
-gpu = formats(body_of("void write_gpu("))[0][0]   # [GPU] Architecture (auto / rdna4 / rdna3)
+gpu = render("void write_gpu(", {"a": "auto"})[0]   # [GPU] Architecture (auto / rdna4 / rdna3)
 save = formats(body_of("void Config::save("))
 assert len(save) == 8, len(save)   # [DlssNr], six Pass<N> lines (none by default), own keys
 scope = dict(config, k=config["controls"], spatial=config["spatial"])
