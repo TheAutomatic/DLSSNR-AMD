@@ -11742,28 +11742,42 @@ bool d11_route_ready(ID3D11Device* device) {
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = g_d11.family;
+    const char* fail_step = nullptr;
+    VkResult vk_rc = VK_SUCCESS;
     VkCommandPool pool{};
-    bool made = rc == int(NVSDK_NGX_Result_Success) && !test_fault("d11_pool") &&
-                vkCreateCommandPool(hd.device, &pci, nullptr, &pool) == VK_SUCCESS;
+    bool made = rc == int(NVSDK_NGX_Result_Success);
+    if (made) {
+        vk_rc = test_fault("d11_pool") ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                       : vkCreateCommandPool(hd.device, &pci, nullptr, &pool);
+        if (vk_rc != VK_SUCCESS) { made = false; fail_step = "vkCreateCommandPool"; }
+    }
     if (made) {
         g_d11.pool = pool;
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = g_d11.pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = D11Route::kRing;
-        made = vkAllocateCommandBuffers(hd.device, &ai, g_d11.cmd) == VK_SUCCESS;
+        vk_rc = vkAllocateCommandBuffers(hd.device, &ai, g_d11.cmd);
+        if (vk_rc != VK_SUCCESS) { made = false; fail_step = "vkAllocateCommandBuffers"; }
         for (int i = 0; made && i < D11Route::kRing; ++i) {
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
             fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
             VkFence fence{};
-            made = vkCreateFence(hd.device, &fi, nullptr, &fence) == VK_SUCCESS;
-            if (made) g_d11.fence[i] = fence;
+            vk_rc = vkCreateFence(hd.device, &fi, nullptr, &fence);
+            if (vk_rc == VK_SUCCESS) g_d11.fence[i] = fence;
+            else { made = false; fail_step = "vkCreateFence"; }
         }
     }
     if (!made) {
         char msg[96];
-        std::snprintf(msg, sizeof msg, "D3D11 route init failed on DXVK (0x%08X)", unsigned(rc));
+        if (fail_step) {
+            std::snprintf(msg, sizeof msg, "D3D11 route DXVK %s failed (%d)", fail_step, int(vk_rc));
+            log("[nr] D3D11 route: %s failed on DXVK's device (%d); NR does not run - tried again in 5 s",
+                fail_step, int(vk_rc));
+        } else {
+            std::snprintf(msg, sizeof msg, "D3D11 route init failed on DXVK (0x%08X)", unsigned(rc));
+            log("[nr] D3D11 route: the model's Vulkan session or our command buffers could not be made on DXVK's device "
+                "(0x%08X); NR does not run - tried again in 5 s", unsigned(rc));
+        }
         nr::pe::control::route_state(msg);
-        log("[nr] D3D11 route: the model's Vulkan session or our command buffers could not be made on DXVK's device "
-            "(0x%08X); NR does not run - tried again in 5 s", unsigned(rc));
         g_d11.retry_ms = GetTickCount64() + 5000;   // what was made goes with d11_route_release before the next try
         interop->Release();
         return false;

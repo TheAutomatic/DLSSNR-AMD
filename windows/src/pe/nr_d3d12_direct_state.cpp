@@ -525,7 +525,10 @@ HRESULT STDMETHODCALLTYPE hk_cl_reset(ID3D12GraphicsCommandList* cl, ID3D12Comma
     if (SUCCEEDED(hr) && cl && !in_direct_or_peer_record()) {
         seal_list_recording(cl);
         note_list_alloc(cl, alloc);
-        direct_state_of(cl)->reset(pso);
+        if (g_hooks_installed.load(std::memory_order_acquire))
+            direct_state_of(cl)->reset(pso);
+        else
+            direct_state_of(cl)->valid = false;
     }
     return hr;
 }
@@ -692,7 +695,10 @@ HRESULT STDMETHODCALLTYPE hk_dev_create_cl(ID3D12Device* dev, UINT mask, D3D12_C
         ID3D12GraphicsCommandList* list = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list))) && list) {
             note_list_alloc(list, alloc);
-            direct_state_of(list)->reset(pso);
+            if (g_hooks_installed.load(std::memory_order_acquire))
+                direct_state_of(list)->reset(pso);
+            else
+                direct_state_of(list)->valid = false;
             list->Release();
         }
     }
@@ -706,7 +712,10 @@ HRESULT STDMETHODCALLTYPE hk_dev4_create_cl1(void* dev4, UINT mask, D3D12_COMMAN
         ID3D12GraphicsCommandList* list = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list))) && list) {
             note_list_alloc(list, nullptr);
-            direct_state_of(list)->reset(nullptr);
+            if (g_hooks_installed.load(std::memory_order_acquire))
+                direct_state_of(list)->reset(nullptr);
+            else
+                direct_state_of(list)->valid = false;
             list->Release();
         }
     }
