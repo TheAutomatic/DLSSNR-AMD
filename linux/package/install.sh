@@ -516,6 +516,40 @@ if [[ $small_fp8_optimized == 1 && $have_small_fp8 == 1 ]]; then
         small_fp8_opt_weights=1
     fi
 fi
+rdna3_silver_opt_weights=0
+if [[ $silver_opt_weights == 1 && -f "$here/CC_SILVER_AARDWOLD_OPTIMIZED/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.delta" ]]; then
+    # RDNA3 / RDNA3.5 (gfx11): the optimized network keeps the RDNA3 weights of the package's rdna3/ difference file
+    # (dlssnr-amd/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.bin; the runtime reads it on RDNA3, CC_SILVER_AARDWOLD_OPTIMIZED.bin on RDNA4).
+    echo "Making CC_SILVER_AARDWOLD_OPTIMIZED's RDNA3 weights ..."
+    silver_r3_tmp=$(mktemp -d)
+    trap 'rm -rf -- ${silver_opt_tmp:+"$silver_opt_tmp"} ${small_fp8_opt_tmp:+"$small_fp8_opt_tmp"} ${silver_r3_tmp:+"$silver_r3_tmp"} ${small_fp8_r3_tmp:+"$small_fp8_r3_tmp"}; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
+    if ! python3 "$here/CC_SILVER_AARDWOLD_OPTIMIZED/delta_weights.py" apply "${model_src:-$pkg_model}" \
+            "$here/CC_SILVER_AARDWOLD_OPTIMIZED/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.delta" "$silver_r3_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" > "$silver_r3_tmp/log.txt" 2>&1; then
+        cat -- "$silver_r3_tmp/log.txt" >&2
+        exit 1
+    elif [[ "$(sha256sum -- "$silver_r3_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" | cut -d' ' -f1)" != \
+            "$(cut -d' ' -f1 "$here/CC_SILVER_AARDWOLD_OPTIMIZED/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256")" ]]; then
+        echo "CC_SILVER_AARDWOLD_OPTIMIZED RDNA3 weights checksum mismatch." >&2; exit 1
+    else
+        rdna3_silver_opt_weights=1
+    fi
+fi
+rdna3_small_fp8_opt_weights=0
+if [[ $small_fp8_opt_weights == 1 && -f "$here/CC_SMALL_FP8_OPTIMIZED/rdna3/CC_SMALL_FP8_OPTIMIZED.delta" ]]; then
+    echo "Making CC_SMALL_FP8_OPTIMIZED's RDNA3 weights ..."
+    small_fp8_r3_tmp=$(mktemp -d)
+    trap 'rm -rf -- ${silver_opt_tmp:+"$silver_opt_tmp"} ${small_fp8_opt_tmp:+"$small_fp8_opt_tmp"} ${silver_r3_tmp:+"$silver_r3_tmp"} ${small_fp8_r3_tmp:+"$small_fp8_r3_tmp"}; [[ -n "${model_tmp:-}" ]] && rm -rf -- "$model_tmp"; rm -f -- "$pkg_model.part" "$pkg_small_fp8.part"' EXIT
+    if ! python3 "$here/CC_SMALL_FP8_OPTIMIZED/delta_weights.py" apply "${small_fp8_src:-$pkg_small_fp8}" \
+            "$here/CC_SMALL_FP8_OPTIMIZED/rdna3/CC_SMALL_FP8_OPTIMIZED.delta" "$small_fp8_r3_tmp/CC_SMALL_FP8_OPTIMIZED.bin" > "$small_fp8_r3_tmp/log.txt" 2>&1; then
+        cat -- "$small_fp8_r3_tmp/log.txt" >&2
+        exit 1
+    elif [[ "$(sha256sum -- "$small_fp8_r3_tmp/CC_SMALL_FP8_OPTIMIZED.bin" | cut -d' ' -f1)" != \
+            "$(cut -d' ' -f1 "$here/CC_SMALL_FP8_OPTIMIZED/rdna3/CC_SMALL_FP8_OPTIMIZED.bin.sha256")" ]]; then
+        echo "CC_SMALL_FP8_OPTIMIZED RDNA3 weights checksum mismatch." >&2; exit 1
+    else
+        rdna3_small_fp8_opt_weights=1
+    fi
+fi
 if [[ $small_fp8_opt_weights == 0 && $model == CC_SMALL_FP8_OPTIMIZED ]]; then
     echo "CC_SMALL_FP8_OPTIMIZED weights are missing." >&2; exit 1
 fi
@@ -540,6 +574,8 @@ put_tree "$here/dlssnr-amd" dlssnr-amd
 [[ -n "$small_fp8_src" ]] && cp -- "$small_fp8_src" "$game/dlssnr-amd/CC_SMALL_FP8.bin"
 [[ $small_fp8_opt_weights == 1 ]] && mv -- "$small_fp8_opt_tmp/CC_SMALL_FP8_OPTIMIZED.bin" "$game/dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin"
 [[ $silver_opt_weights == 1 ]] && mv -- "$silver_opt_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" "$game/dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin"
+[[ $rdna3_small_fp8_opt_weights == 1 ]] && mv -- "$small_fp8_r3_tmp/CC_SMALL_FP8_OPTIMIZED.bin" "$game/dlssnr-amd/rdna3/CC_SMALL_FP8_OPTIMIZED.bin"
+[[ $rdna3_silver_opt_weights == 1 ]] && mv -- "$silver_r3_tmp/CC_SILVER_AARDWOLD_OPTIMIZED.bin" "$game/dlssnr-amd/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED.bin"
 
 case "$kind" in
     optiscaler)

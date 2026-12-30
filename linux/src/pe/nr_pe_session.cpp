@@ -21,6 +21,7 @@
 #include <windows.h>
 #include "nr_pe_watchdog.hpp"
 #include "nr_pe_vkdevice.hpp"
+#include "nr_gpu_arch.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -36,6 +37,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -76,6 +78,20 @@ std::atomic<int> g_next_frames_delay{0};
 std::atomic<int> g_frames_delay{0};            // ... and by how many frames its pictures came late then (1, or 2 two-sided)
 
 using nr::pe::log;
+
+// The GPU's architecture (nr_gpu_arch.hpp: PCI IDs, or dlssnr-amd.ini [GPU] Architecture by hand), asked of the
+// physical device once and kept (the raw recorders ask every frame).
+nr::arch::GpuArch host_arch(VkPhysicalDevice physical) {
+    if (!physical) return nr::arch::GpuArch::unknown;
+    static std::mutex mutex;
+    static std::map<VkPhysicalDevice, nr::arch::GpuArch> cache;
+    std::lock_guard<std::mutex> guard(mutex);
+    auto it = cache.find(physical);
+    if (it != cache.end()) return it->second;
+    const nr::arch::GpuArch a = nr::arch::of(physical);
+    cache.emplace(physical, a);
+    return a;
+}
 
 // `f` at the end of the scope unless disarmed: a command buffer of ours recorded and then not submitted (any early
 // return, or a failed submit) has its timing discarded (Session::Impl::discard_timing).
@@ -2694,6 +2710,7 @@ RuntimeConfig Session::Impl::make_config(uint32_t w, uint32_t h, VkFormat f) con
 HostDevice Session::Impl::make_host() const {
     HostDevice host{};
     host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
+    host.arch = handles.physical ? nr::arch::of(handles.physical) : nr::arch::GpuArch::unknown;
     vkdevice::note_gpu(handles.physical);   // NR Control's header: the GPU the network is built on
     // A real queue and its real family. Construction submits the weight upload
     // and waits for it; the game is submitting to the same underlying VkQueue,
@@ -3038,24 +3055,35 @@ void Session::Impl::resize_history_poll() {
 void Session::Impl::check_availability() {
     if (!handles.device) return;
     availability_checked = true;
-    auto exists = [&](const char* rel) {
+    auto exists = [&](const std::string& rel) {
         const DWORD a = nr::u8::attributes((root + "\\" + rel).c_str());
         return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
     };
+    const nr::arch::Identity gid = nr::arch::identify(handles.physical);
+    if (!nr::arch::has_network(gid.arch)) {
+        const std::string why = "NR has no network for this GPU's architecture (" + nr::arch::describe(gid) + ")";
+        for (int n = 0; n < nr::kNetworkChoices; ++n) net_switch.unavailable(n, why);
+        return;
+    }
+    const bool rdna3 = gid.arch == nr::arch::GpuArch::rdna3;
+    const std::string spv = rdna3 ? "dlssnr-amd\\rdna3\\" : "dlssnr-amd\\";
     if (!exists("dlssnr-amd\\CC_SMALL_FP8.bin"))
         net_switch.unavailable(nr::kSmallFp8, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.sh --dll)");
     if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
         net_switch.unavailable(nr::kSilverAardwold, "the model file is missing (run install.sh again)");
-    if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED\\shaders\\block-routes.txt"))
+    const std::string wdir = rdna3 ? "dlssnr-amd\\rdna3\\" : "dlssnr-amd\\";
+    if (!exists(spv + (rdna3 ? "CC_SMALL_FP8_OPTIMIZED\\shaders\\fixed-attention.txt"
+                              : "CC_SMALL_FP8_OPTIMIZED\\shaders\\block-routes.txt")))
         net_switch.unavailable(nr::kSmallFp8Optimized, "not installed (run install.sh again)");
-    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED.bin"))
-        net_switch.unavailable(nr::kSmallFp8Optimized, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.sh --dll)");
+    else if (!exists(wdir + "CC_SMALL_FP8_OPTIMIZED.bin"))
+        net_switch.unavailable(nr::kSmallFp8Optimized, rdna3 ? "its RDNA3 weights were not made at install (run install.sh again)"
+                                                             : "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.sh --dll)");
     // CC_SILVER_AARDWOLD_OPTIMIZED has a single network.
     if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "the model file is missing (run install.sh again)");
-    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED\\shaders\\block-routes.txt"))
+    else if (!exists(spv + "CC_SILVER_AARDWOLD_OPTIMIZED\\shaders\\block-routes.txt"))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "not installed (run install.sh again)");
-    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED.bin"))
+    else if (!exists(wdir + "CC_SILVER_AARDWOLD_OPTIMIZED.bin"))
         net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "its weights were not made at install (run install.sh again)");
 }
 
@@ -3705,6 +3733,7 @@ Session::State Session::state() const {
     s.wilsjo2_exposure = m.w2_facts.exposure; s.wilsjo2_asked = m.w2_facts.asked; s.wilsjo2_mode = m.w2_facts.mode;
     s.wilsjo2_passes = m.w2_facts.passes; s.wilsjo2_white = m.w2_facts.white; s.wilsjo2_history = m.w2_facts.history;
     s.motion_without_depth = m.runtime ? m.runtime->motion_without_depth() : m.net_switch.file().motion_without_depth;
+    s.gpu_rdna3 = m.handles.physical && nr::arch::of(m.handles.physical) == nr::arch::GpuArch::rdna3;
     s.building = m.building && !m.build_plan;   // a plan is no network to wait for
     s.passed = !m.last_ok || (!m.last_interop_error.empty() && m.status == m.last_interop_error);
     if (s.passed) s.status = m.status;
@@ -3912,7 +3941,9 @@ void Session::set_raw_call(bool raw) {
 }
 bool Session::style_grade_active() const { return impl_->net_switch.file().style_grade; }
 bool Session::style_grade_accelerated() const {
-    return impl_->net_switch.file().style_grade && impl_->net_switch.file().style_grade_accel;
+    if (impl_->runtime) return impl_->runtime->style_grade_accelerated();
+    const bool rdna3 = impl_->handles.physical && nr::arch::of(impl_->handles.physical) == nr::arch::GpuArch::rdna3;
+    return !rdna3 && impl_->net_switch.file().style_grade && impl_->net_switch.file().style_grade_accel;
 }
 
 bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
@@ -4177,6 +4208,7 @@ renodx::Stage* Session::Impl::renodx_stage(uint64_t feature, uint32_t w, uint32_
     if (e.spatial.active) sc.spatial = e.spatial;   // NRSpatialCompression: the packed grid (nw x nh its extent)
     HostDevice host{};
     host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
+    host.arch = host_arch(handles.physical);
     host.queue = access.queue; host.queue_family = access.family;
     // a dynamic resolution: the same kind of stage at another size inside its capacity - resized in place (its images and
     // histories stay); else a new one, made for sizes up to the capacity
@@ -4526,6 +4558,7 @@ frame_reuse::Stage* Session::Impl::reuse_stage_for(VkCommandBuffer cmd, ReuseFie
         }
         HostDevice host{};
         host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
+        host.arch = host_arch(handles.physical);
         host.queue = access.queue; host.queue_family = access.family;
         try {
             nr::vram::Scope kind(nr::vram::kRenoDX, -1);   // the RenoDX processing's memory, not a network's
@@ -5362,7 +5395,9 @@ public:
     bool has_il() const override { return !s_.w2_stage || s_.w2_stage->has_il(); }
     bool style_graded() const override { return s_.net_switch.file().style_grade; }
     bool style_grade_accelerated() const override {
-        return s_.net_switch.file().style_grade && s_.net_switch.file().style_grade_accel;
+        if (s_.runtime) return s_.runtime->style_grade_accelerated();
+        const bool rdna3 = s_.handles.physical && nr::arch::of(s_.handles.physical) == nr::arch::GpuArch::rdna3;
+        return !rdna3 && s_.net_switch.file().style_grade && s_.net_switch.file().style_grade_accel;
     }
     bool stage_failed() const override { return !s_.w2_stage; }
     nr::wilsjo2::PassReady pass(uint32_t, const nr::wilsjo2::PassControls&, uint32_t, uint32_t) override {
@@ -6161,6 +6196,7 @@ bool Session::record_raw(ID3D12Device* device, ID3D12GraphicsCommandList* list, 
     if (!cmd) return false;
     HostDevice host{};
     host.instance = s.handles.instance; host.physical = s.handles.physical; host.device = s.handles.device;
+    host.arch = host_arch(s.handles.physical);
     host.queue = s.access.queue; host.queue_family = s.access.family;
     const RawLookup lookup = [device](ID3D12Resource* r, D3D12_RESOURCE_STATES state, bool colour) {
         RawImage out{};
@@ -6203,6 +6239,7 @@ bool Session::record_raw_vk(VkCommandBuffer cmd, const RawRecorderVk& recorder) 
     if (!cmd || !recorder || !s.handles.valid() || !s.access.queue) return false;
     HostDevice host{};
     host.instance = s.handles.instance; host.physical = s.handles.physical; host.device = s.handles.device;
+    host.arch = host_arch(s.handles.physical);
     host.queue = s.access.queue; host.queue_family = s.access.family;
     const auto everything = [&] {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -6254,6 +6291,7 @@ bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) 
     auto unsubmitted = on_exit([&s] { s.discard_timing(); });
     HostDevice host{};
     host.instance = s.handles.instance; host.physical = s.handles.physical; host.device = s.handles.device;
+    host.arch = host_arch(s.handles.physical);
     host.queue = s.access.queue; host.queue_family = s.access.family;
     const auto everything = [&] {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
