@@ -1349,7 +1349,6 @@ bool explicit_space(IDXGISwapChain* sc, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYP
     uint64_t best_serial = 0;
     DXGI_COLOR_SPACE_TYPE best_space{};
     for (size_t i = 0; i < vis_n; ++i) {
-        const bool is_self = i < self_n;
         const auto it = g_spaces.find(visited[i]);
         if (it == g_spaces.end()) continue;
         const auto stored = it->second.value;
@@ -1359,7 +1358,8 @@ bool explicit_space(IDXGISwapChain* sc, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYP
             (stored == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
              format != DXGI_FORMAT_R16G16B16A16_FLOAT);
         if (incompatible) {
-            if (is_self) g_spaces.erase(it);
+            // Only clear the queried swap chain's own entry; never erase unwrapped inner chains or linked peers.
+            if (i == 0) g_spaces.erase(it);
             continue;
         }
         if (!found || it->second.serial > best_serial) {
@@ -2746,22 +2746,16 @@ void set_colour_space(IDXGISwapChain* sc, int space, const char* source) {
 }
 void new_swapchain(IDXGISwapChain* sc, uint64_t before_create) {
     if (!sc) return;
-    uintptr_t keys[5]{};
-    const size_t n = collect_colour_keys(sc, keys);
-    if (!n) return;
+    const uintptr_t key = colour_key(sc);
+    if (!key) return;
     {
         std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        for (size_t i = 0; i < n; ++i) {
-            const auto it = g_spaces.find(keys[i]);
-            // A nested factory or proxy may already have set the new chain's space.
-            if (it != g_spaces.end() && it->second.serial <= before_create) g_spaces.erase(it);
-        }
+        const auto it = g_spaces.find(key);
+        // A nested factory or proxy may already have set the new chain's space.
+        if (it != g_spaces.end() && it->second.serial <= before_create) g_spaces.erase(it);
         g_colour_links.erase(std::remove_if(g_colour_links.begin(), g_colour_links.end(),
-                                            [&](const ColourLink& e) {
-                                                if (e.serial > before_create) return false;
-                                                for (size_t i = 0; i < n; ++i)
-                                                    if (e.a == keys[i] || e.b == keys[i]) return true;
-                                                return false;
+                                            [key, before_create](const ColourLink& e) {
+                                                return e.serial <= before_create && (e.a == key || e.b == key);
                                             }),
                              g_colour_links.end());
     }

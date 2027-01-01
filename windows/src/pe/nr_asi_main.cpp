@@ -1557,29 +1557,11 @@ struct GuideSet {
     // submission (g_capture_lock): the game's list it was recorded on until that list is executed; then the queue it
     // ran on and our tracker's signal after it
     ID3D12CommandList* list = nullptr;
+    nr::gpu::Ticket list_ticket;
     ID3D12CommandQueue* queue = nullptr;
     ID3D12Fence* fence = nullptr;
     uint64_t value = 0;
 };
-bool order_guide(const GuideSet& guide, ID3D12CommandQueue* queue, bool can_wait, ID3D12CommandList* same_list = nullptr) {
-    if (!guide.serial || guide.pending_evaluate) return false;
-    if (same_list && guide.list && nr::pe::split::unwrap_d3d12_object(same_list) == guide.list) return true;
-    if (!queue || !guide.queue || guide.list) return false;
-    ID3D12CommandQueue* const real_queue = nr::pe::split::unwrap_d3d12_object(queue);
-    if (guide.queue == real_queue) return true;
-    if (!guide.fence || !guide.value) return false;
-    const uint64_t done = guide.fence->GetCompletedValue();
-    if (done == UINT64_MAX) return false;
-    if (done >= guide.value) return true;
-    if (!can_wait) return false;
-    const HRESULT hr = real_queue->Wait(guide.fence, guide.value);
-    if (FAILED(hr)) {
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true)) log("[nr] Present guide queue wait failed (0x%08lX)", (unsigned long)hr);
-        return false;
-    }
-    return true;
-}
 struct PresentLayer {
     uint8_t input_age=0;                          // a Present layer's own
     Feature* nr = nullptr;                     // RenoDX: its model feature at the back buffer's extent
@@ -1715,6 +1697,42 @@ PresentPath g_present;                         // under g_lock, except `sets` su
 std::mutex g_dlssg_lock;                       // leaf lock for g_present.screen, g_present.dlssg_* and g_dlssg_queue; never takes g_lock
 std::mutex g_capture_lock;                     // GuideSet's submission fields; never held across ExecuteCommandLists
 std::map<ID3D12CommandQueue*, std::pair<ID3D12Fence*, uint64_t>> g_trackers;   // our fence on each queue (g_capture_lock)
+
+bool order_guide(const GuideSet& guide, ID3D12CommandQueue* queue, bool can_wait,
+                 ID3D12CommandList* same_list = nullptr, const nr::gpu::Ticket& same_ticket = {}) {
+    if (!guide.serial || guide.pending_evaluate) return false;
+    ID3D12CommandList* g_list = nullptr;
+    nr::gpu::Ticket g_ticket;
+    ID3D12CommandQueue* g_queue = nullptr;
+    ID3D12Fence* g_fence = nullptr;
+    uint64_t g_value = 0;
+    {
+        std::lock_guard<std::mutex> cg(g_capture_lock);
+        g_list = guide.list;
+        g_ticket = guide.list_ticket;
+        g_queue = guide.queue;
+        g_fence = guide.fence;
+        g_value = guide.value;
+    }
+    if (same_list && g_list && same_ticket && g_ticket &&
+        nr::pe::split::unwrap_d3d12_object(same_list) == g_list && same_ticket == g_ticket)
+        return true;
+    if ((!queue && can_wait) || !g_queue || g_list) return false;
+    ID3D12CommandQueue* const real_queue = queue ? nr::pe::split::unwrap_d3d12_object(queue) : nullptr;
+    if (can_wait && g_queue == real_queue) return true;
+    if (!g_fence || !g_value) return false;
+    const uint64_t done = g_fence->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    if (done >= g_value) return true;
+    if (!can_wait) return false;
+    const HRESULT hr = real_queue->Wait(g_fence, g_value);
+    if (FAILED(hr)) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) log("[nr] Present guide queue wait failed (0x%08lX)", (unsigned long)hr);
+        return false;
+    }
+    return true;
+}
 
 bool aspect_matches(uint32_t sw, uint32_t sh, uint32_t tw, uint32_t th) {   // present_path.hpp PresentAspectMatches
     return sw && sh && tw && th && std::abs(double(sw) * th - double(tw) * sh) <= 0.01 * double(tw) * sh;
@@ -2003,8 +2021,11 @@ void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
     target->captured_ms = now_ms;
     target->out_w = f.out_w;
     target->out_h = f.out_h;
+    ID3D12CommandList* const real_cmd = nr::pe::split::unwrap_d3d12_object(static_cast<ID3D12CommandList*>(cmd));
+    const nr::gpu::Ticket list_ticket = nr::gpu::find(real_cmd);
     std::lock_guard<std::mutex> guard(g_capture_lock);
-    target->list = nr::pe::split::unwrap_d3d12_object(static_cast<ID3D12CommandList*>(cmd));
+    target->list = real_cmd;
+    target->list_ticket = list_ticket;
     target->queue = nullptr;
     target->fence = nullptr;
     target->value = 0;
@@ -2056,8 +2077,22 @@ void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* co
     bool any = false;
     for (GuideSet& s : g_present.sets) {
         if (!s.list) continue;
-        for (unsigned i = 0; i < count; ++i)
-            if (nr::pe::split::unwrap_d3d12_object(lists[i]) == s.list) { s.list = nullptr; s.queue = real_queue; any = true; break; }
+        for (unsigned i = 0; i < count; ++i) {
+            ID3D12CommandList* const rl = nr::pe::split::unwrap_d3d12_object(lists[i]);
+            if (rl != s.list) continue;
+            const auto cur = nr::gpu::find(rl);
+            if (s.list_ticket && cur != s.list_ticket) {
+                // The list was Reset or released before submission; discard the unsubmitted capture.
+                s.list = nullptr;
+                s.list_ticket.reset();
+            } else {
+                s.list = nullptr;
+                s.list_ticket.reset();
+                s.queue = real_queue;
+                any = true;
+            }
+            break;
+        }
     }
     std::vector<nr::gpu::Ticket> tickets;
     for (unsigned i = 0; i < count; ++i) {
@@ -2671,8 +2706,9 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     // Our own list and DLSS-G calls with a known submission queue (PreBatch direct queue or explicit DLSSG.CmdQueue)
     // can order their queue behind a submitted producer signal via GPU-side Wait; otherwise prior completion is needed.
     const bool can_wait = !at || at->can_wait;
-    ID3D12CommandQueue* const real_queue = nr::pe::split::unwrap_d3d12_object(queue);
+    ID3D12CommandQueue* const real_queue = queue ? nr::pe::split::unwrap_d3d12_object(queue) : nullptr;
     ID3D12CommandList* const real_at_list = at ? nr::pe::split::unwrap_d3d12_object(static_cast<ID3D12CommandList*>(at->list)) : nullptr;
+    const nr::gpu::Ticket at_ticket = real_at_list ? nr::gpu::find(real_at_list) : nr::gpu::Ticket{};
     bool ordered[kD12GuideSets] = {};
     ID3D12CommandQueue* capture_queue[kD12GuideSets] = {};
     bool capture_unsubmitted[kD12GuideSets] = {};
@@ -2683,10 +2719,10 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             capture_queue[k] = gs.queue;
             capture_unsubmitted[k] = gs.list != nullptr;
             if (!gs.serial || gs.pending_evaluate) continue;
-            if (real_at_list && gs.list && gs.list == real_at_list) {
+            if (real_at_list && gs.list == real_at_list && at_ticket && gs.list_ticket == at_ticket) {
                 ordered[k] = true;
             } else if (!gs.list && gs.queue) {
-                if (gs.queue == real_queue) ordered[k] = true;
+                if (can_wait && gs.queue == real_queue) ordered[k] = true;
                 else if (gs.fence && gs.value) {
                     const auto done = gs.fence->GetCompletedValue();
                     ordered[k] = done != UINT64_MAX && (done >= gs.value || can_wait);
@@ -2838,7 +2874,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         // gs belongs to g_present.sets. Once published under g_capture_lock
         // its successful signal is immutable until recapture under g_lock.
         const size_t index = size_t(gs - g_present.sets);
-        if (!ordered[index] || !order_guide(*gs, queue, can_wait, at ? at->list : nullptr)) {
+        if (!ordered[index] || !order_guide(*gs, queue, can_wait, at ? at->list : nullptr, at_ticket)) {
             ordered[index] = false;
             layer_note(layer, 2, 3, "the guide queue could not be synchronized");
             return false;
@@ -5588,9 +5624,10 @@ void xe_proxy(void* context,IUnknown* object) {
         if (app_key && proxy_key && proxy_key != app_key)
             nr::pe::menu::link_swapchain_key(sc, app_key);
         std::lock_guard<std::mutex> guard(g_sc_lock);
-        auto& p = xe_proxies[context];
-        p.proxy_colour_key = proxy_key;
-        p.proxy_reset_done = true;
+        if (auto it = xe_proxies.find(context); it != xe_proxies.end()) {
+            it->second.proxy_colour_key = proxy_key;
+            it->second.proxy_reset_done = true;
+        }
     }
     watch_colour(sc);
     bool hooked=hook_slot(sc,8,kDetourPresent);
