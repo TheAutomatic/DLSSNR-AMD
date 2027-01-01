@@ -806,6 +806,13 @@ void layer_note(const Layer& l, uint32_t placement, uint32_t state, const char* 
     nr::pe::control::layer_ran(row_number(l), l.cfg.processing == nr::pe::Processing::kWilsjo2 ? 1u : 0u, placement, state,
                                note);
 }
+uint64_t layer_begin(const Layer& l, uint32_t placement) {
+    return nr::pe::control::layer_begin(row_number(l), l.cfg.processing == nr::pe::Processing::kWilsjo2 ? 1u : 0u, placement);
+}
+void layer_end_unrecorded(const Layer& l, uint32_t placement, uint64_t seq, const char* note) {
+    nr::pe::control::layer_end_unrecorded(row_number(l), l.cfg.processing == nr::pe::Processing::kWilsjo2 ? 1u : 0u, placement,
+                                          seq, note);
+}
 
 // A layer after the upscaler on an output it cannot write in place, when no copy of ours could be made (its format
 // has no writable twin, or no video memory): it does not run that frame and NR Control says why - nothing in its place.
@@ -1417,15 +1424,20 @@ struct GuideSet {
     ID3D12Fence* fence = nullptr;
     uint64_t value = 0;
 };
-bool order_guide(const GuideSet& guide, ID3D12CommandQueue* queue, bool own_list) {
-    if (!queue || !guide.queue || guide.list || !guide.serial || guide.pending_evaluate) return false;
-    if (guide.queue == queue) return true;
+template <class T>
+T* unwrap_d3d12_object(T* obj);
+bool order_guide(const GuideSet& guide, ID3D12CommandQueue* queue, bool can_wait, ID3D12CommandList* same_list = nullptr) {
+    if (!guide.serial || guide.pending_evaluate) return false;
+    if (same_list && guide.list && unwrap_d3d12_object(same_list) == guide.list) return true;
+    if (!queue || !guide.queue || guide.list) return false;
+    ID3D12CommandQueue* const real_queue = unwrap_d3d12_object(queue);
+    if (guide.queue == real_queue) return true;
     if (!guide.fence || !guide.value) return false;
     const uint64_t done = guide.fence->GetCompletedValue();
     if (done == UINT64_MAX) return false;
     if (done >= guide.value) return true;
-    if (!own_list) return false;
-    const HRESULT hr = queue->Wait(guide.fence, guide.value);
+    if (!can_wait) return false;
+    const HRESULT hr = real_queue->Wait(guide.fence, guide.value);
     if (FAILED(hr)) {
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) log("[nr] Present guide queue wait failed (0x%08lX)", (unsigned long)hr);
@@ -1562,8 +1574,10 @@ struct PresentPath {
     ID3D12Resource* dlssg_back = nullptr;      // the last evaluate's DLSSG.Backbuffer (a key only, for one log line)
     bool dlssg_said = false, dlssg_back_said = false;
     bool dlssg_menu_frame = false;             // the next taken present is the first of a game frame (for NR Control)
+    std::atomic<uint64_t> stale_guides{0};     // presents / DLSS-G evaluates where a newer capture was not yet ordered
 };
-PresentPath g_present;                         // under g_lock, but the submission fields of `sets`
+PresentPath g_present;                         // under g_lock, except `sets` submission fields (g_capture_lock) and screen/dlssg_* (g_dlssg_lock)
+std::mutex g_dlssg_lock;                       // leaf lock for g_present.screen, g_present.dlssg_* and g_dlssg_queue; never takes g_lock
 std::mutex g_capture_lock;                     // GuideSet's submission fields; never held across ExecuteCommandLists
 std::map<ID3D12CommandQueue*, std::pair<ID3D12Fence*, uint64_t>> g_trackers;   // our fence on each queue (g_capture_lock)
 
@@ -1821,7 +1835,7 @@ void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
     target->out_w = f.out_w;
     target->out_h = f.out_h;
     std::lock_guard<std::mutex> guard(g_capture_lock);
-    target->list = cmd;
+    target->list = unwrap_d3d12_object(static_cast<ID3D12CommandList*>(cmd));
     target->queue = nullptr;
     target->fence = nullptr;
     target->value = 0;
@@ -1868,20 +1882,25 @@ void execute_d3d12_parts_staged(ID3D12CommandQueue* queue, ID3D12GraphicsCommand
 void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* const* lists) {
     pace::executed(queue);   // (Anti-Latency: the game thread's first lists of a frame)
     nr::asi::hudcap::d3d12_executed(count, lists, queue);   // HUD FIX's capture: the writes in the GPU's order
+    ID3D12CommandQueue* const real_queue = unwrap_d3d12_object(queue);
     std::lock_guard<std::mutex> guard(g_capture_lock);
     bool any = false;
     for (GuideSet& s : g_present.sets) {
         if (!s.list) continue;
         for (unsigned i = 0; i < count; ++i)
-            if (lists[i] == s.list) { s.list = nullptr; s.queue = queue; any = true; break; }
+            if (unwrap_d3d12_object(lists[i]) == s.list) { s.list = nullptr; s.queue = real_queue; any = true; break; }
     }
     std::vector<nr::gpu::Ticket> tickets;
-    for (unsigned i = 0; i < count; ++i) if (auto t = nr::gpu::find(lists[i])) tickets.push_back(std::move(t));
+    for (unsigned i = 0; i < count; ++i) {
+        if (auto t = nr::gpu::find(lists[i])) tickets.push_back(std::move(t));
+        else if (ID3D12CommandList* const rl = unwrap_d3d12_object(lists[i]); rl != lists[i])
+            if (auto t2 = nr::gpu::find(rl)) tickets.push_back(std::move(t2));
+    }
     if (!any && tickets.empty()) return;
-    auto& tracker = g_trackers[queue];
+    auto& tracker = g_trackers[real_queue];
     if (!tracker.first) {
         ID3D12Device* device = nullptr;
-        if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
+        if (FAILED(real_queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
             for (const auto& t : tickets) t->submitted({});
             { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a game queue's device could not be read: NR's recordings it runs are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
             return;
@@ -1895,7 +1914,7 @@ void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* co
         }
     }
     const uint64_t value = ++tracker.second;
-    if (FAILED(queue->Signal(tracker.first, value))) {
+    if (FAILED(real_queue->Signal(tracker.first, value))) {
         for (const auto& t : tickets) t->submitted({});
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) log("[nr] a game queue's completion fence could not be signalled: NR's recordings it ran then are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)");
@@ -1910,7 +1929,7 @@ void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* co
         });
     }
     for (GuideSet& s : g_present.sets)
-        if (s.queue == queue && !s.fence) { s.fence = tracker.first; s.value = value; }
+        if (s.queue == real_queue && !s.fence) { s.fence = tracker.first; s.value = value; }
 }
 
 // The Windows SDR content level of the display the swap chain is on, in nits, only while it runs HDR (1000 = 80 nits;
@@ -2163,18 +2182,32 @@ struct PresentShot {
 };
 
 // The swap chain's colour space and the display's HDR white (polled at most once a second: DisplayConfig can block),
-// kept for the layers at DLSS-G's evaluate. g_lock.
+// kept for the layers at DLSS-G's evaluate. Synchronized by leaf lock g_dlssg_lock.
 PresentPath::Screen screen_of(IDXGISwapChain* sc, DXGI_FORMAT format) {
-    PresentPath::Screen& s = g_present.screen;
-    s.space = 0;
-    s.space_set = nr::pe::menu::colour_space_of(sc, format, &s.space);
-    static ULONGLONG polled = 0;
-    if (const ULONGLONG now = GetTickCount64(); !polled || now - polled >= 1000) {
-        polled = now;
-        s.white = sdr_white(sc);
+    int space = 0;
+    const bool space_set = nr::pe::menu::colour_space_of(sc, format, &space);
+    bool poll_white = false;
+    {
+        static ULONGLONG polled = 0;
+        std::lock_guard<std::mutex> guard(g_dlssg_lock);
+        const ULONGLONG now = GetTickCount64();
+        if (!polled || now - polled >= 1000) {
+            polled = now;
+            poll_white = true;
+        }
     }
+    const float white = poll_white ? sdr_white(sc) : 0.f;
+    std::lock_guard<std::mutex> guard(g_dlssg_lock);
+    PresentPath::Screen& s = g_present.screen;
+    s.space = space;
+    s.space_set = space_set;
+    if (poll_white) s.white = white;
     s.known = true;
     return s;
+}
+PresentPath::Screen screen_snapshot() {
+    std::lock_guard<std::mutex> guard(g_dlssg_lock);
+    return g_present.screen;
 }
 
 // The Present layers at DLSS-G's evaluate (dlssg_layers): recorded on its command list, in place on its back buffer
@@ -2183,10 +2216,11 @@ struct DlssgAt {
     ID3D12GraphicsCommandList* list;
     ID3D12Resource* back;
     D3D12_RESOURCE_STATES back_state;
+    bool can_wait = false;   // true when `queue` submits `list` (our PreBatch direct queue, or explicit DLSSG.CmdQueue)
 };
 
 // `sc` / `queue`: the game's swap chain and the queue it presents on; `at`: at DLSS-G's evaluate instead (sc null,
-// `queue` the one the game's swap chain presents on, for the guides' order).
+// `queue` the queue executing `at->list`, for the guides' order).
 void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, const DlssgAt* at = nullptr) {
     nr::pe::watchdog::Phase phase(at ? "Present layers (at DLSS-G's evaluate)" : "Present layers");
     const nr::asi::hudcap::Own own;   // its commands pass HUD FIX's capture hooks unseen
@@ -2256,7 +2290,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     const D3D12_RESOURCE_DESC bd = back->GetDesc();
     const uint32_t w = uint32_t(bd.Width), h = bd.Height;
     const DXGI_FORMAT format = writable(bd.Format);
-    const PresentPath::Screen screen = at ? g_present.screen : screen_of(sc, bd.Format);
+    const PresentPath::Screen screen = at ? screen_snapshot() : screen_of(sc, bd.Format);
     const int space = screen.space;
     const bool space_set = screen.space_set;
     const float windows_white = screen.white;   // the white for HDR
@@ -2425,18 +2459,28 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         }
         g_present.hud_rb_image[slot] = 0;
     }
-    // Our own list can order its queue behind a successful producer signal.
-    // DLSS-G owns its list and submission, so it still needs prior completion.
+    // Our own list and DLSS-G calls with a known submission queue (PreBatch direct queue or explicit DLSSG.CmdQueue)
+    // can order their queue behind a submitted producer signal via GPU-side Wait; otherwise prior completion is needed.
+    const bool can_wait = !at || at->can_wait;
+    ID3D12CommandQueue* const real_queue = unwrap_d3d12_object(queue);
+    ID3D12CommandList* const real_at_list = at ? unwrap_d3d12_object(static_cast<ID3D12CommandList*>(at->list)) : nullptr;
     bool ordered[kD12GuideSets] = {};
+    ID3D12CommandQueue* capture_queue[kD12GuideSets] = {};
+    bool capture_unsubmitted[kD12GuideSets] = {};
     {
         std::lock_guard<std::mutex> cg(g_capture_lock);
         for (uint32_t k = 0; k < kD12GuideSets; ++k) {
             const GuideSet& gs = g_present.sets[k];
-            if (gs.serial && !gs.pending_evaluate && !gs.list && gs.queue) {
-                if (gs.queue == queue) ordered[k] = true;
+            capture_queue[k] = gs.queue;
+            capture_unsubmitted[k] = gs.list != nullptr;
+            if (!gs.serial || gs.pending_evaluate) continue;
+            if (real_at_list && gs.list && gs.list == real_at_list) {
+                ordered[k] = true;
+            } else if (!gs.list && gs.queue) {
+                if (gs.queue == real_queue) ordered[k] = true;
                 else if (gs.fence && gs.value) {
                     const auto done = gs.fence->GetCompletedValue();
-                    ordered[k] = done != UINT64_MAX && (done >= gs.value || !at);
+                    ordered[k] = done != UINT64_MAX && (done >= gs.value || can_wait);
                 }
             }
         }
@@ -2444,21 +2488,32 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     // RenoDX's guides: the newest fresh one of the back buffer's aspect
     GuideSet* guides = nullptr;
     uint64_t newest_any = 0;   // (the newest captured at all: one not yet ordered before this list is said below)
+    int newest_idx = -1;
     for (uint32_t k = 0; k < kD12GuideSets; ++k) {
         GuideSet& gs = g_present.sets[k];
-        if (gs.serial && fresh(gs)) newest_any = std::max(newest_any, gs.serial);
+        if (gs.serial && fresh(gs) && gs.serial > newest_any) {
+            newest_any = gs.serial;
+            newest_idx = int(k);
+        }
         if (!ordered[k] || !fresh(gs) || (guides && gs.serial < guides->serial)) continue;
         guides = &gs;
     }
     {   // (diagnostic, at most every 5 s: a newer capture exists than the one this Present may read - the game's frame on
-        // another queue not known done; at DLSS-G's evaluate a picture of this frame then gets an older frame's vectors)
+        // another queue not known done or still unsubmitted; at DLSS-G's evaluate a picture of this frame then gets older vectors)
         static ULONGLONG said_ms = 0;
         const ULONGLONG now_ms = GetTickCount64();
-        if (newest_any && (!guides || guides->serial < newest_any) && now_ms - said_ms >= 5000) {
-            said_ms = now_ms;
-            log("[nr] Present layers%s: the newest guides (capture %llu) are not yet ordered before this list (its queue %p): "
-                "%s", at ? " at DLSS-G's evaluate" : "", (unsigned long long)newest_any, static_cast<void*>(queue),
-                guides ? ("capture " + std::to_string(guides->serial) + " read instead").c_str() : "none read");
+        if (newest_any && (!guides || guides->serial < newest_any)) {
+            const uint64_t stale_count = g_present.stale_guides.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (now_ms - said_ms >= 5000) {
+                said_ms = now_ms;
+                log("[nr] Present layers%s: the newest guides (capture %llu, producer queue %p%s) are not yet ordered before "
+                    "this list (queue %p, can_wait=%d, stale=%llu): %s",
+                    at ? " at DLSS-G's evaluate" : "", (unsigned long long)newest_any,
+                    newest_idx >= 0 ? static_cast<void*>(capture_queue[newest_idx]) : nullptr,
+                    newest_idx >= 0 && capture_unsubmitted[newest_idx] ? ", unsubmitted" : "",
+                    static_cast<void*>(real_queue), can_wait ? 1 : 0, (unsigned long long)stale_count,
+                    guides ? ("capture " + std::to_string(guides->serial) + " read instead").c_str() : "none read");
+            }
         }
     }
     ID3D12GraphicsCommandList* l = at ? at->list : g_present.list;
@@ -2466,7 +2521,8 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         if (FAILED(g_present.allocators[slot]->Reset()) || FAILED(l->Reset(g_present.allocators[slot], nullptr))) return;
         nr::gpu::reset(l);
     }
-    nr::gpu::Scope recording(nr::asi::hudcap::d3d12_recording(l));
+    nr::pe::control::PresentEvaluation present_eval;
+    nr::gpu::Scope recording(nr::asi::hudcap::d3d12_recording(unwrap_d3d12_object(l)));
     nr::asi::hudcap::d3d12_use_chain(hud_cap);
     g_d12_uses.touch();
     // An unsplit frame reuse network run's parts (nr::pe::PresentPieces): further lists of this slot, executed in the order
@@ -2563,7 +2619,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         // gs belongs to g_present.sets. Once published under g_capture_lock
         // its successful signal is immutable until recapture under g_lock.
         const size_t index = size_t(gs - g_present.sets);
-        if (!ordered[index] || !order_guide(*gs, queue, !at)) {
+        if (!ordered[index] || !order_guide(*gs, queue, can_wait, at ? at->list : nullptr)) {
             ordered[index] = false;
             layer_note(layer, 2, 3, "the guide queue could not be synchronized");
             return false;
@@ -2907,8 +2963,10 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
                 if (layer.w2.frame_reuse) {pl.w2_reset=true;no_reuse_motion(layer);return;}
                 // A Present of frame generation between two game frames whose capture can no longer be read: the last
                 // one was taken a moment ago (one capture, one run): nothing to say, the row stays as it is
-                if (pl.consumed && g_present.presents - pl.consumed_present <= multiplier + 1u)
+                if (pl.consumed && g_present.presents - pl.consumed_present <= multiplier + 1u) {
+                    nr::pe::control::layer_keep(row_number(layer), 2u);
                     return;
+                }
                 pl.w2_reset = true;
                 layer_note(layer, 2, 3, "waits for a recent game frame of the back buffer's aspect ratio");
                 return;
@@ -2937,8 +2995,8 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             if (!pl.w2) { pl.w2 = nr::asi::wilsjo2_owner(); nr::asi::wilsjo2_owner_at_present(*pl.w2); }
             route::CallNetwork network(layer.network);
             route::CallLayer number(row_number(layer));
-            // the row before the run: what the model says of it during the run (passed through, building) stays
-            layer_note(layer, 2, 3, "not recorded yet");
+            // Prepare row identity/placement without clobbering the previous completed state during async recording.
+            (void)layer_begin(layer, 2);
             bool done_run = false;
             // HDR10 with the picture shown late (frame reuse alone - a group converts its own anchors): the frames' PQ
             // pictures kept, the shown one's alpha and fallback colour with its picture
@@ -2984,6 +3042,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             pl.w2_reset = !done_run;
             // a frame reuse group's member without the game's depth (wilsjo2 needs it): its group runs, it passes the anchor
             if (done_run && age.gathering() && !layer.w2.frame_reuse && !g->depth) layer_note(layer, 2, 3, "waits for the game's depth");
+            else if (done_run) nr::pe::control::layer_keep(row_number(layer), 2u);
             if (!done_run) layer_note(layer, 2, 3, "its run could not be recorded (see the log)");
             ran |= done_run;
             return;
@@ -3003,7 +3062,10 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             return;
         }
         const bool new_frame = g && g->serial != pl.consumed;
-        if (!holding && rs.present_frames == 1u && g && !new_frame) return;   // NRPresentFrames = 1: once per game frame (as it ran)
+        if (!holding && rs.present_frames == 1u && g && !new_frame) {   // NRPresentFrames = 1: once per game frame (as it ran)
+            nr::pe::control::layer_keep(row_number(layer), 2u);
+            return;
+        }
         // Every present of a generated run moves 1/multiplier of a game frame (NRPresentFrames = 0)
         const float share = g && rs.present_frames == 0u ? 1.0f / float(multiplier) : 1.0f;
         if (pl.nr && (pl.w != w || pl.h != h)) { nr::dlssnr::release_d3d12(pl.nr); pl.nr = nullptr; }
@@ -3013,7 +3075,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             if (!pl.nr) { layer_note(layer, 2, 3, "its NR could not be made (see the log)"); return; }
             pl.w = w; pl.h = h;
         }
-        layer_note(layer, 2, 3, "not recorded yet");   // it runs now
+        const uint64_t report_seq = layer_begin(layer, 2);   // keep last completed status while recording
         bool reset = age_changed || (new_frame && g->f.reset) || hold_released(row_number(layer));   // the game's Reset rides the first Present of its frame only
         if ((g != nullptr) != pl.real_guides) { pl.real_guides = g != nullptr; reset = true; }
         route::Frame rf;
@@ -3040,6 +3102,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         }
         l = nr::pe::present_tail(l);   // (its network in parts: what follows goes into the last list)
         route::end_run();
+        layer_end_unrecorded(layer, 2, report_seq, "not recorded yet");
         if (g) pl.consumed = g->serial;
         ran = true;
             }();
@@ -3479,14 +3542,19 @@ void frame_generation_line() {
 // command list, in place on its back buffer, before frame generation reads it - once a game frame, as at the game's own
 // Present of a frame generator's proxy; the presents of that frame are left alone (dlssg_present_taken).
 // A key of the swap chain the game's last Present came on (never called) and its queue (AddRef), for the layers at the
-// evaluate: the guides' order is told by it. g_lock.
+// evaluate: the guides' order is told by it. g_dlssg_lock.
 ID3D12CommandQueue* g_dlssg_queue = nullptr;
 void dlssg_note_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
-    if (g_present.dlssg_sc.load() == sc && g_dlssg_queue == queue) return;
-    g_present.dlssg_sc = sc;
-    if (queue) queue->AddRef();
-    if (g_dlssg_queue) g_dlssg_queue->Release();
-    g_dlssg_queue = queue;
+    ID3D12CommandQueue* old = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_dlssg_lock);
+        if (g_present.dlssg_sc.load() == sc && g_dlssg_queue == queue) return;
+        g_present.dlssg_sc = sc;
+        if (queue) queue->AddRef();
+        old = g_dlssg_queue;
+        g_dlssg_queue = queue;
+    }
+    if (old) old->Release();
 }
 // Whether this DLSS-G evaluate runs the Present layers: a frame-generation feature's (or one not known yet: it is taken
 // as frame generation by its back buffer), the chain has layers at Present, the evaluate is a game frame's first
@@ -3499,20 +3567,25 @@ ID3D12CommandQueue* dlssg_layers_here(unsigned int id, NVSDK_NGX_Parameter* p) {
     const std::shared_ptr<const Chain> chain = chain_now();
     if (!chain || std::none_of(chain->layers.begin(), chain->layers.end(), [](const Layer& l) { return present_layer(l); }))
         return nullptr;
-    std::lock_guard<std::mutex> guard(g_lock);
-    if (const auto it = g_features.find(id); it != g_features.end() && it->second.feature >= 0 &&
-                                             it->second.feature != kFeatureFrameGeneration)
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        if (const auto it = g_features.find(id); it != g_features.end() && it->second.feature >= 0 &&
+                                                 it->second.feature != kFeatureFrameGeneration)
+            return nullptr;
+    }
+    std::lock_guard<std::mutex> guard(g_dlssg_lock);
     if (!g_dlssg_queue || !g_present.screen.known) return nullptr;
     g_dlssg_queue->AddRef();
     return g_dlssg_queue;
 }
-void dlssg_layers(ID3D12GraphicsCommandList* cmd, ID3D12Resource* back, ID3D12CommandQueue* queue, uint32_t generated) {
+void dlssg_layers(ID3D12GraphicsCommandList* cmd, ID3D12Resource* back, ID3D12CommandQueue* queue, uint32_t generated,
+                  bool can_wait = false) {
     nr::pe::stats::dlssg_frame();
     ++g_pacing.dlssg_evals;
     const ULONGLONG now = GetTickCount64();
+    bool say_once = false;
     {
-        std::lock_guard<std::mutex> guard(g_lock);
+        std::lock_guard<std::mutex> guard(g_dlssg_lock);
         // this frame's presents (the generated ones and the real one) are added to those still to come - a frame's
         // presents may come after the next frame's evaluate (a presenting thread a frame behind) - up to two frames' worth
         // (a frame whose presents never all came does not keep the next ones from the layers)
@@ -3522,13 +3595,15 @@ void dlssg_layers(ID3D12GraphicsCommandList* cmd, ID3D12Resource* back, ID3D12Co
         g_present.dlssg_menu_frame = true;
         if (!g_present.dlssg_said) {
             g_present.dlssg_said = true;
-            log("[nr] Present layers: DLSS-G through NGX (Streamline's frame generation): they run at its evaluate, on its "
-                "back buffer before frame generation reads it - once a game frame; its presents are left alone");
+            say_once = true;
         }
     }
+    if (say_once)
+        log("[nr] Present layers: DLSS-G through NGX (Streamline's frame generation): they run at its evaluate, on its "
+            "back buffer before frame generation reads it - once a game frame; its presents are left alone");
     // OptiScaler's own DLSSG replacements read the back buffer as a compute input (NON_PIXEL_SHADER_RESOURCE there,
     // Nvngx_FFX / HudCopy_Dx12)
-    const DlssgAt at{cmd, back, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    const DlssgAt at{cmd, back, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, can_wait};
     const uint64_t from = pacing_us();
     present_layers(nullptr, queue, true, &at);
     const uint64_t took = pacing_us() - from;
@@ -3544,34 +3619,44 @@ void dlssg_layers(ID3D12GraphicsCommandList* cmd, ID3D12Resource* back, ID3D12Co
 // With none left but an evaluate within kDlssgHoldMs the Present is still its frame's: the declared presents can run
 // short of those that come (RE Requiem demo under GE-Proton 11-12: the layers then ran at the Present as well -
 // after frame generation, on some frames only - and the picture flickered between NR and none; NR off was steady).
-// g_lock.
+// Synchronized by g_dlssg_lock (never takes g_lock so async presenting threads do not wait on NR recording).
 constexpr ULONGLONG kDlssgHoldMs = 200;
 bool dlssg_present_taken(IDXGISwapChain* sc) {
-    const ULONGLONG last = g_present.dlssg_ms.load();
-    if (!last) return false;
-    const ULONGLONG since = GetTickCount64() - last;
-    const uint32_t left = g_present.dlssg_left.load();
-    if (!left) {
-        if (since > kDlssgHoldMs) return false;
-        ++g_pacing.dlssg_held;
-    } else {
-        g_present.dlssg_left = left - 1;
-        if (since > 1000) { g_present.dlssg_left = 0; return false; }
-        ++g_pacing.dlssg_taken;
+    ID3D12Resource* log_back = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_dlssg_lock);
+        const ULONGLONG last = g_present.dlssg_ms.load();
+        if (!last) return false;
+        const ULONGLONG since = GetTickCount64() - last;
+        const uint32_t left = g_present.dlssg_left.load();
+        if (!left) {
+            if (since > kDlssgHoldMs) return false;
+            ++g_pacing.dlssg_held;
+        } else {
+            g_present.dlssg_left = left - 1;
+            if (since > 1000) { g_present.dlssg_left = 0; return false; }
+            ++g_pacing.dlssg_taken;
+        }
+        if (!g_present.dlssg_back_said && g_present.dlssg_back) {   // what the evaluate's back buffer is (once, for the log)
+            g_present.dlssg_back_said = true;
+            log_back = g_present.dlssg_back;
+        }
     }
     DXGI_SWAP_CHAIN_DESC screen_desc{};
     if (SUCCEEDED(sc->GetDesc(&screen_desc))) screen_of(sc, screen_desc.BufferDesc.Format);
-    else g_present.screen = {};
+    else {
+        std::lock_guard<std::mutex> guard(g_dlssg_lock);
+        g_present.screen = {};
+    }
     nr::asi::hudcap::d3d12_backs(sc);
-    if (!g_present.dlssg_back_said && g_present.dlssg_back) {   // what the evaluate's back buffer is (once, for the log)
-        g_present.dlssg_back_said = true;
+    if (log_back) {
         int which = -1;
         DXGI_SWAP_CHAIN_DESC d{};
         if (SUCCEEDED(sc->GetDesc(&d)))
             for (UINT i = 0; i < d.BufferCount && i < 8; ++i) {
                 ID3D12Resource* b = nullptr;
                 if (SUCCEEDED(sc->GetBuffer(i, IID_PPV_ARGS(&b))) && b) {
-                    if (b == g_present.dlssg_back) which = int(i);
+                    if (b == log_back) which = int(i);
                     b->Release();
                 }
             }
@@ -3653,12 +3738,8 @@ void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
     const bool fg_held_other = g_fg_proxy_held.load() && !game_swapchain(sc);
     const bool fg_owned = fg_active || fg_in || fg_held_other;
     if (!served_above && !fg_owned) {
-        bool taken = false;   // a game frame whose layers ran at DLSS-G's evaluate (dlssg_layers)
-        {
-            std::lock_guard<std::mutex> guard(g_lock);
-            dlssg_note_present(sc, queue);
-            taken = dlssg_present_taken(sc);
-        }
+        dlssg_note_present(sc, queue);
+        const bool taken = dlssg_present_taken(sc);
         if (!taken && (present_due() || g_present.held.load())) {   // held: features to let go of
             present_layers(sc, queue, false);
         } else if (g_present.wanted.load(std::memory_order_relaxed)) {
@@ -3959,13 +4040,12 @@ void game_present_before(IDXGISwapChain* sc) {
     }
     if (!queue || under) return;
     const uint64_t from = pacing_us();
-    bool taken = false;   // a game frame whose layers ran at DLSS-G's evaluate (dlssg_layers)
+    dlssg_note_present(sc, queue);
+    const bool taken = dlssg_present_taken(sc);
     bool new_frame = true;   // for NR Control: the first present of that game frame
-    {
-        std::lock_guard<std::mutex> guard(g_lock);
-        dlssg_note_present(sc, queue);
-        taken = dlssg_present_taken(sc);
-        if (taken) new_frame = std::exchange(g_present.dlssg_menu_frame, false);
+    if (taken) {
+        std::lock_guard<std::mutex> guard(g_dlssg_lock);
+        new_frame = std::exchange(g_present.dlssg_menu_frame, false);
     }
     if (taken) {
         g_present.top_ms = GetTickCount64();
@@ -5581,7 +5661,8 @@ struct PreBatch {
         auto* q=static_cast<ID3D12CommandQueue*>(raw);
         ID3D12Device *device=nullptr,*target=nullptr;
         if (FAILED(q->GetDevice(IID_PPV_ARGS(&device)))) return false;
-        const bool same=SUCCEEDED(back->GetDevice(IID_PPV_ARGS(&target))) && target==device;
+        const bool same=SUCCEEDED(back->GetDevice(IID_PPV_ARGS(&target))) &&
+                        unwrap_d3d12_object(target)==unwrap_d3d12_object(device);
         if (target) target->Release();
         if (!same) { device->Release(); return false; }
         return begin(q,device);
@@ -5781,7 +5862,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
                                           NVSDK_NGX_Parameter* p, void* callback) {
     if (t_inside || !cmd || !h || !p) return real_evaluate(cmd, h, p, callback);
     struct Inside { Inside() { ++t_inside; } ~Inside() { --t_inside; } } inside;
-    nr::gpu::Scope recording(nr::asi::hudcap::d3d12_recording(cmd));
+    nr::gpu::Scope recording(nr::asi::hudcap::d3d12_recording(unwrap_d3d12_object(cmd)));
     nr::pe::watchdog::Phase phase("OptiScaler's D3D12 evaluate (NR)");
     ID3D12Resource* const dlssg_back = get_resource(p, "DLSSG.Backbuffer");
     ID3D12CommandQueue* const dlssg_queue = dlssg_back ? dlssg_layers_here(h->Id, p) : nullptr;   // (AddRef)
@@ -5836,8 +5917,30 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
             }
         }
         guard.unlock();
-        if (dlssg_queue && capture_list) dlssg_layers(capture_list,dlssg_back,pre.slot?pre.slot->provider:dlssg_queue,
-                                                     generated>=1 && generated<8?generated:1u);
+        if (dlssg_queue && capture_list) {
+            ID3D12CommandQueue* exec_queue = pre.slot ? pre.slot->direct : nullptr;
+            bool can_wait = pre.slot != nullptr;
+            if (!exec_queue) {
+                void* raw_q = nullptr;
+                if (p->Get("DLSSG.CmdQueue", &raw_q) == NVSDK_NGX_Result_Success && raw_q) {
+                    auto* q = static_cast<ID3D12CommandQueue*>(raw_q);
+                    if (q->GetDesc().Type == capture_list->GetType()) {
+                        ID3D12Device *qdev = nullptr, *bdev = nullptr;
+                        if (SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&qdev))) && qdev) {
+                            if (SUCCEEDED(dlssg_back->GetDevice(IID_PPV_ARGS(&bdev))) && bdev &&
+                                unwrap_d3d12_object(qdev) == unwrap_d3d12_object(bdev)) {
+                                exec_queue = q;
+                                can_wait = true;
+                            }
+                            if (bdev) bdev->Release();
+                            qdev->Release();
+                        }
+                    }
+                }
+            }
+            dlssg_layers(capture_list, dlssg_back, exec_queue ? exec_queue : dlssg_queue,
+                         generated >= 1 && generated < 8 ? generated : 1u, can_wait);
+        }
         if (!pre.submit()) {
             nr::asi::hudcap::dlssg_unfollowed(nr::frame_reuse::ngx_submit);
             return real_evaluate(cmd,h,p,callback);
@@ -8488,6 +8591,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
     w2_target.layout = VK_IMAGE_LAYOUT_GENERAL;
     w2_target.usage = VkImageUsageFlags(target.usage);
     if (held < 0 && P.vk.held) { g_hold_released.insert(P.vk.hold_layer); P.vk.held = false; }
+    nr::pe::control::PresentEvaluation present_eval;
     bool ran = false;
     for (size_t k = 0; k < runs.size(); ++k) {
         age.in_group=k>=age.group_first && k<age.group_first+age.group_size;
@@ -8569,7 +8673,10 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 if (!g && holding && hi.hold_inputs_ready) g = frozen(nullptr, hi.hold_w2);
                 if (!g) {
                     if (layer.w2.frame_reuse) {pl.w2_reset=true;no_reuse_motion(layer);return;}
-                    if (pl.consumed && P.presents - pl.consumed_present <= 2u) return;   // one capture, one run
+                    if (pl.consumed && P.presents - pl.consumed_present <= 2u) {   // one capture, one run
+                        nr::pe::control::layer_keep(row_number(layer), 2u);
+                        return;
+                    }
                     pl.w2_reset = true;
                     layer_note(layer, 2, 3, "waits for a recent game frame of the back buffer's aspect ratio");
                     return;
@@ -8587,7 +8694,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 if (!ls.w2[0]) { ls.w2[0] = nr::asi::wilsjo2_vk_owner(); nr::asi::wilsjo2_vk_owner_at_present(*ls.w2[0]); }
                 route::CallNetwork network(layer.network);
                 route::CallLayer number(row_number(layer));
-                layer_note(layer, 2, 3, "not recorded yet");   // before the run: the model's word during it stays (as on D3D12)
+                (void)layer_begin(layer, 2);   // keep last completed status while recording (as on D3D12)
                 bool done = false;
                 const bool park_pq = run.encoding == 2 && ws.frame_reuse && !age.gathering();
                 const unsigned frames_before = age.frames;   // (as on D3D12)
@@ -8627,6 +8734,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 pl.w2_reset = !done;
                 if (done && age.gathering() && !layer.w2.frame_reuse && !g->depth.image)   // (as on D3D12)
                     layer_note(layer, 2, 3, "waits for the game's depth");
+                else if (done) nr::pe::control::layer_keep(row_number(layer), 2u);
                 if (!done) layer_note(layer, 2, 3, "its run could not be recorded (see the log)");
                 ran |= done;
                 return;
@@ -8643,7 +8751,10 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 return;
             }
             const bool new_frame = g && g->serial != pl.consumed;
-            if (!holding && rs.present_frames == 1u && g && !new_frame) return;   // NRPresentFrames = 1: once per game frame
+            if (!holding && rs.present_frames == 1u && g && !new_frame) {   // NRPresentFrames = 1: once per game frame
+                nr::pe::control::layer_keep(row_number(layer), 2u);
+                return;
+            }
             Feature*& feature = ls.nr[0];
             if (feature && (pl.w != w || pl.h != h)) { nr::dlssnr::release_vk(feature); feature = nullptr; }
             if (!feature) {
@@ -8656,7 +8767,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 }
                 pl.w = w; pl.h = h;
             }
-            layer_note(layer, 2, 3, "not recorded yet");
+            const uint64_t report_seq = layer_begin(layer, 2);
             bool reset = age_changed || (new_frame && g->reset) || hold_released(row_number(layer));   // the game's Reset: its frame's first present only
             if ((g != nullptr) != pl.real_guides) { pl.real_guides = g != nullptr; reset = true; }
             route::Frame rf;
@@ -8681,6 +8792,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
             }
             cmd = nr::pe::present_tail(cmd);   // (its network in our parts - nr::pe::PresentPieces: what follows, in the last)
             route::end_run();
+            layer_end_unrecorded(layer, 2, report_seq, "not recorded yet");
             if (g) pl.consumed = g->serial;
             ran |= recorded_run;
         }();

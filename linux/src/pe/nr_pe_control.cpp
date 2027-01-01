@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace nr::pe::control {
 namespace {
@@ -367,9 +368,15 @@ std::mutex g_chain_lock;
 std::vector<int> g_chain;
 bool g_chain_known = false;
 std::vector<int> g_frame_layers;
+std::vector<int> g_present_frame_layers;
+std::unordered_map<int, uint64_t> g_layer_report_seq;
 unsigned g_active_evaluations = 0;
 bool g_evaluated = false;
 ULONGLONG g_evaluated_ms = 0;
+unsigned g_present_active = 0;
+bool g_present_evaluated = false;
+ULONGLONG g_present_evaluated_ms = 0;
+thread_local unsigned t_present_eval_depth = 0;
 LayerEvaluation::LayerEvaluation() {
     std::lock_guard<std::mutex> g(g_chain_lock);
     ++g_active_evaluations;
@@ -380,24 +387,45 @@ LayerEvaluation::~LayerEvaluation() {
     g_evaluated = true;
     g_evaluated_ms = GetTickCount64();
 }
+PresentEvaluation::PresentEvaluation() {
+    ++t_present_eval_depth;
+    std::lock_guard<std::mutex> g(g_chain_lock);
+    ++g_present_active;
+}
+PresentEvaluation::~PresentEvaluation() {
+    --t_present_eval_depth;
+    std::lock_guard<std::mutex> g(g_chain_lock);
+    --g_present_active;
+    g_present_evaluated = true;
+    g_present_evaluated_ms = GetTickCount64();
+}
 void present_layers() {
     nr::control::Shared* s = shared(); if (!s) s = page();
     std::lock_guard<std::mutex> g(g_chain_lock);
     const auto now = GetTickCount64();
-    const bool recent = g_evaluated_ms && (now <= g_evaluated_ms || now - g_evaluated_ms < 1000);
-    const bool consume = !g_active_evaluations && (g_evaluated || !recent);
+    const bool recent_upscale = g_evaluated_ms && (now <= g_evaluated_ms || now - g_evaluated_ms < 1000);
+    const bool consume_upscale = !g_active_evaluations && (g_evaluated || !recent_upscale);
+    const bool recent_present = g_present_evaluated_ms && (now <= g_present_evaluated_ms || now - g_present_evaluated_ms < 1000);
+    const bool consume_present = !g_present_active && (g_present_evaluated || !recent_present);
     for (auto& r : s->layers) {
-        if (!r.number || (r.placement != 2 && !consume)) continue;
-        const auto it = std::find(g_frame_layers.begin(), g_frame_layers.end(), int(r.number));
-        if (it != g_frame_layers.end()) g_frame_layers.erase(it);
+        if (!r.number) continue;
+        const bool is_present = r.placement == 2;
+        if (is_present ? !consume_present : !consume_upscale) continue;
+        auto& seen = is_present ? g_present_frame_layers : g_frame_layers;
+        const auto it = std::find(seen.begin(), seen.end(), int(r.number));
+        if (it != seen.end()) seen.erase(it);
         else if (r.state == 1) {
             r.state = 3; r.gpu_ms = r.network_ms = 0.f;
             std::snprintf(r.note, sizeof r.note, "not run on this presented frame");
         }
     }
-    if (consume) {
+    if (consume_upscale) {
         g_frame_layers.clear();
         g_evaluated = false;
+    }
+    if (consume_present) {
+        g_present_frame_layers.clear();
+        g_present_evaluated = false;
     }
 }
 
@@ -501,7 +529,8 @@ void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t sta
     {   // a layer the chain no longer has (a Present that waited for its slot while the chain changed): no row again
         std::lock_guard<std::mutex> g(g_chain_lock);
         if (g_chain_known && std::find(g_chain.begin(), g_chain.end(), number) == g_chain.end()) return;
-        if (std::find(g_frame_layers.begin(),g_frame_layers.end(),number)==g_frame_layers.end()) g_frame_layers.push_back(number);
+        auto& seen = placement == 2u ? g_present_frame_layers : g_frame_layers;
+        if (std::find(seen.begin(), seen.end(), number) == seen.end()) seen.push_back(number);
     }
     nr::control::Shared* s = shared();
     if (!s) s = page();
@@ -522,6 +551,44 @@ void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t sta
     // a skip with no run after it is a state (the run's own result comes through report()); the place noted before a
     // run (state 1, "not recorded yet") is not
     if (state == 3u && std::strcmp(r->note, "not recorded yet") != 0) nr::pe::events::layer_state(number, state, r->note);
+}
+
+uint64_t layer_begin(int number, uint32_t processing, uint32_t placement) {
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> g(g_chain_lock);
+        if (g_chain_known && std::find(g_chain.begin(), g_chain.end(), number) == g_chain.end()) return 0;
+        if (const auto it = g_layer_report_seq.find(number); it != g_layer_report_seq.end()) seq = it->second;
+    }
+    nr::control::Shared* s = shared();
+    if (!s) s = page();
+    nr::control::LayerStatus* r = row_of(s, number, true);
+    if (!r) return seq;
+    if (r->processing != processing || r->placement != placement) {
+        const uint32_t n = r->number;
+        std::memset(r, 0, sizeof *r);
+        r->number = n;
+        r->net = nr::control::kNoNet;
+        r->processing = processing;
+        r->placement = placement;
+    }
+    return seq;
+}
+
+void layer_end_unrecorded(int number, uint32_t processing, uint32_t placement, uint64_t seq_before, const char* note) {
+    {
+        std::lock_guard<std::mutex> g(g_chain_lock);
+        if (const auto it = g_layer_report_seq.find(number); it != g_layer_report_seq.end() && it->second != seq_before)
+            return;
+    }
+    layer_ran(number, processing, placement, 3u, note);
+}
+
+void layer_keep(int number, uint32_t placement) {
+    std::lock_guard<std::mutex> g(g_chain_lock);
+    if (g_chain_known && std::find(g_chain.begin(), g_chain.end(), number) == g_chain.end()) return;
+    auto& seen = placement == 2u ? g_present_frame_layers : g_frame_layers;
+    if (std::find(seen.begin(), seen.end(), number) == seen.end()) seen.push_back(number);
 }
 
 namespace {
@@ -550,10 +617,14 @@ void report(const Status& st) {
         nr::pe::screenshot::request();
     }
     const uint64_t now = GetTickCount64();
+    const nr::control::LayerStatus* const existing = row_of(s, st.layer, false);
+    const bool is_present = t_present_eval_depth > 0 || (existing && existing->placement == 2u);
     {   // a run of a layer the chain no longer has (a frame in flight at the change): dropped, its row stays emptied
         std::lock_guard<std::mutex> g(g_chain_lock);
         if (g_chain_known && st.layer > 0 && std::find(g_chain.begin(), g_chain.end(), st.layer) == g_chain.end()) return;
-        if (std::find(g_frame_layers.begin(),g_frame_layers.end(),st.layer)==g_frame_layers.end()) g_frame_layers.push_back(st.layer);
+        auto& seen = is_present ? g_present_frame_layers : g_frame_layers;
+        if (std::find(seen.begin(), seen.end(), st.layer) == seen.end()) seen.push_back(st.layer);
+        if (st.layer > 0) ++g_layer_report_seq[st.layer];
     }
     if (nr::control::LayerStatus* r = row_of(s, st.layer, true)) {   // a layer's row: every run
         r->state = !st.nr_on ? 3u : st.building && !st.ran ? 2u : st.waiting ? 3u : 1u;

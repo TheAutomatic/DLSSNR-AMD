@@ -64,6 +64,12 @@ nr::control::Shared* page();
 // row at a run - what ran where, or why it did not (`state` as nr::control::LayerStatus, `note` the reason).
 void chain_layers(const std::vector<int>& numbers);
 void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t state, const char* note);
+// Prepare a layer's row before running it without clobbering its last completed state; returns its report sequence.
+uint64_t layer_begin(int number, uint32_t processing, uint32_t placement);
+// If report() did not update this layer after layer_begin(), mark it as not running with `note`.
+void layer_end_unrecorded(int number, uint32_t processing, uint32_t placement, uint64_t seq_before, const char* note);
+// Keep a layer's prior running state across an evaluation pass that intentionally skipped re-recording it.
+void layer_keep(int number, uint32_t placement);
 // A layer's setup changed (processing, placement, network): its row's readings (sizes, passes, network, costs, engine
 // data) go until it runs as it is now.
 void layer_reuse_group(int number,bool ready,float share,const char* reason);
@@ -77,6 +83,14 @@ struct LayerEvaluation {
     ~LayerEvaluation();
     LayerEvaluation(const LayerEvaluation&) = delete;
     LayerEvaluation& operator=(const LayerEvaluation&) = delete;
+};
+// Present-placement rows belong to Present-layer evaluations (at Present or at DLSS-G's evaluate),
+// tracked independently from upscaler evaluations so generated frames and async Presents keep their status.
+struct PresentEvaluation {
+    PresentEvaluation();
+    ~PresentEvaluation();
+    PresentEvaluation(const PresentEvaluation&) = delete;
+    PresentEvaluation& operator=(const PresentEvaluation&) = delete;
 };
 void present_layers(); // clear running rows with no recording since the preceding presentation
 // The .asi's build and its frame-generation line, for NR Control (and its report).
