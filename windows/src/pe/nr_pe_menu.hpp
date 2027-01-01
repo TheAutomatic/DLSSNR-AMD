@@ -74,10 +74,28 @@ void draw_game(IDXGISwapChain* swap_chain, IUnknown* device, bool new_frame = tr
 // The colour space the game set on `swap_chain` (IDXGISwapChain3::SetColorSpace1, a DXGI_COLOR_SPACE_TYPE); false when
 // it never set one.
 bool colour_space_of(IDXGISwapChain* swap_chain, unsigned format, int* space);
-bool watch_system_colour(void* fn);
-void set_colour_space(IDXGISwapChain* sc, int space);
+bool watch_system_colour(void* fn, const char* source = nullptr);
+void set_colour_space(IDXGISwapChain* sc, int space, const char* source = nullptr);
 uint64_t colour_serial();
+uintptr_t colour_key_of(IDXGISwapChain* sc);
 void new_swapchain(IDXGISwapChain* sc, uint64_t before_create);
+void forget_swapchain_key(uintptr_t key);
+void link_swapchains(IDXGISwapChain* a, IDXGISwapChain* b);
+void link_swapchain_key(IDXGISwapChain* sc, uintptr_t peer_key);
+// Tracks synchronous wrapper -> inner delegation on the current thread so opaque
+// wrappers share observed SetColorSpace1 state with their inner swap chain without
+// borrowing from unrelated chains.
+struct PresentScope {
+    IDXGISwapChain* prev = nullptr;
+    bool active = false;
+    explicit PresentScope(IDXGISwapChain* sc, bool enable = true);
+    ~PresentScope();
+};
+struct ColourScope {
+    IDXGISwapChain* prev = nullptr;
+    explicit ColourScope(IDXGISwapChain* sc);
+    ~ColourScope();
+};
 // The process is ending (see nr::dlssnr::abandon_at_exit): the overlays are left as they are, not destroyed (their
 // destructors wait for the GPU and release objects of modules detached already).
 void abandon_at_exit();

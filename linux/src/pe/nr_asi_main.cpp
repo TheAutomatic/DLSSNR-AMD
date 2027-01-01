@@ -1564,7 +1564,7 @@ struct PresentPath {
     uint64_t chain_version = 0;
     // The game's swap chain as its last Present saw it (screen_of): colour space and HDR white for the layers at DLSS-G's
     // evaluate, which has no swap chain in hand
-    struct Screen { int space = 0; bool space_set = false; float white = 0.f; bool known = false; } screen;
+    struct Screen { int space = 0; bool space_set = false; float white = 0.f; bool known = false; IDXGISwapChain* sc = nullptr; } screen;
     // DLSS-G through NGX (Streamline's sl.dlss_g with OptiScaler's DLSSG replacement): the layers ran at its evaluate
     // (dlssg_layers); the presents of that game frame - its generated ones and the real one, made by Streamline on the
     // swap chain under its proxy - are left alone. dlssg_left: those still to come; dlssg_ms: the last such evaluate.
@@ -2067,23 +2067,76 @@ float present_white_of(const nr::renodx::Settings& rs, float windows) {
                                                                                         : rs.diffuse_white_nits;
 }
 
+enum class PresentEncodingSource : uint8_t { kAuto, kOverride, kFallbackAuto };
+
 // The back buffer's encoding for a layer (present_path.hpp RunPresentPath): 1 SDR, 2 HDR10, 3 scRGB, 0 not served.
-uint32_t present_encoding(const nr::renodx::Settings& s, int space, bool space_set, DXGI_FORMAT format) {
+uint32_t present_encoding(const nr::renodx::Settings& s, int space, bool space_set, DXGI_FORMAT format,
+                          PresentEncodingSource* source = nullptr) {
     const bool float_format = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (!space_set) space = float_format ? int(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) : int(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     const uint32_t automatic = space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? 1u
                                : space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 2u
                                : space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? 3u : 0u;
     uint32_t e = s.present_encoding;
+    PresentEncodingSource src = e == 0 ? PresentEncodingSource::kAuto : PresentEncodingSource::kOverride;
     if (e != 0 && automatic != 0 &&
         ((e == 2 && format != DXGI_FORMAT_R10G10B10A2_UNORM && !float_format) || (e == 3 && !float_format))) {
-        if (s.frame_reuse) return 0;
+        if (s.frame_reuse) {
+            if (source) *source = src;
+            return 0;
+        }
         e = automatic;
+        src = PresentEncodingSource::kFallbackAuto;
     }
-    if (e == 0) e = automatic;
+    if (e == 0) {
+        e = automatic;
+        src = PresentEncodingSource::kAuto;
+    }
+    if (source) *source = src;
     if (e == 2) return format == DXGI_FORMAT_R10G10B10A2_UNORM || float_format ? 2u : 0u;
     if (e == 3) return float_format ? 3u : 0u;
     return e == 1 ? 1u : 0u;
+}
+
+void log_renodx_present_encoding(int api_id, uint8_t place_id, const char* place, int layer_number, DXGI_FORMAT format,
+                                 bool space_set, int space, uint32_t encoding, uint32_t setting,
+                                 PresentEncodingSource source, bool screen_known, IDXGISwapChain* sc) {
+    struct State {
+        DXGI_FORMAT format;
+        bool space_set;
+        int space;
+        uint32_t encoding;
+        uint32_t setting;
+        PresentEncodingSource source;
+        bool screen_known;
+    };
+    static std::mutex lock;
+    static std::map<std::pair<int, int>, State> last;
+    const State cur{format, space_set, space, encoding, setting, source, screen_known};
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        const auto key = std::make_pair((api_id << 8) | int(place_id), layer_number);
+        const auto it = last.find(key);
+        if (it != last.end() && it->second.format == cur.format && it->second.space_set == cur.space_set &&
+            it->second.space == cur.space && it->second.encoding == cur.encoding &&
+            it->second.setting == cur.setting && it->second.source == cur.source &&
+            it->second.screen_known == cur.screen_known)
+            return;
+        last[key] = cur;
+    }
+    const char* enc_name = encoding == 1u ? "SDR"
+                         : encoding == 2u ? "HDR10 PQ"
+                         : encoding == 3u ? "scRGB" : "unsupported";
+    char src_buf[32]{};
+    if (source == PresentEncodingSource::kAuto)
+        std::snprintf(src_buf, sizeof src_buf, "auto");
+    else if (source == PresentEncodingSource::kOverride)
+        std::snprintf(src_buf, sizeof src_buf, "override(%u)", unsigned(setting));
+    else
+        std::snprintf(src_buf, sizeof src_buf, "auto(override=%u)", unsigned(setting));
+    log("[nr] RenoDX Present encoding (layer %d, %s): %s (encoding=%u, source=%s, format=%u, space_set=%d, space=%d, screen_known=%d, sc=%p)",
+        layer_number, place, enc_name, unsigned(encoding), src_buf, unsigned(format),
+        space_set ? 1 : 0, space, screen_known ? 1 : 0, static_cast<void*>(sc));
 }
 
 uint32_t w2_present_encoding(int space, bool space_set, DXGI_FORMAT format,bool extended_sdr=false);
@@ -2201,6 +2254,7 @@ PresentPath::Screen screen_of(IDXGISwapChain* sc, DXGI_FORMAT format) {
     PresentPath::Screen& s = g_present.screen;
     s.space = space;
     s.space_set = space_set;
+    s.sc = sc;
     if (poll_white) s.white = white;
     s.known = true;
     return s;
@@ -2330,7 +2384,13 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             continue;
         }
         const nr::renodx::Settings& rs = l->cfg.renodx.values;
-        const uint32_t e = plain ? present_encoding(rs, space, space_set, format) : 0u;
+        PresentEncodingSource enc_src = rs.present_encoding == 0
+            ? PresentEncodingSource::kAuto : PresentEncodingSource::kOverride;
+        const uint32_t e = plain ? present_encoding(rs, space, space_set, format, &enc_src) : 0u;
+        const uint8_t place_id = at ? 2u : top ? 1u : 0u;
+        const char* place = at ? "DLSS-G evaluate" : top ? "game Present" : "system Present";
+        log_renodx_present_encoding(0, place_id, place, row_number(*l), bd.Format, space_set, space, e,
+                                    rs.present_encoding, enc_src, screen.known, at ? screen.sc : sc);
         if (!e) {
             unusable = true;
             layer_note(*l, 2, 3, "Present cannot serve this swap chain's colour format");
@@ -3795,6 +3855,7 @@ void erase_game_swap_meta_locked(IDXGISwapChain* sc) {
 void* slot_function(void* object, int slot);
 bool system_function(void* fn, HMODULE* owner, std::wstring* name);
 void remember_d3d12_swapchain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, bool allow_self_queue);
+void watch_colour(IDXGISwapChain* sc);
 bool game_swapchain(IDXGISwapChain* sc) {
     std::lock_guard<std::mutex> guard(g_sc_lock);
     return g_game_swapchains.count(sc) != 0;
@@ -3979,6 +4040,7 @@ ID3D12CommandQueue* resolve_unknown_swapchain_queue(IDXGISwapChain* sc, bool kno
         std::wstring name;
         const bool allow_self = !d3d12_self && system_function(slot_function(sc, 8), &owner, &name);
         remember_d3d12_swapchain(sc, queue, allow_self);
+        watch_colour(sc);
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
             log("[nr] Present layers: resolved swap chain %p (hwnd %p, %ux%u) -> queue %p via %s",
@@ -4417,6 +4479,19 @@ void pace_chain_refresh() {
 }
 void flush_xe_present(IDXGISwapChain*);
 std::atomic<bool> xe_proxies_seen{false};
+struct CreatedSwapInfo { uintptr_t key; HWND hwnd; };
+thread_local std::vector<CreatedSwapInfo>* t_create_inners = nullptr;
+struct CreateInnerScope {
+    std::vector<CreatedSwapInfo> own;
+    std::vector<CreatedSwapInfo>* prev = t_create_inners;
+    CreateInnerScope() { if (!prev) t_create_inners = &own; }
+    ~CreateInnerScope() { t_create_inners = prev; }
+    std::vector<CreatedSwapInfo>& list() { return prev ? *prev : own; }
+};
+HWND swapchain_hwnd(IDXGISwapChain* sc) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    return (sc && SUCCEEDED(sc->GetDesc(&sd))) ? sd.OutputWindow : nullptr;
+}
 template <int K>
 struct ScDetours {
     template <class Fn>
@@ -4434,7 +4509,11 @@ struct ScDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
         const nr::asi::hudcap::PresentCall hand;   // frame generation's hand-overs now: OptiScaler's own
         if (game) { pace_chain_refresh(); pace::frame_end(1); nr::pe::ffx_pacing::update(nr::frame_reuse::ran_lately() && pace::holding()); }
-        const HRESULT hr = original<Fn>(kDetourPresent)(sc, sync, flags);
+        HRESULT hr;
+        {
+            const nr::pe::menu::PresentScope present_scope(sc, !(flags & DXGI_PRESENT_TEST));
+            hr = original<Fn>(kDetourPresent)(sc, sync, flags);
+        }
         if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
         return hr;
     }
@@ -4451,30 +4530,51 @@ struct ScDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
         const nr::asi::hudcap::PresentCall hand;   // frame generation's hand-overs now: OptiScaler's own
         if (game) { pace_chain_refresh(); pace::frame_end(1); nr::pe::ffx_pacing::update(nr::frame_reuse::ran_lately() && pace::holding()); }
-        const HRESULT hr = original<Fn>(kDetourPresent1)(sc, sync, flags, params);
+        HRESULT hr;
+        {
+            const nr::pe::menu::PresentScope present_scope(sc, !(flags & DXGI_PRESENT_TEST));
+            hr = original<Fn>(kDetourPresent1)(sc, sync, flags, params);
+        }
         if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE colour(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_TYPE space) {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, DXGI_COLOR_SPACE_TYPE);
-        const HRESULT hr = original<Fn>(kDetourColour)(sc, space);
-        if (SUCCEEDED(hr)) nr::pe::menu::set_colour_space(sc, int(space));
+        HRESULT hr;
+        {
+            const nr::pe::menu::ColourScope colour_scope(sc);
+            hr = original<Fn>(kDetourColour)(sc, space);
+        }
+        if (SUCCEEDED(hr)) nr::pe::menu::set_colour_space(sc, int(space), "wrapper");
         return hr;
+    }
+    static void finish_create(IUnknown* device, IDXGISwapChain* sc, uint64_t before_create,
+                              CreateInnerScope& inner_scope, size_t start_idx) {
+        nr::pe::menu::new_swapchain(sc, before_create);
+        const uintptr_t my_key = nr::pe::menu::colour_key_of(sc);
+        const HWND my_hwnd = swapchain_hwnd(sc);
+        if (my_hwnd) {
+            auto& inners = inner_scope.list();
+            for (size_t i = start_idx; i < inners.size(); ++i)
+                if (inners[i].key && inners[i].hwnd == my_hwnd)
+                    nr::pe::menu::link_swapchain_key(sc, inners[i].key);
+        }
+        if (t_creating > 0 || inner_scope.prev) inner_scope.list().push_back({my_key, my_hwnd});
+        watch_colour(sc);
+        note_queue(device, sc);
+        pace::latency_forget(sc);
+        if (!t_creating) { note_created(sc); adopt_swapchain(device, sc); }
     }
     static HRESULT STDMETHODCALLTYPE create(IDXGIFactory* f, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
                                             IDXGISwapChain** out) {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
         const auto before_create = nr::pe::menu::colour_serial();
+        CreateInnerScope inner_scope;
+        const size_t start_idx = inner_scope.list().size();
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreate)(f, device, desc, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out && *out) {
-            nr::pe::menu::new_swapchain(*out, before_create);
-            watch_colour(*out);
-            note_queue(device, *out);
-            pace::latency_forget(*out);
-            if (!t_creating) { note_created(*out); adopt_swapchain(device, *out); }
-        }
+        if (SUCCEEDED(hr) && out && *out) finish_create(device, *out, before_create, inner_scope, start_idx);
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_hwnd(IDXGIFactory2* f, IUnknown* device, HWND hwnd,
@@ -4483,16 +4583,12 @@ struct ScDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
                                                const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
         const auto before_create = nr::pe::menu::colour_serial();
+        CreateInnerScope inner_scope;
+        const size_t start_idx = inner_scope.list().size();
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateHwnd)(f, device, hwnd, desc, fs, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out && *out) {
-            nr::pe::menu::new_swapchain(*out, before_create);
-            watch_colour(*out);
-            note_queue(device, *out);
-            pace::latency_forget(*out);
-            if (!t_creating) { note_created(*out); adopt_swapchain(device, *out); }
-        }
+        if (SUCCEEDED(hr) && out && *out) finish_create(device, *out, before_create, inner_scope, start_idx);
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_core(IDXGIFactory2* f, IUnknown* device, IUnknown* window,
@@ -4501,16 +4597,12 @@ struct ScDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*,
                                                IDXGIOutput*, IDXGISwapChain1**);
         const auto before_create = nr::pe::menu::colour_serial();
+        CreateInnerScope inner_scope;
+        const size_t start_idx = inner_scope.list().size();
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateCore)(f, device, window, desc, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out && *out) {
-            nr::pe::menu::new_swapchain(*out, before_create);
-            watch_colour(*out);
-            note_queue(device, *out);
-            pace::latency_forget(*out);
-            if (!t_creating) { note_created(*out); adopt_swapchain(device, *out); }
-        }
+        if (SUCCEEDED(hr) && out && *out) finish_create(device, *out, before_create, inner_scope, start_idx);
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_comp(IDXGIFactory2* f, IUnknown* device, const DXGI_SWAP_CHAIN_DESC1* desc,
@@ -4518,16 +4610,12 @@ struct ScDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*,
                                                IDXGISwapChain1**);
         const auto before_create = nr::pe::menu::colour_serial();
+        CreateInnerScope inner_scope;
+        const size_t start_idx = inner_scope.list().size();
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateComp)(f, device, desc, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out && *out) {
-            nr::pe::menu::new_swapchain(*out, before_create);
-            watch_colour(*out);
-            note_queue(device, *out);
-            pace::latency_forget(*out);
-            if (!t_creating) { note_created(*out); adopt_swapchain(device, *out); }
-        }
+        if (SUCCEEDED(hr) && out && *out) finish_create(device, *out, before_create, inner_scope, start_idx);
         return hr;
     }
     static void* of(DetourKind kind) {
@@ -4618,7 +4706,7 @@ bool hook_slot(void* object, int slot, DetourKind kind) {
     HMODULE owner = nullptr;
     std::wstring name;
     const bool in_place = system_function(fn, &owner, &name);
-    if (kind == kDetourColour && in_place) return nr::pe::menu::watch_system_colour(fn);
+    if (kind == kDetourColour && in_place) return nr::pe::menu::watch_system_colour(fn, "swapchain");
     if (const auto it = hooked.find(fn); it != hooked.end()) {
         if (in_place || it->second < 0) return it->second != -1;
         // the same function in another table (another class's, or an object's own copy): this slot to its detour too
@@ -4751,13 +4839,49 @@ void remember_d3d12_swapchain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, 
     if (drop_q) drop_q->Release();
 }
 
+IUnknown* unwrap_swapchain_one(IUnknown* obj) {
+    if (!obj) return nullptr;
+    static const GUID kStreamlineUnwrapIID = {
+        0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
+    static const GUID kSpecialKUnwrapIID = {
+        0xe8a33b4a, 0x1405, 0x424c, {0xae, 0x88, 0x0d, 0x3e, 0x9d, 0x46, 0xc9, 0x14}};
+    IUnknown* raw = nullptr;
+    if (SUCCEEDED(obj->QueryInterface(kStreamlineUnwrapIID, reinterpret_cast<void**>(&raw))) && raw && raw != obj)
+        return raw;
+    if (raw) { raw->Release(); raw = nullptr; }
+    if (SUCCEEDED(obj->QueryInterface(kSpecialKUnwrapIID, reinterpret_cast<void**>(&raw))) && raw && raw != obj)
+        return raw;
+    if (raw) raw->Release();
+    return nullptr;
+}
 void watch_colour(IDXGISwapChain* sc) {
-    IDXGISwapChain3* sc3 = nullptr;
-    if (sc && SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
-        if (!hook_slot(sc3, 38, kDetourColour))
-            log("[nr] SetColorSpace1 could not be tracked on swap chain %p", static_cast<void*>(sc));
-        sc3->Release();
+    if (!sc) return;
+    sc->AddRef();
+    IDXGISwapChain* held[5]{sc};
+    size_t held_n = 1;
+    IDXGISwapChain* cur = sc;
+    for (int depth = 0; depth < 5 && cur; ++depth) {
+        IDXGISwapChain3* sc3 = nullptr;
+        if (SUCCEEDED(cur->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
+            if (!hook_slot(sc3, 38, kDetourColour))
+                log("[nr] SetColorSpace1 could not be tracked on swap chain %p", static_cast<void*>(cur));
+            sc3->Release();
+        }
+        if (held_n >= 5) break;
+        IUnknown* raw = unwrap_swapchain_one(cur);
+        if (!raw) break;
+        IDXGISwapChain* next = nullptr;
+        const HRESULT hr = raw->QueryInterface(IID_PPV_ARGS(&next));
+        raw->Release();
+        if (FAILED(hr) || !next) break;
+        bool seen = false;
+        for (size_t i = 0; i < held_n && !seen; ++i)
+            if (same_com_object(held[i], next)) seen = true;
+        if (seen) { next->Release(); break; }
+        held[held_n++] = next;
+        cur = next;
     }
+    while (held_n > 0) held[--held_n]->Release();
 }
 void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     ID3D12CommandQueue* queue = nullptr;
@@ -4857,18 +4981,25 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
 
 void adopt_factory(void* factory) {
     if (!factory) return;
-    IDXGIFactory* f = nullptr;
-    if (SUCCEEDED(static_cast<IUnknown*>(factory)->QueryInterface(IID_PPV_ARGS(&f))) && f) {
-        hook_slot(f, 10, kDetourCreate);
-        f->Release();
-    }
-    IDXGIFactory2* f2 = nullptr;
-    if (SUCCEEDED(static_cast<IUnknown*>(factory)->QueryInterface(IID_PPV_ARGS(&f2))) && f2) {
-        hook_slot(f2, 15, kDetourCreateHwnd);
-        hook_slot(f2, 16, kDetourCreateCore);
-        hook_slot(f2, 24, kDetourCreateComp);
-        f2->Release();
-    }
+    auto hook_one = [](IUnknown* obj) {
+        if (!obj) return;
+        IDXGIFactory* f = nullptr;
+        if (SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(&f))) && f) {
+            hook_slot(f, 10, kDetourCreate);
+            f->Release();
+        }
+        IDXGIFactory2* f2 = nullptr;
+        if (SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(&f2))) && f2) {
+            hook_slot(f2, 15, kDetourCreateHwnd);
+            hook_slot(f2, 16, kDetourCreateCore);
+            hook_slot(f2, 24, kDetourCreateComp);
+            f2->Release();
+        }
+    };
+    IUnknown* const outer = static_cast<IUnknown*>(factory);
+    hook_one(outer);
+    IUnknown* const inner = unwrap_d3d12_object(outer);
+    if (inner && inner != outer) hook_one(inner);
 }
 using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 using CreateFactory2Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
@@ -4876,17 +5007,17 @@ CreateFactoryFn real_create_factory = nullptr, real_create_factory1 = nullptr;
 CreateFactory2Fn real_create_factory2 = nullptr;
 HRESULT WINAPI hk_create_factory(REFIID riid, void** out) {
     const HRESULT hr = real_create_factory(riid, out);
-    if (SUCCEEDED(hr) && out && !t_creating) adopt_factory(*out);
+    if (SUCCEEDED(hr) && out && *out) adopt_factory(*out);
     return hr;
 }
 HRESULT WINAPI hk_create_factory1(REFIID riid, void** out) {
     const HRESULT hr = real_create_factory1(riid, out);
-    if (SUCCEEDED(hr) && out && !t_creating) adopt_factory(*out);
+    if (SUCCEEDED(hr) && out && *out) adopt_factory(*out);
     return hr;
 }
 HRESULT WINAPI hk_create_factory2(UINT flags, REFIID riid, void** out) {
     const HRESULT hr = real_create_factory2(flags, riid, out);
-    if (SUCCEEDED(hr) && out && !t_creating) adopt_factory(*out);
+    if (SUCCEEDED(hr) && out && *out) adopt_factory(*out);
     return hr;
 }
 
@@ -5082,7 +5213,15 @@ void fg_inners_add(const std::vector<IDXGISwapChain*>& inners, const void* proxy
 // Observe the provider's own proxy separately from the game's top-level
 // chain. An until-Present tag received inside the game's Present can still
 // be copied on this proxy's queue before the library starts its Present.
-struct XeProxy { ID3D12CommandQueue* queue=nullptr; IDXGISwapChain* sc=nullptr; IDXGISwapChain1* sc1=nullptr; };
+struct XeProxy {
+    ID3D12CommandQueue* queue = nullptr;
+    IDXGISwapChain* sc = nullptr;
+    IDXGISwapChain1* sc1 = nullptr;
+    uintptr_t app_colour_key = 0;
+    uintptr_t proxy_colour_key = 0;
+    uint64_t before_create = 0;
+    bool proxy_reset_done = false;
+};
 std::unordered_map<void*,XeProxy> xe_proxies;
 void xe_queue(void* context,ID3D12CommandQueue* queue) {
     if(!context || !queue)return;
@@ -5091,10 +5230,50 @@ void xe_queue(void* context,ID3D12CommandQueue* queue) {
     if(p.queue==queue)return;
     queue->AddRef();if(p.queue)p.queue->Release();p.queue=queue;
 }
+void xe_reset_init(void* context, uintptr_t app_key, uint64_t before_create) {
+    if (!context) return;
+    uintptr_t forget_key = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        auto& p = xe_proxies[context];
+        if (p.proxy_colour_key && p.proxy_colour_key != p.app_colour_key && p.proxy_colour_key != app_key)
+            forget_key = p.proxy_colour_key;
+        p.app_colour_key = app_key;
+        p.before_create = before_create;
+        p.proxy_colour_key = 0;
+        p.proxy_reset_done = false;
+    }
+    if (forget_key) nr::pe::menu::forget_swapchain_key(forget_key);
+}
 void xe_proxy(void* context,IUnknown* object) {
     IDXGISwapChain* sc=nullptr;
     if(!object || FAILED(object->QueryInterface(IID_PPV_ARGS(&sc))))return;
     IDXGISwapChain1* sc1=nullptr;sc->QueryInterface(IID_PPV_ARGS(&sc1));
+    uintptr_t app_key = 0, prev_proxy = 0;
+    uint64_t before_create = 0;
+    bool reset_done = false;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        if (auto it = xe_proxies.find(context); it != xe_proxies.end()) {
+            app_key = it->second.app_colour_key;
+            prev_proxy = it->second.proxy_colour_key;
+            before_create = it->second.before_create;
+            reset_done = it->second.proxy_reset_done;
+        }
+    }
+    const uintptr_t proxy_key = nr::pe::menu::colour_key_of(sc);
+    if (!reset_done || proxy_key != prev_proxy) {
+        if (prev_proxy && prev_proxy != app_key && prev_proxy != proxy_key)
+            nr::pe::menu::forget_swapchain_key(prev_proxy);
+        if (proxy_key && proxy_key != app_key)
+            nr::pe::menu::new_swapchain(sc, before_create);
+        if (app_key && proxy_key && proxy_key != app_key)
+            nr::pe::menu::link_swapchain_key(sc, app_key);
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        auto& p = xe_proxies[context];
+        p.proxy_colour_key = proxy_key;
+        p.proxy_reset_done = true;
+    }
     watch_colour(sc);
     bool hooked=hook_slot(sc,8,kDetourPresent);
     if(sc1)hooked=hook_slot(sc1,22,kDetourPresent1) && hooked;
@@ -5110,24 +5289,50 @@ void xe_proxy(void* context,IUnknown* object) {
 template <int S>
 int32_t hk_xefg_init(void* context, ID3D12CommandQueue* queue, const void* params) {
     xe_queue(context,queue);
-    if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].xefg_init(context, queue, params);
-    fg_note_queue(context, queue);
+    const uint64_t before_create = nr::pe::menu::colour_serial();
     // xefg_swapchain_d3d12_init_params_t starts with pApplicationSwapChain: the game's swap chain goes under the proxy
     IDXGISwapChain* app = params ? *static_cast<IDXGISwapChain* const*>(params) : nullptr;
+    const uintptr_t app_key = app ? nr::pe::menu::colour_key_of(app) : 0;
+    if (!game_fg_call(__builtin_return_address(0))) {
+        const int32_t rc = g_fg_slot[S].xefg_init(context, queue, params);
+        if (rc == 0) xe_reset_init(context, app_key, before_create);
+        return rc;
+    }
+    fg_note_queue(context, queue);
     const int32_t rc = g_fg_slot[S].xefg_init(context, queue, params);
-    if (rc == 0 && app) fg_inners_add({app}, nullptr);
+    if (rc == 0) {
+        xe_reset_init(context, app_key, before_create);
+        if (app) fg_inners_add({app}, nullptr);
+    }
     return rc;
 }
 template <int S>
 int32_t hk_xefg_init_desc(void* context, HWND hwnd, const void* desc, const void* fs, ID3D12CommandQueue* queue, void* factory,
                           const void* params) {
     xe_queue(context,queue);
-    if (!game_fg_call(__builtin_return_address(0)))
-        return g_fg_slot[S].xefg_init_desc(context, hwnd, desc, fs, queue, factory, params);
+    const uint64_t before_create = nr::pe::menu::colour_serial();
+    auto find_inner_key = [&](const std::vector<CreatedSwapInfo>& inners, size_t start_idx) -> uintptr_t {
+        if (!hwnd) return 0;
+        for (size_t i = inners.size(); i > start_idx; --i)
+            if (inners[i - 1].key && inners[i - 1].hwnd == hwnd) return inners[i - 1].key;
+        return 0;
+    };
+    if (!game_fg_call(__builtin_return_address(0))) {
+        CreateInnerScope inner_scope;
+        const size_t start_idx = inner_scope.list().size();
+        const int32_t rc = g_fg_slot[S].xefg_init_desc(context, hwnd, desc, fs, queue, factory, params);
+        if (rc == 0) xe_reset_init(context, find_inner_key(inner_scope.list(), start_idx), before_create);
+        return rc;
+    }
     fg_note_queue(context, queue);
     Fsr3Call call;
+    CreateInnerScope inner_scope;
+    const size_t start_idx = inner_scope.list().size();
     const int32_t rc = g_fg_slot[S].xefg_init_desc(context, hwnd, desc, fs, queue, factory, params);
-    if (rc == 0 && !call.nested) fg_inners_add(call.inners, nullptr);
+    if (rc == 0) {
+        xe_reset_init(context, find_inner_key(inner_scope.list(), start_idx), before_create);
+        if (!call.nested) fg_inners_add(call.inners, nullptr);
+    }
     return rc;
 }
 template <int S>
@@ -5142,12 +5347,19 @@ int32_t hk_xefg_get_ptr(void* context, REFIID riid, void** out) {
 template <int S>
 int32_t hk_xefg_destroy(void* context) {
     if (game_fg_call(__builtin_return_address(0))) fg_forget(context);
+    uintptr_t forget_key = 0;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
         auto it=xe_proxies.find(context);
-        if(it!=xe_proxies.end()){if(it->second.queue)it->second.queue->Release();xe_proxies.erase(it);}
+        if(it!=xe_proxies.end()){
+            if (it->second.proxy_colour_key && it->second.proxy_colour_key != it->second.app_colour_key)
+                forget_key = it->second.proxy_colour_key;
+            if(it->second.queue)it->second.queue->Release();
+            xe_proxies.erase(it);
+        }
         xe_proxies_seen.store(!xe_proxies.empty(),std::memory_order_relaxed);
     }
+    if (forget_key) nr::pe::menu::forget_swapchain_key(forget_key);
     nr::asi::hudcap::xefg_delay_forget(context);   // (anyone's: OptiScaler's own frame generation's inputs are followed too)
     return g_fg_slot[S].xefg_destroy(context);
 }
@@ -5157,6 +5369,68 @@ struct FfxSwapChainWrap { FfxHeader header; IDXGISwapChain4** swapchain; ID3D12C
 struct FfxSwapChainNew { FfxHeader header; IDXGISwapChain4** swapchain; void* desc; void* factory; ID3D12CommandQueue* queue; };
 struct FfxSwapChainHwnd { FfxHeader header; IDXGISwapChain4** swapchain; HWND hwnd; void* desc; void* fs; void* factory;
                           ID3D12CommandQueue* queue; };
+struct FfxProxyKey { uintptr_t proxy = 0; uintptr_t wrapped = 0; };
+std::unordered_map<void*, FfxProxyKey> g_ffx_proxy_keys;   // g_sc_lock
+void ffx_forget_proxy(void* context) {
+    if (!context) return;
+    FfxProxyKey old{};
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        if (auto it = g_ffx_proxy_keys.find(context); it != g_ffx_proxy_keys.end()) {
+            old = it->second;
+            g_ffx_proxy_keys.erase(it);
+        }
+    }
+    if (old.proxy && old.proxy != old.wrapped) nr::pe::menu::forget_swapchain_key(old.proxy);
+}
+uintptr_t ffx_wrapped_key(FfxHeader* desc) {
+    for (FfxHeader* h = desc; h; h = h->next)
+        if (h->type == 0x30001u && reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain &&
+            *reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain)
+            return nr::pe::menu::colour_key_of(*reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain);
+    return 0;
+}
+void ffx_link_and_watch(void** context, FfxHeader* desc, uint64_t before_create, uintptr_t wrapped_key,
+                        const std::vector<CreatedSwapInfo>& inners, size_t start_idx) {
+    for (FfxHeader* h = desc; h; h = h->next) {
+        IDXGISwapChain4** out = nullptr;
+        HWND hwnd = nullptr;
+        if (h->type == 0x30001u) out = reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain;
+        else if (h->type == 0x30005u) out = reinterpret_cast<FfxSwapChainNew*>(h)->swapchain;
+        else if (h->type == 0x30006u) {
+            out = reinterpret_cast<FfxSwapChainHwnd*>(h)->swapchain;
+            hwnd = reinterpret_cast<FfxSwapChainHwnd*>(h)->hwnd;
+        } else {
+            continue;
+        }
+        if (!out || !*out) break;
+        const uintptr_t proxy_key = nr::pe::menu::colour_key_of(*out);
+        uintptr_t peer_key = 0;
+        if (h->type == 0x30001u) {
+            peer_key = wrapped_key;
+        } else {
+            const HWND out_hwnd = hwnd ? hwnd : swapchain_hwnd(*out);
+            if (out_hwnd)
+                for (size_t i = inners.size(); i > start_idx; --i)
+                    if (inners[i - 1].key && inners[i - 1].hwnd == out_hwnd) { peer_key = inners[i - 1].key; break; }
+        }
+        if (context && *context && proxy_key) {
+            FfxProxyKey old{};
+            {
+                std::lock_guard<std::mutex> guard(g_sc_lock);
+                FfxProxyKey& slot = g_ffx_proxy_keys[*context];
+                old = slot;
+                slot = {proxy_key, h->type == 0x30001u ? wrapped_key : 0};
+            }
+            if (old.proxy && old.proxy != old.wrapped && old.proxy != proxy_key && old.proxy != peer_key)
+                nr::pe::menu::forget_swapchain_key(old.proxy);
+        }
+        if (proxy_key && proxy_key != peer_key) nr::pe::menu::new_swapchain(*out, before_create);
+        if (peer_key && proxy_key && proxy_key != peer_key) nr::pe::menu::link_swapchain_key(*out, peer_key);
+        watch_colour(*out);
+        break;
+    }
+}
 // A frame generation swap chain context made (anyone's: OptiScaler's own FSR frame generation too) - its frame pacing while
 // frame reuse runs (nr_ffx_pacing.hpp)
 bool ffx_swapchain_desc(const FfxHeader* desc) {
@@ -5176,20 +5450,32 @@ void ffx_pacing_note(void** context, FfxHeader* desc, bool own = false) {
 }
 template <int S>
 uint32_t hk_ffx_create(void** context, FfxHeader* desc, const void* alloc) {
-    if (ffx_swapchain_desc(desc)) nr::asi::hudcap::fg_hook_libraries_now();
+    const bool is_sc = ffx_swapchain_desc(desc);
+    if (is_sc) nr::asi::hudcap::fg_hook_libraries_now();
+    const uint64_t before_create = is_sc ? nr::pe::menu::colour_serial() : 0;
+    const uintptr_t wrapped_key = is_sc ? ffx_wrapped_key(desc) : 0;
     if (!game_fg_call(__builtin_return_address(0))) {
+        CreateInnerScope inner_scope;
+        const size_t start_idx = inner_scope.list().size();
         const uint32_t rc = g_fg_slot[S].ffx_create(context, desc, alloc);
-        if (rc == 0) ffx_pacing_note<S>(context, desc);
+        if (rc == 0 && is_sc) {
+            ffx_pacing_note<S>(context, desc);
+            ffx_link_and_watch(context, desc, before_create, wrapped_key, inner_scope.list(), start_idx);
+        }
         return rc;
     }
     IDXGISwapChain* wrapped = nullptr;   // WRAP: the game's swap chain goes under the proxy
-    for (FfxHeader* h = desc; h; h = h->next)
-        if (h->type == 0x30001u && reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain)
-            wrapped = *reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain;
+    if (is_sc)
+        for (FfxHeader* h = desc; h; h = h->next)
+            if (h->type == 0x30001u && reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain)
+                wrapped = *reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain;
     Fsr3Call call;
+    CreateInnerScope inner_scope;
+    const size_t start_idx = inner_scope.list().size();
     const uint32_t rc = g_fg_slot[S].ffx_create(context, desc, alloc);
     if (rc != 0 || !context || !*context) return rc;
     ffx_pacing_note<S>(context, desc);
+    if (is_sc) ffx_link_and_watch(context, desc, before_create, wrapped_key, inner_scope.list(), start_idx);
     for (FfxHeader* h = desc; h; h = h->next) {
         IDXGISwapChain4** out = nullptr;
         ID3D12CommandQueue* queue = nullptr;
@@ -5217,6 +5503,7 @@ template <int S>
 uint32_t hk_ffx_destroy(void** context, const void* alloc) {
     if (context && *context) {
         if (game_fg_call(__builtin_return_address(0))) fg_forget(*context);
+        ffx_forget_proxy(*context);
         nr::pe::ffx_pacing::forget(*context);   // (anyone's, before the library's: no call of ours on it after)
         nr::asi::hudcap::ffx_delay_forget(*context);   // (anyone's: OptiScaler's own frame generation's inputs are followed too)
     }
@@ -5225,14 +5512,23 @@ uint32_t hk_ffx_destroy(void** context, const void* alloc) {
 // OptiScaler's own calls past its hook of the exports (its frame generation's swap chain and contexts)
 template <int S>
 uint32_t hk_ffx_create_own(void** context, FfxHeader* desc, const void* alloc) {
-    if (ffx_swapchain_desc(desc)) nr::asi::hudcap::fg_hook_libraries_now();
+    const bool is_sc = ffx_swapchain_desc(desc);
+    if (is_sc) nr::asi::hudcap::fg_hook_libraries_now();
+    const uint64_t before_create = is_sc ? nr::pe::menu::colour_serial() : 0;
+    const uintptr_t wrapped_key = is_sc ? ffx_wrapped_key(desc) : 0;
+    CreateInnerScope inner_scope;
+    const size_t start_idx = inner_scope.list().size();
     const uint32_t rc = g_fg_slot[S].ffx_create_own(context, desc, alloc);
-    if (rc == 0) ffx_pacing_note<S>(context, desc, true);
+    if (rc == 0 && is_sc) {
+        ffx_pacing_note<S>(context, desc, true);
+        ffx_link_and_watch(context, desc, before_create, wrapped_key, inner_scope.list(), start_idx);
+    }
     return rc;
 }
 template <int S>
 uint32_t hk_ffx_destroy_own(void** context, const void* alloc) {
     if (context && *context) {
+        ffx_forget_proxy(*context);
         nr::pe::ffx_pacing::forget(*context);
         nr::asi::hudcap::ffx_delay_forget(*context);
     }
@@ -5242,8 +5538,29 @@ uint32_t hk_ffx_destroy_own(void** context, const void* alloc) {
 // (their Presents frame generation's, also from a presenting thread inside the game's executable), the proxy the game's.
 // Only one at a time (the last made; a game has one). OptiScaler's own frame generation answering these calls (its
 // fsrfg30 input) hands out its own swap chain, already followed: left alone.
-void fsr3_adopt(Fsr3Call& call, int32_t rc, IDXGISwapChain4** out, ID3D12CommandQueue* queue) {
+void fsr3_adopt(Fsr3Call& call, int32_t rc, IDXGISwapChain4** out, ID3D12CommandQueue* queue,
+                uint64_t before_create, uintptr_t old_key, const std::vector<CreatedSwapInfo>& inners, size_t start_idx) {
     if (call.nested || rc != 0 || !out || !*out || !queue) return;
+    const uintptr_t proxy_key = nr::pe::menu::colour_key_of(*out);
+    uintptr_t inner_key = 0;
+    if (const HWND out_hwnd = swapchain_hwnd(*out)) {
+        for (size_t i = inners.size(); i > start_idx; --i)
+            if (inners[i - 1].key && inners[i - 1].hwnd == out_hwnd) { inner_key = inners[i - 1].key; break; }
+    }
+    const uintptr_t peer_key = inner_key ? inner_key : old_key;
+    static uintptr_t fsr3_proxy_key = 0, fsr3_wrapped_key = 0;   // g_sc_lock
+    uintptr_t forget_key = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        if (fsr3_proxy_key && fsr3_proxy_key != fsr3_wrapped_key &&
+            fsr3_proxy_key != proxy_key && fsr3_proxy_key != peer_key)
+            forget_key = fsr3_proxy_key;
+        fsr3_proxy_key = proxy_key;
+        fsr3_wrapped_key = inner_key ? 0 : old_key;
+    }
+    if (forget_key) nr::pe::menu::forget_swapchain_key(forget_key);
+    if (proxy_key && proxy_key != peer_key) nr::pe::menu::new_swapchain(*out, before_create);
+    if (peer_key && proxy_key && proxy_key != peer_key) nr::pe::menu::link_swapchain_key(*out, peer_key);
     void* present = slot_function(*out, 8);
     if (in_range(g_opti_range, present)) return;
     static int key;   // one FSR 3.0 swap chain at a time
@@ -5260,26 +5577,36 @@ void fsr3_adopt(Fsr3Call& call, int32_t rc, IDXGISwapChain4** out, ID3D12Command
 template <int S>
 int32_t hk_fsr3_replace(ID3D12CommandQueue* queue, IDXGISwapChain4** swapchain) {
     if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].fsr3_replace(queue, swapchain);
+    const uint64_t before_create = nr::pe::menu::colour_serial();
+    const uintptr_t old_key = (swapchain && *swapchain) ? nr::pe::menu::colour_key_of(*swapchain) : 0;
     Fsr3Call call;
+    CreateInnerScope inner_scope;
+    const size_t start_idx = inner_scope.list().size();
     const int32_t rc = g_fg_slot[S].fsr3_replace(queue, swapchain);
-    fsr3_adopt(call, rc, swapchain, queue);
+    fsr3_adopt(call, rc, swapchain, queue, before_create, old_key, inner_scope.list(), start_idx);
     return rc;
 }
 template <int S>
 int32_t hk_fsr3_create(DXGI_SWAP_CHAIN_DESC* desc, ID3D12CommandQueue* queue, IDXGIFactory* factory, IDXGISwapChain4** out) {
     if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].fsr3_create(desc, queue, factory, out);
+    const uint64_t before_create = nr::pe::menu::colour_serial();
     Fsr3Call call;
+    CreateInnerScope inner_scope;
+    const size_t start_idx = inner_scope.list().size();
     const int32_t rc = g_fg_slot[S].fsr3_create(desc, queue, factory, out);
-    fsr3_adopt(call, rc, out, queue);
+    fsr3_adopt(call, rc, out, queue, before_create, 0, inner_scope.list(), start_idx);
     return rc;
 }
 template <int S>
 int32_t hk_fsr3_create_hwnd(HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, ID3D12CommandQueue* queue,
                             IDXGIFactory* factory, IDXGISwapChain4** out) {
     if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].fsr3_create_hwnd(hwnd, desc, fs, queue, factory, out);
+    const uint64_t before_create = nr::pe::menu::colour_serial();
     Fsr3Call call;
+    CreateInnerScope inner_scope;
+    const size_t start_idx = inner_scope.list().size();
     const int32_t rc = g_fg_slot[S].fsr3_create_hwnd(hwnd, desc, fs, queue, factory, out);
-    fsr3_adopt(call, rc, out, queue);
+    fsr3_adopt(call, rc, out, queue, before_create, 0, inner_scope.list(), start_idx);
     return rc;
 }
 template <int S>
@@ -8413,7 +8740,8 @@ uint32_t w2_present_encoding(int space, bool space_set, DXGI_FORMAT format,bool 
 
 // The runs for `layers` on a back buffer of this encoding (rows of the refused ones say so).
 std::vector<VkPresentRun> present_runs(const std::vector<const Layer*>& layers, int space, bool space_set,
-                                       DXGI_FORMAT format, float windows_white, bool plain, bool* unusable) {
+                                       DXGI_FORMAT format, float windows_white, bool plain, bool* unusable,
+                                       int api_id = -1, const char* place = nullptr, IDXGISwapChain* sc = nullptr) {
     std::vector<VkPresentRun> runs;
     const uint32_t w2_default=plain?w2_present_encoding(space,space_set,format):0;
     for (const Layer* l : layers) {
@@ -8424,7 +8752,12 @@ std::vector<VkPresentRun> present_runs(const std::vector<const Layer*>& layers, 
             continue;
         }
         const nr::renodx::Settings& rs = l->cfg.renodx.values;
-        const uint32_t e = plain ? present_encoding(rs, space, space_set, format) : 0u;
+        PresentEncodingSource enc_src = rs.present_encoding == 0
+            ? PresentEncodingSource::kAuto : PresentEncodingSource::kOverride;
+        const uint32_t e = plain ? present_encoding(rs, space, space_set, format, &enc_src) : 0u;
+        if (api_id >= 0 && place)
+            log_renodx_present_encoding(api_id, uint8_t(api_id == 1 ? 3u : 4u), place, row_number(*l), format, space_set, space, e,
+                                        rs.present_encoding, enc_src, true, sc);
         if (!e) {
             *unusable = true;
             layer_note(*l, 2, 3, "Present cannot serve this swap chain's colour format");
@@ -10047,7 +10380,7 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     const int space = dxgi_space(rec.space);
     bool unusable = false;
     const std::vector<VkPresentRun> runs = present_runs(layers, space, true, twin, 0.f, twin != DXGI_FORMAT_UNKNOWN && space >= 0,
-                                                        &unusable);
+                                                        &unusable, 2, "Vulkan Present", nullptr);
     if (unusable != P.unusable) {
         P.unusable = unusable;
         log(unusable ? "[nr] Present layers (Vulkan): this swap chain cannot be served (colour space %d, format %d); the "
@@ -11307,7 +11640,8 @@ void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device) {
     static float windows_white = 0.f;
     if (const ULONGLONG now = GetTickCount64(); !polled || now - polled >= 1000) { polled = now; windows_white = sdr_white(sc); }
     bool unusable = false;
-    const std::vector<VkPresentRun> runs = present_runs(layers, space, space_set, format, windows_white, plain, &unusable);
+    const std::vector<VkPresentRun> runs = present_runs(layers, space, space_set, format, windows_white, plain, &unusable,
+                                                        1, "D3D11 Present", sc);
     if (unusable != P.unusable) {
         P.unusable = unusable;
         log(unusable ? "[nr] Present layers (D3D11): this swap chain cannot be served (colour space %d%s, format %u); the "

@@ -1215,36 +1215,161 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
 struct Encoding { uint32_t mode; float scale; const char* name; };
 
-// A wrapper and its inner chain can each receive SetColorSpace1. Record
-// their own writes, never borrow the setting of another chain on the window.
-struct Space { DXGI_COLOR_SPACE_TYPE value; DXGI_FORMAT format; uint64_t serial; };
-std::mutex g_spaces_mutex;
-std::atomic<uint64_t> g_space_serial{0};
-std::unordered_map<uintptr_t, Space> g_spaces;
+const char* colour_space_name(int space) {
+    switch (space) {
+        case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: return "SDR (G22 P709)";
+        case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: return "scRGB (G10 P709)";
+        case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: return "HDR10 PQ (G2084 P2020)";
+        case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709: return "studio G22 P709";
+        case DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020: return "studio G2084 P2020";
+        default: return "other";
+    }
+}
 
-uintptr_t colour_key(IDXGISwapChain* sc) {
+const GUID kStreamlineUnwrapIID = {
+    0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
+const GUID kSpecialKUnwrapIID = {
+    0xe8a33b4a, 0x1405, 0x424c, {0xae, 0x88, 0x0d, 0x3e, 0x9d, 0x46, 0xc9, 0x14}};
+
+uintptr_t com_identity_key(IUnknown* obj) {
+    if (!obj) return 0;
     IUnknown* identity = nullptr;
-    if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&identity))) || !identity)
-        return reinterpret_cast<uintptr_t>(sc);
+    if (FAILED(obj->QueryInterface(IID_PPV_ARGS(&identity))) || !identity)
+        return reinterpret_cast<uintptr_t>(obj);
     const auto key = reinterpret_cast<uintptr_t>(identity);
     identity->Release();
     return key;
 }
-bool explicit_space(IDXGISwapChain* sc, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE& space) {
-    if (!g_space_serial.load(std::memory_order_relaxed)) return false;
-    const auto key = colour_key(sc);
-    std::lock_guard<std::mutex> lock(g_spaces_mutex);
-    const auto it = g_spaces.find(key);
-    if (it == g_spaces.end()) return false;
-    const auto stored = it->second.value;
-    if ((it->second.format != DXGI_FORMAT_UNKNOWN && it->second.format != format) ||
-        (stored == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 && format != DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-        (stored == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
-         format != DXGI_FORMAT_R16G16B16A16_FLOAT)) {
-        g_spaces.erase(it);
-        return false;
+
+// Walks transparent proxy layers (Streamline, Special K) while holding each hop
+// alive so inner pointers stay valid until the keys are collected.
+size_t collect_colour_keys(IDXGISwapChain* sc, uintptr_t out[5]) {
+    if (!sc) return 0;
+    size_t count = 0;
+    out[count++] = com_identity_key(sc);
+    IUnknown* held[4]{};
+    size_t held_count = 0;
+    IUnknown* cur = sc;
+    for (int depth = 0; depth < 4 && count < 5 && cur; ++depth) {
+        IUnknown* raw = nullptr;
+        if (FAILED(cur->QueryInterface(kStreamlineUnwrapIID, reinterpret_cast<void**>(&raw))) || !raw || raw == cur) {
+            release(raw);
+            if (FAILED(cur->QueryInterface(kSpecialKUnwrapIID, reinterpret_cast<void**>(&raw))) || !raw || raw == cur) {
+                release(raw);
+                break;
+            }
+        }
+        const uintptr_t key = com_identity_key(raw);
+        bool seen = !key;
+        for (size_t i = 0; i < count && !seen; ++i)
+            if (out[i] == key) seen = true;
+        if (seen) {
+            raw->Release();
+            break;
+        }
+        out[count++] = key;
+        held[held_count++] = raw;
+        cur = raw;
     }
-    space = stored;
+    while (held_count > 0) held[--held_count]->Release();
+    return count;
+}
+
+// A wrapper and its inner chain can each receive SetColorSpace1. Record their own
+// writes and only share across verified proxy/wrapper edges, never across unrelated
+// chains on the same window.
+struct Space { DXGI_COLOR_SPACE_TYPE value; DXGI_FORMAT format; uint64_t serial; };
+struct ColourLink { uintptr_t a; uintptr_t b; uint64_t serial; };
+constexpr size_t kMaxColourLinks = 64;
+std::mutex g_spaces_mutex;
+std::atomic<uint64_t> g_space_serial{0};        // incremented only on SetColorSpace1 writes
+std::atomic<uint64_t> g_colour_epoch{0};        // incremented on writes and link additions
+std::atomic<uint64_t> g_new_swapchain_epoch{0}; // invalidates thread-local nested Present cache
+std::unordered_map<uintptr_t, Space> g_spaces;
+std::vector<ColourLink> g_colour_links;
+thread_local IDXGISwapChain* t_present_outer = nullptr;
+thread_local IDXGISwapChain* t_colour_outer = nullptr;
+
+void add_colour_link_locked(uintptr_t a, uintptr_t b, uint64_t serial) {
+    if (!a || !b || a == b) return;
+    for (ColourLink& e : g_colour_links) {
+        if ((e.a == a && e.b == b) || (e.a == b && e.b == a)) {
+            if (serial > e.serial) e.serial = serial;
+            return;
+        }
+    }
+    if (g_colour_links.size() >= kMaxColourLinks) g_colour_links.erase(g_colour_links.begin());
+    g_colour_links.push_back({a, b, serial});
+}
+
+void observe_nested_present(IDXGISwapChain* inner) {
+    IDXGISwapChain* const outer = t_present_outer;
+    if (!outer || !inner || outer == inner) return;
+    struct CacheEntry { IDXGISwapChain* outer; IDXGISwapChain* inner; uint64_t reset; };
+    thread_local CacheEntry cache[4]{};
+    thread_local unsigned next_slot = 0;
+    const uint64_t reset = g_new_swapchain_epoch.load(std::memory_order_acquire);
+    for (const CacheEntry& e : cache)
+        if (e.outer == outer && e.inner == inner && e.reset == reset) return;
+    DXGI_SWAP_CHAIN_DESC od{}, id{};
+    if (SUCCEEDED(outer->GetDesc(&od)) && SUCCEEDED(inner->GetDesc(&id)) &&
+        od.OutputWindow && od.OutputWindow == id.OutputWindow) {
+        link_swapchains(outer, inner);
+    }
+    cache[next_slot++ & 3u] = {outer, inner, reset};
+}
+
+uintptr_t colour_key(IDXGISwapChain* sc) {
+    return com_identity_key(sc);
+}
+bool explicit_space(IDXGISwapChain* sc, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE& space) {
+    if (!sc || !g_space_serial.load(std::memory_order_acquire)) return false;
+    uintptr_t self_keys[5]{};
+    const size_t self_n = collect_colour_keys(sc, self_keys);
+    if (!self_n) return false;
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    uintptr_t visited[16]{};
+    size_t vis_n = 0;
+    for (size_t i = 0; i < self_n && vis_n < 16; ++i) visited[vis_n++] = self_keys[i];
+    for (size_t qi = 0; qi < vis_n && vis_n < 16; ++qi) {
+        const uintptr_t cur = visited[qi];
+        for (const ColourLink& e : g_colour_links) {
+            const uintptr_t next = (e.a == cur) ? e.b : (e.b == cur) ? e.a : 0;
+            if (!next) continue;
+            bool seen = false;
+            for (size_t j = 0; j < vis_n; ++j)
+                if (visited[j] == next) { seen = true; break; }
+            if (!seen) {
+                visited[vis_n++] = next;
+                if (vis_n >= 16) break;
+            }
+        }
+    }
+    bool found = false;
+    uint64_t best_serial = 0;
+    DXGI_COLOR_SPACE_TYPE best_space{};
+    for (size_t i = 0; i < vis_n; ++i) {
+        const bool is_self = i < self_n;
+        const auto it = g_spaces.find(visited[i]);
+        if (it == g_spaces.end()) continue;
+        const auto stored = it->second.value;
+        const bool incompatible =
+            (it->second.format != DXGI_FORMAT_UNKNOWN && it->second.format != format) ||
+            (stored == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 && format != DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+            (stored == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+             format != DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (incompatible) {
+            if (is_self) g_spaces.erase(it);
+            continue;
+        }
+        if (!found || it->second.serial > best_serial) {
+            found = true;
+            best_serial = it->second.serial;
+            best_space = stored;
+        }
+    }
+    if (!found) return false;
+    space = best_space;
     return true;
 }
 
@@ -2008,9 +2133,14 @@ void draw_on(IDXGISwapChain* sc, UINT flags, IUnknown* known = nullptr) {
     const auto said = [sc, known](const char* api) {
         DXGI_SWAP_CHAIN_DESC desc{};
         sc->GetDesc(&desc);
+        DXGI_COLOR_SPACE_TYPE sp = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        const bool sp_set = explicit_space(sc, desc.BufferDesc.Format, sp);
+        const std::string origin = sp_set
+            ? " (space_set=1, space=" + std::to_string(int(sp)) + ")"
+            : " (default, no SetColorSpace1 seen)";
         say(std::string("ready to draw over ") + (known ? "the game's own " : "a ") + api + " swap chain, " + std::to_string(desc.BufferDesc.Width) + "x" +
             std::to_string(desc.BufferDesc.Height) + ", DXGI format " + std::to_string(int(desc.BufferDesc.Format)) +
-            ": " + encoding_of(sc, desc.BufferDesc.Format).name);
+            ": " + encoding_of(sc, desc.BufferDesc.Format).name + origin);
     };
     try {
         ID3D11Device* d11 = nullptr;
@@ -2176,20 +2306,26 @@ using SetColorSpace1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, DXGI_COLO
 // A D3D11 and a D3D12 swap chain may be of different classes (they are under Proton): two of each at most.
 PresentFn g_present[2]{};
 Present1Fn g_present1[2]{};
-SetColorSpace1Fn g_colour_space[2]{};
+SetColorSpace1Fn g_colour_space[4]{};
 
 template <int N> HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain* sc, UINT interval, UINT flags) {
+    if (!(flags & DXGI_PRESENT_TEST)) observe_nested_present(sc);
     draw_on(sc, flags);
     return g_present[N](sc, interval, flags);
 }
 template <int N> HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain1* sc, UINT interval, UINT flags,
                                                          const DXGI_PRESENT_PARAMETERS* p) {
+    if (!(flags & DXGI_PRESENT_TEST)) observe_nested_present(sc);
     draw_on(sc, flags);
     return g_present1[N](sc, interval, flags, p);
 }
 template <int N> HRESULT STDMETHODCALLTYPE colour_space_hook(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_TYPE space) {
-    const HRESULT hr = g_colour_space[N](sc, space);
-    if (SUCCEEDED(hr)) set_colour_space(sc, int(space));
+    HRESULT hr;
+    {
+        const ColourScope scope(sc);
+        hr = g_colour_space[N](sc, space);
+    }
+    if (SUCCEEDED(hr)) set_colour_space(sc, int(space), "system");
     return hr;
 }
 
@@ -2256,7 +2392,7 @@ void install_now() {
         if (at >= nt->OptionalHeader.SizeOfImage) { say(name + ": the probe's offset is outside the module; not hooked"); continue; }
         void* fn = base + at;
         if (name == "SetColorSpace1") {
-            if (!watch_system_colour(fn)) say("SetColorSpace1 could not be hooked");
+            if (!watch_system_colour(fn, "probe")) say("SetColorSpace1 could not be hooked");
             continue;
         }
         if (std::find(hooked.begin(), hooked.end(), fn) != hooked.end()) continue;   // the same class for both APIs
@@ -2492,44 +2628,155 @@ void on_d3d11_present(D3D11PresentHook hook) { g_d3d11_hook.store(hook); }
 void on_execute(ExecuteObserver observer) { g_execute_observer.store(observer); }
 // The startup probe and the factory detour can discover the same system
 // method concurrently. They share the hook, trampoline and enable step.
-bool watch_system_colour(void* fn) {
+bool watch_system_colour(void* fn, const char* source) {
     static std::mutex lock;
-    static void* installed[2]{};
-    static const SetColorSpace1Fn detours[] = {colour_space_hook<0>, colour_space_hook<1>};
-    std::lock_guard<std::mutex> guard(lock);
-    for (unsigned i = 0; i < 2; ++i) {
-        if (installed[i] == fn) return true;
-        if (installed[i]) continue;
-        if (MH_CreateHook(fn, reinterpret_cast<void*>(detours[i]), reinterpret_cast<void**>(&g_colour_space[i])) != MH_OK)
-            return false;
-        const auto result = MH_EnableHook(fn);
-        if (result != MH_OK && result != MH_ERROR_ENABLED) {
-            MH_RemoveHook(fn);
-            g_colour_space[i] = nullptr;
-            return false;
+    static void* installed[4]{};
+    static const SetColorSpace1Fn detours[] = {
+        colour_space_hook<0>, colour_space_hook<1>, colour_space_hook<2>, colour_space_hook<3>};
+    bool ok = false;
+    bool newly_installed = false;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        for (unsigned i = 0; i < 4; ++i) {
+            if (installed[i] == fn) { ok = true; break; }
+            if (installed[i]) continue;
+            if (MH_CreateHook(fn, reinterpret_cast<void*>(detours[i]), reinterpret_cast<void**>(&g_colour_space[i])) != MH_OK)
+                break;
+            const auto result = MH_EnableHook(fn);
+            if (result != MH_OK && result != MH_ERROR_ENABLED) {
+                MH_RemoveHook(fn);
+                g_colour_space[i] = nullptr;
+                break;
+            }
+            installed[i] = fn;
+            ok = true;
+            newly_installed = true;
+            break;
         }
-        installed[i] = fn;
-        return true;
     }
-    return false;
+    if (newly_installed)
+        log("[nr] DXGI SetColorSpace1 hook installed (%s, %p)", source ? source : "system", fn);
+    return ok;
 }
 
 uint64_t colour_serial() {
-    return g_space_serial.load();
+    return g_colour_epoch.load(std::memory_order_acquire);
 }
-void set_colour_space(IDXGISwapChain* sc, int space) {
-    DXGI_SWAP_CHAIN_DESC desc{};
-    const auto format = SUCCEEDED(sc->GetDesc(&desc)) ? desc.BufferDesc.Format : DXGI_FORMAT_UNKNOWN;
-    const auto key = colour_key(sc);
+uintptr_t colour_key_of(IDXGISwapChain* sc) {
+    return sc ? colour_key(sc) : 0;
+}
+void link_swapchains(IDXGISwapChain* a, IDXGISwapChain* b) {
+    if (!a || !b || a == b) return;
+    uintptr_t ka[5]{}, kb[5]{};
+    const size_t na = collect_colour_keys(a, ka);
+    const size_t nb = collect_colour_keys(b, kb);
+    if (!na || !nb) return;
     std::lock_guard<std::mutex> lock(g_spaces_mutex);
-    g_spaces[key] = {DXGI_COLOR_SPACE_TYPE(space), format, ++g_space_serial};
+    const uint64_t serial = g_colour_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    for (size_t i = 0; i + 1 < na; ++i) add_colour_link_locked(ka[i], ka[i + 1], serial);
+    for (size_t i = 0; i + 1 < nb; ++i) add_colour_link_locked(kb[i], kb[i + 1], serial);
+    add_colour_link_locked(ka[0], kb[0], serial);
+}
+void link_swapchain_key(IDXGISwapChain* sc, uintptr_t peer_key) {
+    if (!sc || !peer_key) return;
+    uintptr_t keys[5]{};
+    const size_t n = collect_colour_keys(sc, keys);
+    if (!n) return;
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    const uint64_t serial = g_colour_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    for (size_t i = 0; i + 1 < n; ++i) add_colour_link_locked(keys[i], keys[i + 1], serial);
+    add_colour_link_locked(keys[0], peer_key, serial);
+}
+PresentScope::PresentScope(IDXGISwapChain* sc, bool enable) {
+    if (!enable || !sc) return;
+    observe_nested_present(sc);
+    prev = t_present_outer;
+    t_present_outer = sc;
+    active = true;
+}
+PresentScope::~PresentScope() {
+    if (active) t_present_outer = prev;
+}
+ColourScope::ColourScope(IDXGISwapChain* sc) : prev(t_colour_outer) {
+    t_colour_outer = sc;
+}
+ColourScope::~ColourScope() {
+    t_colour_outer = prev;
+}
+void set_colour_space(IDXGISwapChain* sc, int space, const char* source) {
+    if (!sc) return;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const bool desc_ok = SUCCEEDED(sc->GetDesc(&desc));
+    const auto format = desc_ok ? desc.BufferDesc.Format : DXGI_FORMAT_UNKNOWN;
+    uintptr_t keys[5]{};
+    const size_t n = collect_colour_keys(sc, keys);
+    if (!n) return;
+    uintptr_t outer_keys[5]{};
+    size_t outer_n = 0;
+    if (t_colour_outer && t_colour_outer != sc && desc_ok && desc.OutputWindow) {
+        DXGI_SWAP_CHAIN_DESC outer_desc{};
+        if (SUCCEEDED(t_colour_outer->GetDesc(&outer_desc)) && outer_desc.OutputWindow == desc.OutputWindow)
+            outer_n = collect_colour_keys(t_colour_outer, outer_keys);
+    }
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_spaces_mutex);
+        const auto prev = g_spaces.find(keys[0]);
+        changed = (prev == g_spaces.end() || prev->second.value != DXGI_COLOR_SPACE_TYPE(space) ||
+                   prev->second.format != format);
+        const uint64_t serial = g_colour_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+        for (size_t i = 0; i < n; ++i) g_spaces[keys[i]] = {DXGI_COLOR_SPACE_TYPE(space), format, serial};
+        for (size_t i = 0; i + 1 < n; ++i) add_colour_link_locked(keys[i], keys[i + 1], serial);
+        if (outer_n > 0) {
+            add_colour_link_locked(outer_keys[0], keys[0], serial);
+            for (size_t i = 0; i + 1 < outer_n; ++i) add_colour_link_locked(outer_keys[i], outer_keys[i + 1], serial);
+        }
+        g_space_serial.fetch_add(1, std::memory_order_release);
+    }
+    if (changed) {
+        if (n > 1)
+            log("[nr] DXGI SetColorSpace1 (%s): swap chain %p (key 0x%llx, base 0x%llx), format %u -> space %d (%s)",
+                source ? source : "unknown", static_cast<void*>(sc), (unsigned long long)keys[0],
+                (unsigned long long)keys[n - 1], unsigned(format), space, colour_space_name(space));
+        else
+            log("[nr] DXGI SetColorSpace1 (%s): swap chain %p (key 0x%llx), format %u -> space %d (%s)",
+                source ? source : "unknown", static_cast<void*>(sc), (unsigned long long)keys[0],
+                unsigned(format), space, colour_space_name(space));
+    }
 }
 void new_swapchain(IDXGISwapChain* sc, uint64_t before_create) {
-    const auto key = colour_key(sc);
-    std::lock_guard<std::mutex> lock(g_spaces_mutex);
-    const auto it = g_spaces.find(key);
-    // A nested factory or proxy may already have set the new chain's space.
-    if (it != g_spaces.end() && it->second.serial <= before_create) g_spaces.erase(it);
+    if (!sc) return;
+    uintptr_t keys[5]{};
+    const size_t n = collect_colour_keys(sc, keys);
+    if (!n) return;
+    {
+        std::lock_guard<std::mutex> lock(g_spaces_mutex);
+        for (size_t i = 0; i < n; ++i) {
+            const auto it = g_spaces.find(keys[i]);
+            // A nested factory or proxy may already have set the new chain's space.
+            if (it != g_spaces.end() && it->second.serial <= before_create) g_spaces.erase(it);
+        }
+        g_colour_links.erase(std::remove_if(g_colour_links.begin(), g_colour_links.end(),
+                                            [&](const ColourLink& e) {
+                                                if (e.serial > before_create) return false;
+                                                for (size_t i = 0; i < n; ++i)
+                                                    if (e.a == keys[i] || e.b == keys[i]) return true;
+                                                return false;
+                                            }),
+                             g_colour_links.end());
+    }
+    g_new_swapchain_epoch.fetch_add(1, std::memory_order_release);
+}
+void forget_swapchain_key(uintptr_t key) {
+    if (!key) return;
+    {
+        std::lock_guard<std::mutex> lock(g_spaces_mutex);
+        g_spaces.erase(key);
+        g_colour_links.erase(std::remove_if(g_colour_links.begin(), g_colour_links.end(),
+                                            [key](const ColourLink& e) { return e.a == key || e.b == key; }),
+                             g_colour_links.end());
+    }
+    g_new_swapchain_epoch.fetch_add(1, std::memory_order_release);
 }
 bool colour_space_of(IDXGISwapChain* swap_chain, unsigned format, int* space) {
     DXGI_COLOR_SPACE_TYPE found{};
