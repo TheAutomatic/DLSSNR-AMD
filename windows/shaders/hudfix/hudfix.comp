@@ -9,10 +9,12 @@
 //   HUD_CLEAR    clears the four counters in row 0 of u1.
 //   HUD_COUNT    compares Back with Hudless, counting HUD and coarse differences.
 //   HUD_COMPOSE  u0 = the composition. HudMode 0: a = t3.r (a UI alpha), 1: a = t3.a (a UI colour's alpha), 2: the
-//                difference mask (Back == Hudless within Epsilon: scene, else HUD), with prefg_compose's limits - above
-//                HudLimit HUD pixels the mask is no HUD (Residual 1 and the grain-sized count within it: NR's change on
-//                Back where the difference is grain, else Back kept; Residual 2 - the chain capture under its check,
-//                the layers ran on Back itself - Enhanced whole; else Back kept whole).
+//                difference mask (HUD_COUNT counts at Epsilon; HUD_COMPOSE preserves Back only above kGrainTolerance
+//                and applies the residual back + (enhanced - hudless) within it so sub-grain dither/grain differences
+//                between Back and Hudless do not punch holes), with prefg_compose's limits - above HudLimit HUD pixels
+//                the mask is no HUD (Residual 1 and the grain-sized count within it: residual where the difference is
+//                grain, else Back kept; Residual 2 - the chain capture under its check, the layers ran on Back itself -
+//                Enhanced whole; else Back kept whole).
 //                5: the chain capture's pick (above).
 //                (prefg_compose takes Enhanced whole in the last case, but only for the frames until its add-on's
 //                two-pass path runs NR on Back. Nothing takes over here, and Enhanced whole is the scene without what
@@ -101,11 +103,11 @@ void main() {
             else
                 result = back;
         } else {
-            hud = differs(back.rgb, hudless.rgb, cb.Epsilon);
-            result = hud ? back : vec4(enhanced.rgb, back.a);
+            hud = differs(back.rgb, hudless.rgb, kGrainTolerance);
+            result = hud ? back : vec4(back.rgb + (enhanced.rgb - hudless.rgb), back.a);
         }
         if (cb.ShowMask != 0u) {
-            if (s_hud > cb.HudLimit) hud = differs(back.rgb, hudless.rgb, cb.Epsilon);
+            if (s_hud > cb.HudLimit) hud = differs(back.rgb, hudless.rgb, kGrainTolerance);
             result = hud ? vec4(1.0) : vec4(vec3(0.0), 1.0);
         }
     } else {

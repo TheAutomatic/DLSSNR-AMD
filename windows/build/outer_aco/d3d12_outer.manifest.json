@@ -4,15 +4,15 @@
       "kernels": 146,
       "mach": "0x44",
       "path": "windows/data/aco/rdna3/d3d12_outer.nra",
-      "sha256": "6c8043e4a776c7ab1a8e8efce6acb2237e73dfa6bf94031bdb4459a95882c985",
-      "size": 1163531
+      "sha256": "b09e11311a1ce011c4f965a5e027af83f4c013337e85d41f4881fff24571f81b",
+      "size": 1164367
     },
     "rdna4": {
       "kernels": 146,
       "mach": "0x4E",
       "path": "windows/data/aco/rdna4/d3d12_outer.nra",
-      "sha256": "c31d44a242ea6864da4f6a2a5e0f82e8fad79f50b56c80c8f43fa49050b946a4",
-      "size": 1200243
+      "sha256": "4f2363c77a3ce0cd6bc17d83ec1ac646f612f6ee087aec96ac18265cda2a62c4",
+      "size": 1200335
     }
   },
   "inputs": {
@@ -32,7 +32,7 @@
     "windows/shaders/frame-reuse/speed.comp": "bb1930fda7589ce61d9a06c5392490b45690b73cf984d2188d761fbcbb587bdd",
     "windows/shaders/frame-reuse/uni.comp": "dd4740f2241bfee47a3e8a253284a0deb396805012a834a7ef7e4c251109ee35",
     "windows/shaders/history/hist_resize.comp": "2f48e1e62c82daa41faa32f5e2620b1c670c8329bab0157212f036443a68a292",
-    "windows/shaders/hudfix/hudfix.comp": "91c3b595f8e98b4bcdd9016f5160edbde495ea2236eee9562c5a5771d8bb64b7",
+    "windows/shaders/hudfix/hudfix.comp": "cb8796b507cdd75e118dc8e0ba6d457dcbb4e646b1879ab05385fe7f6e7f8e1d",
     "windows/shaders/passes/include/fsr1/LICENSE.txt": "db089274ce766da70f5b7d791029c3486f9f9e27c8c79c652689603d3192e802",
     "windows/shaders/passes/include/fsr1/ffx_a.h": "f60e2722fcd13989523b9164d776ab382b3692791767f3bf8bb19967f763f3fb",
     "windows/shaders/passes/include/fsr1/ffx_fsr1.h": "93c3922362ea7fc99cbcc698ca30c98de4f8c246d1fbb0b09e015ddef38ce3a5",
