@@ -1913,6 +1913,7 @@ bool terminal_chain(const Chain& chain,const std::vector<const Layer*>& runs) {
 // Present on the GPU still reads (none free: no copy this frame).
 void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const Frame& f, const States& st,
                     const nr::asi::Wilsjo2Frame& wf, uint32_t feature, bool depth_wanted) {
+    if (g_present.hudfix_flushing) return;
     GuideSet* target = nullptr;
     const uint64_t done = g_present.fence ? g_present.fence->GetCompletedValue() : 0;
     if (done == UINT64_MAX) return;
@@ -2854,12 +2855,22 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         uint32_t slot;
         const nr::asi::hudcap::Frame* hud_cap;
         std::vector<GuideSet*>* readable;
+        ID3D12Resource* back;
+        D3D12_RESOURCE_STATES* back_now;
+        D3D12_RESOURCE_STATES back_state;
         bool split_done;
         bool list_closed;
         bool state_lost;
     };
     auto hudfix_flush_cb = [](void* p) -> bool {
         auto* c = static_cast<HudFixFlushCtx*>(p);
+        // Restore the swap-chain back buffer to back_state BEFORE closing the first-half list so
+        // even if the split fails after ExecuteCommandLists and present_layers returns early, the
+        // GPU leaves the back buffer in PRESENT state.
+        if (c->back && c->back_now && *c->back_now != c->back_state) {
+            transition(c->list, c->back, *c->back_now, c->back_state);
+            *c->back_now = c->back_state;
+        }
         if (FAILED(c->list->Close())) { c->list_closed = true; return false; }
         c->list_closed = true;
         const uint64_t val = ++g_present.submitted;
@@ -2874,6 +2885,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         const uint64_t prev_slot_val = g_present.slot_value[sl];
         // Reserve the ring slot and mark in-flight readable guides BEFORE unlocking g_lock so
         // neither a concurrent present_layers() nor capture_guides() can touch them during the wait.
+        g_present.target_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         g_present.hudfix_flushing = true;
         g_present.slot_value[sl] = val;
         if (c->readable)
@@ -3068,7 +3080,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             // whole), decided on the GPU before the layers; not recorded: the layers run on the frame
             if (hud_chain_check) {
                 const bool need_split = can_hudfix_split();
-                HudFixFlushCtx fctx{&guard, device, queue, l, P.allocators[slot], P.fence, P.event, slot, &hud_cap, &readable, false, false, false};
+                HudFixFlushCtx fctx{&guard, device, queue, l, P.allocators[slot], P.fence, P.event, slot, &hud_cap, &readable, back, &back_now, back_state, false, false, false};
                 const bool sel_ok = nr::asi::hudfix_select_d3d12(l, device, P.hud_back, hud_hudless, P.hud_stats, P.target, w, h,
                                                                  need_split ? +hudfix_flush_cb : nullptr,
                                                                  need_split ? &fctx : nullptr);
@@ -3210,7 +3222,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             transition(l, P.target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         const bool need_split = (source == 2 || source == 5) && can_hudfix_split();
-        HudFixFlushCtx fctx{&guard, device, queue, l, P.allocators[slot], P.fence, P.event, slot, &hud_cap, &readable, false, false, false};
+        HudFixFlushCtx fctx{&guard, device, queue, l, P.allocators[slot], P.fence, P.event, slot, &hud_cap, &readable, back, &back_now, back_state, false, false, false};
         const bool hf_ok = nr::asi::hudfix_d3d12(l, device, r, w, h, source, chain->hud.show_mask,
                                                  need_split ? +hudfix_flush_cb : nullptr, need_split ? &fctx : nullptr);
         if (need_split && hf_ok && fctx.split_done && !fctx.state_lost) P.hudfix_warmed_device = device;
