@@ -84,15 +84,21 @@ void link_swapchains(IDXGISwapChain* a, IDXGISwapChain* b);
 void link_swapchain_key(IDXGISwapChain* sc, uintptr_t peer_key);
 // Tracks synchronous wrapper -> inner delegation on the current thread so opaque
 // wrappers share observed SetColorSpace1 state with their inner swap chain without
-// borrowing from unrelated chains.
+// borrowing from unrelated chains or calling COM methods re-entrantly on the outer proxy.
+struct OuterSwapChain {
+    IDXGISwapChain* sc = nullptr;
+    void* hwnd = nullptr;
+    uintptr_t keys[5]{};
+    uint8_t key_count = 0;
+};
 struct PresentScope {
-    IDXGISwapChain* prev = nullptr;
+    OuterSwapChain prev{};
     bool active = false;
     explicit PresentScope(IDXGISwapChain* sc, bool enable = true);
     ~PresentScope();
 };
 struct ColourScope {
-    IDXGISwapChain* prev = nullptr;
+    OuterSwapChain prev{};
     explicit ColourScope(IDXGISwapChain* sc);
     ~ColourScope();
 };
