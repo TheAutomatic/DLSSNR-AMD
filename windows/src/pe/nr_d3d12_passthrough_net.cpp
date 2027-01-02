@@ -1317,6 +1317,8 @@ public:
         }
         const uint64_t noise_va = b->noise->GetGPUVirtualAddress();
         const uint64_t noise_size = b->noise->GetDesc().Width;
+        const uint64_t wgt_bytes = b->wgt->GetDesc().Width;
+        const uint64_t wgt_e_bytes = b->wgt_e ? b->wgt_e->GetDesc().Width : 0;
         const uint64_t slot_off = uint64_t(slot_i) * (b->slot_bytes + 8);
         uint8_t* ring = slot_buf->map + slot_off;
         std::memcpy(ring + b->slot_bytes, &frame, 8);
@@ -1332,8 +1334,8 @@ public:
                 else if (r == PRE_PARAMS) put_buf(d, params_va + kPreParamsAt, 48);
                 else if (r == NOISE) put_buf(d, noise_va, noise_size);
                 else if (twin && r == ACT) put_buf(d, act_e_va, b->plan.act_total * 2);
-                else if (twin && r == WGT) put_buf(d, wgt_e_va, b->wgt_e->GetDesc().Width);
-                else put_buf(d, r == ACT ? act_va : wgt_va, r == ACT ? b->plan.act_total : b->wgt->GetDesc().Width);
+                else if (twin && r == WGT) put_buf(d, wgt_e_va, wgt_e_bytes);
+                else put_buf(d, r == ACT ? act_va : wgt_va, r == ACT ? b->plan.act_total : wgt_bytes);
             };
             // RDNA3 persistent Swin kernels (declared_end set only for them): no table entry for buffers past the
             // last one the shader declares (nrvk.hpp Kernel::create: those records were compiled against it)
@@ -1393,7 +1395,8 @@ public:
                 if (bk < k.fam.buffers.size()) put_res(reinterpret_cast<uint32_t*>(t + at), k.fam.buffers[bk], false);
                 at += 16;
             }
-            std::memcpy(t + kTablePushOff, push.data(), std::min<size_t>(push.size(), kTableGridOff - kTablePushOff));
+            if (!push.empty())
+                std::memcpy(t + kTablePushOff, push.data(), std::min<size_t>(push.size(), kTableGridOff - kTablePushOff));
             const uint32_t grid[3] = {gx, gy, gz};
             std::memcpy(t + kTableGridOff, grid, sizeof grid);
             kern[i] = &k;
@@ -1493,6 +1496,7 @@ public:
 
         // record: the noise table's jobs (when made now), then every dispatch in plan order, a barrier after each.
         cmd->SetComputeRootSignature(rs_);
+        ID3D12PipelineState* last_pso = nullptr;
         for (uint32_t i = lo; i < b->tables; ++i) {
             if (tail && i == base + cut) {   // the rest in the second list (it runs after this one: the tables are there)
                 uav_barrier(cmd);
@@ -1503,6 +1507,7 @@ public:
                 cmd = tail;
                 uav_barrier(cmd);
                 cmd->SetComputeRootSignature(rs_);
+                last_pso = nullptr;
                 if (timed) cmd->EndQuery(queries_, D3D12_QUERY_TYPE_TIMESTAMP, ts * 4 + 2);
             }
             for (const auto& m : more) if (i == base + m.second) {   // the next part's list from its cut on
@@ -1510,13 +1515,17 @@ public:
                 cmd = m.first;
                 uav_barrier(cmd);
                 cmd->SetComputeRootSignature(rs_);
+                last_pso = nullptr;
             }
             const Built::Kern& k = *kern[i];
             const uint8_t* t = ring + uint64_t(i) * kTableBytes;
             uint32_t grid[3];
             std::memcpy(grid, t + kTableGridOff, sizeof grid);
             const uint32_t tag = k.tag + 1;
-            cmd->SetPipelineState(k.pso);
+            if (k.pso != last_pso) {
+                cmd->SetPipelineState(k.pso);
+                last_pso = k.pso;
+            }
             cmd->SetComputeRoot32BitConstants(0, 1, &tag, 0);
             cmd->SetComputeRootUnorderedAccessView(1, table_va + uint64_t(i) * kTableBytes);
             cmd->Dispatch(grid[0], grid[1], grid[2]);

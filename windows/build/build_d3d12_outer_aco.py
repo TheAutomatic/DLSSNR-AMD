@@ -371,7 +371,9 @@ def build_renodx_hlsl(tmp: Path, align: int) -> list[tuple[str, Path, bool]]:
     out = []
     for kname, src_stem, macro in specs:
         text = (rdir / f'{src_stem}.cs_5_1.hlsl').read_text()
-        if macro == 'NR_LIN_IO':
+        if macro == 'NR_LIN_IO' and src_stem == 'v6_encode':
+            if 'Output[pixel] = float4(SrgbEncode(proxy), 1.0);' not in text:
+                raise RuntimeError(f'{src_stem}: NR_LIN_IO patch anchor not found')
             text = text.replace('Output[pixel] = float4(SrgbEncode(proxy), 1.0);', lin_store)
         wrapper = sdir / f'{kname.split("/")[1]}.comp.slang'
         prefix = ''.join(f'#define {m} 1\n' for m in macro.split()) if macro else ''
