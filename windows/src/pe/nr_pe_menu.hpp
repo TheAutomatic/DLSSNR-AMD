@@ -80,22 +80,15 @@ uint64_t colour_serial();
 uintptr_t colour_key_of(IDXGISwapChain* sc);
 void new_swapchain(IDXGISwapChain* sc, uint64_t before_create);
 void forget_swapchain_key(uintptr_t key);
-void link_swapchains(IDXGISwapChain* a, IDXGISwapChain* b);
 void link_swapchain_key(IDXGISwapChain* sc, uintptr_t peer_key);
-// Tracks synchronous wrapper -> inner delegation on the current thread so opaque
-// wrappers share observed SetColorSpace1 state with their inner swap chain without
+// Tracks synchronous wrapper -> inner SetColorSpace1 delegation on the current thread so
+// opaque wrappers share observed colour space state with their inner swap chain without
 // borrowing from unrelated chains or calling COM methods re-entrantly on the outer proxy.
 struct OuterSwapChain {
     IDXGISwapChain* sc = nullptr;
     void* hwnd = nullptr;
     uintptr_t keys[5]{};
     uint8_t key_count = 0;
-};
-struct PresentScope {
-    OuterSwapChain prev{};
-    bool active = false;
-    explicit PresentScope(IDXGISwapChain* sc, bool enable = true);
-    ~PresentScope();
 };
 struct ColourScope {
     OuterSwapChain prev{};

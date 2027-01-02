@@ -1302,10 +1302,8 @@ constexpr size_t kMaxColourLinks = 64;
 std::mutex g_spaces_mutex;
 std::atomic<uint64_t> g_space_serial{0};        // incremented only on SetColorSpace1 writes
 std::atomic<uint64_t> g_colour_epoch{0};        // incremented on writes and link additions
-std::atomic<uint64_t> g_new_swapchain_epoch{0}; // invalidates thread-local nested Present cache
 std::unordered_map<uintptr_t, Space> g_spaces;
 std::vector<ColourLink> g_colour_links;
-thread_local OuterSwapChain t_present_outer{};
 thread_local OuterSwapChain t_colour_outer{};
 
 void add_colour_link_locked(uintptr_t a, uintptr_t b, uint64_t serial) {
@@ -1320,48 +1318,16 @@ void add_colour_link_locked(uintptr_t a, uintptr_t b, uint64_t serial) {
     g_colour_links.push_back({a, b, serial});
 }
 
-// Snapshot an outer wrapper's OutputWindow and identity keys BEFORE entering its original Present/SetColorSpace1,
+// Snapshot an outer wrapper's OutputWindow and identity keys BEFORE entering its original SetColorSpace1,
 // so inner hooks never invoke GetDesc()/QueryInterface() re-entrantly on a proxy holding a non-recursive lock.
 OuterSwapChain snapshot_outer_swapchain(IDXGISwapChain* sc) {
     OuterSwapChain out{};
     if (!sc) return out;
-    struct CacheEntry { OuterSwapChain snap; uint64_t reset; };
-    thread_local CacheEntry cache[4]{};
-    thread_local unsigned next_slot = 0;
-    const uint64_t reset = g_new_swapchain_epoch.load(std::memory_order_acquire);
-    for (const CacheEntry& e : cache)
-        if (e.snap.sc == sc && e.reset == reset) return e.snap;
     out.sc = sc;
     DXGI_SWAP_CHAIN_DESC desc{};
     if (SUCCEEDED(sc->GetDesc(&desc))) out.hwnd = desc.OutputWindow;
     out.key_count = static_cast<uint8_t>(collect_colour_keys(sc, out.keys));
-    cache[next_slot++ & 3u] = {out, reset};
     return out;
-}
-
-void observe_nested_present(IDXGISwapChain* inner) {
-    const OuterSwapChain& outer = t_present_outer;
-    if (!outer.sc || !inner || outer.sc == inner || !outer.hwnd || !outer.key_count) return;
-    struct CacheEntry { IDXGISwapChain* outer; IDXGISwapChain* inner; uint64_t reset; };
-    thread_local CacheEntry cache[4]{};
-    thread_local unsigned next_slot = 0;
-    const uint64_t reset = g_new_swapchain_epoch.load(std::memory_order_acquire);
-    for (const CacheEntry& e : cache)
-        if (e.outer == outer.sc && e.inner == inner && e.reset == reset) return;
-    DXGI_SWAP_CHAIN_DESC id{};
-    if (SUCCEEDED(inner->GetDesc(&id)) && id.OutputWindow == outer.hwnd) {
-        uintptr_t kb[5]{};
-        const size_t nb = collect_colour_keys(inner, kb);
-        if (nb) {
-            std::lock_guard<std::mutex> lock(g_spaces_mutex);
-            const uint64_t serial = g_colour_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
-            for (size_t i = 0; i + 1 < outer.key_count; ++i)
-                add_colour_link_locked(outer.keys[i], outer.keys[i + 1], serial);
-            for (size_t i = 0; i + 1 < nb; ++i) add_colour_link_locked(kb[i], kb[i + 1], serial);
-            add_colour_link_locked(outer.keys[0], kb[0], serial);
-        }
-    }
-    cache[next_slot++ & 3u] = {outer.sc, inner, reset};
 }
 
 uintptr_t colour_key(IDXGISwapChain* sc) {
@@ -2379,7 +2345,6 @@ SetColorSpace1Fn g_colour_space[4]{};
 template <int N> HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain* sc, UINT interval, UINT flags) {
     const int tr = nr::pe::trace_present();
     if (tr) log("[nr] trace p%d: Present in (swap chain %p, thread %lu)", tr, static_cast<void*>(sc), GetCurrentThreadId());
-    if (!(flags & DXGI_PRESENT_TEST)) observe_nested_present(sc);
     draw_on(sc, flags);
     if (tr) log("[nr] trace p%d: NR Control's part done; the Present itself next", tr);
     const HRESULT hr = g_present[N](sc, interval, flags);
@@ -2390,7 +2355,6 @@ template <int N> HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain1* sc, UI
                                                          const DXGI_PRESENT_PARAMETERS* p) {
     const int tr = nr::pe::trace_present();
     if (tr) log("[nr] trace p%d: Present1 in (swap chain %p, thread %lu)", tr, static_cast<void*>(sc), GetCurrentThreadId());
-    if (!(flags & DXGI_PRESENT_TEST)) observe_nested_present(sc);
     draw_on(sc, flags);
     if (tr) log("[nr] trace p%d: NR Control's part done; the Present itself next", tr);
     const HRESULT hr = g_present1[N](sc, interval, flags, p);
@@ -2761,18 +2725,6 @@ uint64_t colour_serial() {
 uintptr_t colour_key_of(IDXGISwapChain* sc) {
     return sc ? colour_key(sc) : 0;
 }
-void link_swapchains(IDXGISwapChain* a, IDXGISwapChain* b) {
-    if (!a || !b || a == b) return;
-    uintptr_t ka[5]{}, kb[5]{};
-    const size_t na = collect_colour_keys(a, ka);
-    const size_t nb = collect_colour_keys(b, kb);
-    if (!na || !nb) return;
-    std::lock_guard<std::mutex> lock(g_spaces_mutex);
-    const uint64_t serial = g_colour_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
-    for (size_t i = 0; i + 1 < na; ++i) add_colour_link_locked(ka[i], ka[i + 1], serial);
-    for (size_t i = 0; i + 1 < nb; ++i) add_colour_link_locked(kb[i], kb[i + 1], serial);
-    add_colour_link_locked(ka[0], kb[0], serial);
-}
 void link_swapchain_key(IDXGISwapChain* sc, uintptr_t peer_key) {
     if (!sc || !peer_key) return;
     uintptr_t keys[5]{};
@@ -2782,16 +2734,6 @@ void link_swapchain_key(IDXGISwapChain* sc, uintptr_t peer_key) {
     const uint64_t serial = g_colour_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
     for (size_t i = 0; i + 1 < n; ++i) add_colour_link_locked(keys[i], keys[i + 1], serial);
     add_colour_link_locked(keys[0], peer_key, serial);
-}
-PresentScope::PresentScope(IDXGISwapChain* sc, bool enable) {
-    if (!enable || !sc) return;
-    observe_nested_present(sc);
-    prev = t_present_outer;
-    t_present_outer = snapshot_outer_swapchain(sc);
-    active = true;
-}
-PresentScope::~PresentScope() {
-    if (active) t_present_outer = prev;
 }
 ColourScope::ColourScope(IDXGISwapChain* sc) : prev(t_colour_outer) {
     t_colour_outer = snapshot_outer_swapchain(sc);
@@ -2841,29 +2783,23 @@ void new_swapchain(IDXGISwapChain* sc, uint64_t before_create) {
     if (!sc) return;
     const uintptr_t key = colour_key(sc);
     if (!key) return;
-    {
-        std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        const auto it = g_spaces.find(key);
-        // A nested factory or proxy may already have set the new chain's space.
-        if (it != g_spaces.end() && it->second.serial <= before_create) g_spaces.erase(it);
-        g_colour_links.erase(std::remove_if(g_colour_links.begin(), g_colour_links.end(),
-                                            [key, before_create](const ColourLink& e) {
-                                                return e.serial <= before_create && (e.a == key || e.b == key);
-                                            }),
-                             g_colour_links.end());
-    }
-    g_new_swapchain_epoch.fetch_add(1, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    const auto it = g_spaces.find(key);
+    // A nested factory or proxy may already have set the new chain's space.
+    if (it != g_spaces.end() && it->second.serial <= before_create) g_spaces.erase(it);
+    g_colour_links.erase(std::remove_if(g_colour_links.begin(), g_colour_links.end(),
+                                        [key, before_create](const ColourLink& e) {
+                                            return e.serial <= before_create && (e.a == key || e.b == key);
+                                        }),
+                         g_colour_links.end());
 }
 void forget_swapchain_key(uintptr_t key) {
     if (!key) return;
-    {
-        std::lock_guard<std::mutex> lock(g_spaces_mutex);
-        g_spaces.erase(key);
-        g_colour_links.erase(std::remove_if(g_colour_links.begin(), g_colour_links.end(),
-                                            [key](const ColourLink& e) { return e.a == key || e.b == key; }),
-                             g_colour_links.end());
-    }
-    g_new_swapchain_epoch.fetch_add(1, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_spaces_mutex);
+    g_spaces.erase(key);
+    g_colour_links.erase(std::remove_if(g_colour_links.begin(), g_colour_links.end(),
+                                        [key](const ColourLink& e) { return e.a == key || e.b == key; }),
+                         g_colour_links.end());
 }
 bool colour_space_of(IDXGISwapChain* swap_chain, unsigned format, int* space) {
     DXGI_COLOR_SPACE_TYPE found{};

@@ -4545,11 +4545,7 @@ struct ScDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
         const nr::asi::hudcap::PresentCall hand;   // frame generation's hand-overs now: OptiScaler's own
         if (game) { pace_chain_refresh(); pace::frame_end(1); nr::pe::ffx_pacing::update(nr::frame_reuse::ran_lately() && pace::holding()); }
-        HRESULT hr;
-        {
-            const nr::pe::menu::PresentScope present_scope(sc, !(flags & DXGI_PRESENT_TEST));
-            hr = original<Fn>(kDetourPresent)(sc, sync, flags);
-        }
+        const HRESULT hr = original<Fn>(kDetourPresent)(sc, sync, flags);
         if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
         return hr;
     }
@@ -4566,11 +4562,7 @@ struct ScDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
         const nr::asi::hudcap::PresentCall hand;   // frame generation's hand-overs now: OptiScaler's own
         if (game) { pace_chain_refresh(); pace::frame_end(1); nr::pe::ffx_pacing::update(nr::frame_reuse::ran_lately() && pace::holding()); }
-        HRESULT hr;
-        {
-            const nr::pe::menu::PresentScope present_scope(sc, !(flags & DXGI_PRESENT_TEST));
-            hr = original<Fn>(kDetourPresent1)(sc, sync, flags, params);
-        }
+        const HRESULT hr = original<Fn>(kDetourPresent1)(sc, sync, flags, params);
         if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
         return hr;
     }
