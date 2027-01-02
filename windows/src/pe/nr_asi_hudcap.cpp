@@ -1782,7 +1782,9 @@ void fg_note(void* caller, ID3D12Resource* r, D3D12_RESOURCE_STATES state, ID3D1
         if (!t_in_present && hudless) gf.offered_ms.store(GetTickCount64());   // (HUD FIX's method: HUD-less ones)
         return;
     }
-    const bool will_copy = list && reinterpret_cast<uintptr_t>(list) > 0xFFFF && gf.list_copies.load();
+    const bool valid_list = list && reinterpret_cast<uintptr_t>(list) > 0xFFFF;
+    const bool direct_list = valid_list && list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const bool will_copy = !until_present && !(caller && t_in_present) && direct_list && gf.list_copies.load();
     const nr::gpu::Ticket list_tk = will_copy ? d3d12_recording(list) : nr::gpu::Ticket{};
     std::lock_guard<std::mutex> lk(gf.m);
     // The declared HUD-less source and the interpolation's presentColor can be different textures (e.g.
@@ -1805,6 +1807,16 @@ void fg_note(void* caller, ID3D12Resource* r, D3D12_RESOURCE_STATES state, ID3D1
     if (!same_device) { gf.refused = std::string(source) + "'s is of another device"; return; }
     if (d.Width != gf.w || d.Height != gf.h || format_group(d.Format) != format_group(gf.format) || !gf.copy) {
         gf.refused = std::string(source) + "'s is not of the back buffer's size and format";
+        return;
+    }
+    if (!will_copy && !until_present) {
+        if (gf.at != g.presents || !gf.hudless) {
+            gf.refused = std::string(source) + (!valid_list
+                ? "'s is valid only when handed over, without a command list to copy it on"
+                : !direct_list
+                    ? "'s is valid only when handed over, and its command list is not a DIRECT list we can copy on"
+                    : "'s is valid only when handed over, and list copies are disabled for the current HUD FIX mode");
+        }
         return;
     }
     trace().add(hudless ? "fg-hudless" : "fg-present-color",0,0,reinterpret_cast<uint64_t>(r),g.presents);
@@ -1830,9 +1842,6 @@ void fg_note(void* caller, ID3D12Resource* r, D3D12_RESOURCE_STATES state, ID3D1
         transition(list, r, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
         --t_own;
         gf.copied = true;
-    } else if (!until_present) {
-        gf.at = ~0ull;
-        gf.refused = std::string(source) + "'s is valid only when handed over, without a command list to copy it on";
     }
 }
 
@@ -2660,6 +2669,7 @@ void sl_tags(void* caller, const SlTag* tags, uint32_t n, void* cmd) {
     for (uint32_t i = 0; tags && i < n; ++i) {
         const SlTag& t = tags[i];
         if (t.type != 2 || !t.resource || !t.resource->native) continue;   // kBufferTypeHUDLessColor
+        if (t.resource->type != 0) continue;   // eTex2d only (buffers/queues/lists are not textures)
         ID3D12GraphicsCommandList* gl = nullptr;
         IUnknown* u = static_cast<IUnknown*>(cmd);
         if (u && reinterpret_cast<uintptr_t>(u) > 0xFFFF && SUCCEEDED(u->QueryInterface(IID_PPV_ARGS(&gl))) && gl) gl->Release();

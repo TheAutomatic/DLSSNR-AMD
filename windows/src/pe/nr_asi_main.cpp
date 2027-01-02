@@ -1542,7 +1542,8 @@ constexpr ULONGLONG kPresentGuideMaxAgeMs = 250;     // kPresentGuideMaxAgeNs
 struct GuideSet {
     bool pending_evaluate = false;
     uint32_t feature=0;
-    ID3D12Resource *depth = nullptr, *motion = nullptr;   // copies, in COPY_DEST between uses
+    ID3D12Resource *depth = nullptr, *motion = nullptr;   // motion in COPY_DEST; depth in depth_state
+    D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_COPY_DEST;   // NON_PIXEL_SHADER_RESOURCE for R32_FLOAT twin
     Frame f;                                   // the evaluate's contract (its resources are not used at the Present)
     nr::asi::Wilsjo2Frame w2;                  // the same for the wilsjo2 processing (its own guide regions)
     uint64_t serial = 0;                       // 0: empty
@@ -1648,6 +1649,8 @@ struct PresentPath {
     D3D12_RESOURCE_STATES hud_back_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                           hud_stats_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     bool hud_said = false;
+    ID3D12Device* hudfix_warmed_device = nullptr;   // cleared in ensure_ring when device changes
+    bool hudfix_flushing = false;   // true while hudfix_flush_cb unlocks g_lock for the cold-start split
     // frame generation's HUD-less frame with the layers' change (present_layers' fg_delta): the frame before the layers
     // (when HUD FIX keeps none), the result, an alpha of 0 (R16G16B16A16_FLOAT, zero at creation); UNORDERED_ACCESS
     ID3D12Resource *fg_pre = nullptr, *fg_out = nullptr, *fg_zero = nullptr;
@@ -1962,7 +1965,10 @@ void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
     // The depth copied only when a Present reads it (Motion Without Depth off, a wilsjo2 Present layer, a held
     // frame): a RenoDX layer's network with Motion Without Depth (the default, as NVIDIA's DLL) never binds it - four
     // render-size depth copies less (4K render, 32-bit depth: 4 x 33 MB) and one copy a frame
-    if (!depth_wanted && target->depth) release_resource(target->depth);
+    if (!depth_wanted && target->depth) {
+        release_resource(target->depth);
+        target->depth_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    }
     // the depth through our shader pass (depth_read_into) into an R32_FLOAT twin; where that pass cannot run here, the
     // copy of the resource as it is (said in the log once)
     std::string depth_why;
@@ -1985,8 +1991,18 @@ void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
                 unsigned(f.depth->GetDesc().Format), depth_why.empty() ? "" : ": ", depth_why.c_str());
         }
     }
+    if (depth_wanted && target->depth) {
+        const D3D12_RESOURCE_STATES want_depth_state =
+            depth_by_pass ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
+        if (target->depth_state != want_depth_state) {
+            release_resource(target->depth);
+            target->depth_state = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+    }
     if ((depth_wanted && !(depth_by_pass ? depth_twin_of(device, target->depth, f.depth) : clone_of(device, target->depth, f.depth))) ||
         !clone_of(device, target->motion, f.motion)) {
+        if (target->depth) target->depth_state = depth_by_pass ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                               : D3D12_RESOURCE_STATE_COPY_DEST;
         target->serial = 0;
         return;
     }
@@ -2003,6 +2019,7 @@ void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
             log("[nr] Present layers: Direct depth readback failed; continuing with motion only");
         }
         release_resource(target->depth);
+        target->depth_state = D3D12_RESOURCE_STATE_COPY_DEST;
         depth_copied = false;
     }
     for (const auto& pr : pairs) {
@@ -2011,6 +2028,9 @@ void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
         cmd->CopyResource(pr.first, pr.second.first);
         transition(cmd, pr.second.first, D3D12_RESOURCE_STATE_COPY_SOURCE, pr.second.second);
     }
+    target->depth_state = (depth_copied && depth_by_pass)
+        ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        : D3D12_RESOURCE_STATE_COPY_DEST;
     target->feature=feature;
     target->f = f;
     if (!depth_copied) target->f.depth = nullptr;
@@ -2189,6 +2209,7 @@ bool ensure_ring(ID3D12Device* device) {
     if (g_present.hud_rb) { g_present.hud_rb->Release(); g_present.hud_rb = nullptr; }
     for (auto& v : g_present.hud_rb_image) v = 0;
     g_present.clear_hud_inputs();
+    g_present.hudfix_warmed_device = nullptr;
     g_present.device = nullptr;
     for (auto*& a : g_present.allocators)
         if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return false;
@@ -2442,6 +2463,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     // ExecuteCommandLists of ours (on_execute)
     nr::pe::d3d12_passthrough::submit_pending(queue);
     std::unique_lock<std::mutex> guard(g_lock);
+    if (g_present.hudfix_flushing) return;
     tick_retired();
     ++g_present.presents;
     const std::shared_ptr<const Chain> chain = chain_now();
@@ -2821,6 +2843,105 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
     l->CopyResource(g_present.target, back);
     transition(l, g_present.target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
+    struct HudFixFlushCtx {
+        std::unique_lock<std::mutex>* guard;
+        ID3D12Device* device;
+        ID3D12CommandQueue* queue;
+        ID3D12GraphicsCommandList* list;
+        ID3D12CommandAllocator* alloc;
+        ID3D12Fence* fence;
+        HANDLE event;
+        uint32_t slot;
+        const nr::asi::hudcap::Frame* hud_cap;
+        std::vector<GuideSet*>* readable;
+        bool split_done;
+        bool list_closed;
+        bool state_lost;
+    };
+    auto hudfix_flush_cb = [](void* p) -> bool {
+        auto* c = static_cast<HudFixFlushCtx*>(p);
+        if (FAILED(c->list->Close())) { c->list_closed = true; return false; }
+        c->list_closed = true;
+        const uint64_t val = ++g_present.submitted;
+        ID3D12CommandList* one[] = {c->list};
+        ID3D12CommandQueue* const q = c->queue;
+        ID3D12Fence* const f = c->fence;
+        HANDLE const ev = c->event;
+        ID3D12Device* const dev = c->device;
+        ID3D12GraphicsCommandList* const lst = c->list;
+        ID3D12CommandAllocator* const alc = c->alloc;
+        const uint32_t sl = c->slot;
+        const uint64_t prev_slot_val = g_present.slot_value[sl];
+        // Reserve the ring slot and mark in-flight readable guides BEFORE unlocking g_lock so
+        // neither a concurrent present_layers() nor capture_guides() can touch them during the wait.
+        g_present.hudfix_flushing = true;
+        g_present.slot_value[sl] = val;
+        if (c->readable)
+            for (GuideSet* gs : *c->readable) { gs->read_value = val; gs->read_order = ++g_present.reads; }
+        f->AddRef();
+        lst->AddRef();
+        alc->AddRef();
+        c->guard->unlock();
+        q->ExecuteCommandLists(1, one);
+        const HRESULT sig = q->Signal(f, val);
+        DWORD wr = WAIT_FAILED;
+        if (SUCCEEDED(sig)) {
+            ResetEvent(ev);
+            if (SUCCEEDED(f->SetEventOnCompletion(val, ev)))
+                wr = WaitForSingleObject(ev, 2500);
+        }
+        const uint64_t done_v = f->GetCompletedValue();
+        const HRESULT rem = dev->GetDeviceRemovedReason();
+        c->guard->lock();
+        g_present.hudfix_flushing = false;
+        const bool valid = g_present.device == dev && g_present.list == lst && g_present.fence == f && g_present.allocators[sl] == alc;
+        f->Release();
+        lst->Release();
+        alc->Release();
+        if (!valid) {
+            c->state_lost = true;
+            return false;
+        }
+        if (FAILED(sig)) g_present.slot_value[sl] = prev_slot_val;
+        auto retire_readable_on_fail = [&] {
+            // ExecuteCommandLists already transitioned readable guides to NON_PIXEL_SHADER_RESOURCE;
+            // retiring them avoids leaving mismatched resource states when present_layers returns early.
+            if (!c->readable) return;
+            for (GuideSet* gs : *c->readable) {
+                release_resource(gs->motion);
+                if (gs->depth && gs->depth_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+                    release_resource(gs->depth);
+                    gs->depth_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                }
+                gs->serial = 0;
+                if (FAILED(sig)) gs->read_value = 0;
+            }
+            c->readable->clear();
+        };
+        if (FAILED(sig) || wr != WAIT_OBJECT_0 || done_v < val || FAILED(rem)) {
+            retire_readable_on_fail();
+            return false;
+        }
+        if (FAILED(alc->Reset()) || FAILED(lst->Reset(alc, nullptr))) {
+            retire_readable_on_fail();
+            return false;
+        }
+        c->list_closed = false;
+        ID3D12GraphicsCommandList* const real_lst = nr::pe::split::unwrap_d3d12_object(lst);
+        nr::gpu::reset(real_lst);
+        nr::gpu::current() = nr::asi::hudcap::d3d12_recording(real_lst);
+        if (c->hud_cap) nr::asi::hudcap::d3d12_use_chain(*c->hud_cap);
+        g_d12_uses.touch();
+        c->split_done = true;
+        return true;
+    };
+    const auto can_hudfix_split = [&] {
+        return !at && parts.empty() && l == g_present.list && g_present.event &&
+               g_present.hudfix_warmed_device != device &&
+               nr::pe::d3d12_passthrough::enabled() &&
+               nr::pe::d3d12_passthrough::canary() == nr::pe::d3d12_passthrough::Canary::kHit;
+    };
+    bool hudfix_list_broken = false;
     const auto fill_target = [&] {   // our copy made now, for whatever reads it before the first layer wrote it
         if (filled) return;
         filled = true;
@@ -2879,7 +3000,8 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             layer_note(layer, 2, 3, "the guide queue could not be synchronized");
             return false;
         }
-        if (gs->depth) transition(l, gs->depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (gs->depth && gs->depth_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            transition(l, gs->depth, gs->depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         transition(l, gs->motion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         readable.push_back(gs);
         return true;
@@ -2944,7 +3066,19 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             if (hud_captured && !hud_chain_check) copy(hud_hudless, P.target);   // the layers run on the frame without its HUD
             // the chain capture's copy where it fits the frame (else the frame: the composition then takes NR's answer
             // whole), decided on the GPU before the layers; not recorded: the layers run on the frame
-            if (hud_chain_check) (void)nr::asi::hudfix_select_d3d12(l, device, P.hud_back, hud_hudless, P.hud_stats, P.target, w, h);
+            if (hud_chain_check) {
+                const bool need_split = can_hudfix_split();
+                HudFixFlushCtx fctx{&guard, device, queue, l, P.allocators[slot], P.fence, P.event, slot, &hud_cap, &readable, false, false, false};
+                const bool sel_ok = nr::asi::hudfix_select_d3d12(l, device, P.hud_back, hud_hudless, P.hud_stats, P.target, w, h,
+                                                                 need_split ? +hudfix_flush_cb : nullptr,
+                                                                 need_split ? &fctx : nullptr);
+                if (need_split && sel_ok && fctx.split_done && !fctx.state_lost) P.hudfix_warmed_device = device;
+                if (fctx.list_closed || fctx.state_lost) {
+                    if (fctx.list_closed && !fctx.state_lost)
+                        nr::pe::control::hud_facts("nothing this frame: its composition could not be recorded", nullptr, nullptr, nullptr);
+                    return;
+                }
+            }
         }
     }
     // Frame generation reads the game's HUD-less frame at the present: FSR and XeSS frame generation interpolate the
@@ -3075,7 +3209,18 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             transition(l, hud_cap.fg.destination, D3D12_RESOURCE_STATE_COPY_DEST, hud_cap.fg.destination_state);
             transition(l, P.target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        if (!nr::asi::hudfix_d3d12(l, device, r, w, h, source, chain->hud.show_mask)) {
+        const bool need_split = (source == 2 || source == 5) && can_hudfix_split();
+        HudFixFlushCtx fctx{&guard, device, queue, l, P.allocators[slot], P.fence, P.event, slot, &hud_cap, &readable, false, false, false};
+        const bool hf_ok = nr::asi::hudfix_d3d12(l, device, r, w, h, source, chain->hud.show_mask,
+                                                 need_split ? +hudfix_flush_cb : nullptr, need_split ? &fctx : nullptr);
+        if (need_split && hf_ok && fctx.split_done && !fctx.state_lost) P.hudfix_warmed_device = device;
+        if (fctx.list_closed || fctx.state_lost) {
+            hudfix_list_broken = true;
+            if (fctx.list_closed && !fctx.state_lost)
+                nr::pe::control::hud_facts("nothing this frame: its composition could not be recorded", nullptr, nullptr, nullptr);
+            return;
+        }
+        if (!hf_ok) {
             if (r.hudless) {   // the layers ran on the copy without the HUD: the frame as the game drew it goes back
                 transition(l, r.back, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 transition(l, P.target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3366,6 +3511,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
             for(unsigned i=0;i<age.group_size;++i) if(delayed_layer(*run_layers[age.group_first+i]) && group_kind(*run_layers[age.group_first+i],age))
                 nr::pe::control::layer_reuse_group(row_number(*run_layers[age.group_first+i]),age.group_written,age.group_share,age.group_reason.c_str());
         if (k + 1 == runs.size() && (hud || (age.frames && shown_inputs() && shown_inputs()->source))) { fill_target(); hud_end(); }
+        if (hudfix_list_broken) return;
         if (inspect && k == ib) {
             const int slot = g_present.tool_history.find(pair.output);
             if (pair_tools && slot >= 0) {
@@ -3383,7 +3529,8 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, con
         }
     }
     for (GuideSet* gs : readable) {
-        if (gs->depth) transition(l, gs->depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (gs->depth && gs->depth_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            transition(l, gs->depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, gs->depth_state);
         transition(l, gs->motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     }
     int hud_given = 0;   // (counted at DLSS-G's evaluate) 1: DLSS-G's own HUD-less frame got NR's change, 2: another

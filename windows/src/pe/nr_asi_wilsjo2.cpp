@@ -1734,11 +1734,55 @@ bool wilsjo2_convert(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D1
 }
 
 bool hudfix_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const HudFixD3D12& r, uint32_t w, uint32_t h,
-                  uint32_t source, bool show_mask) {
+                  uint32_t source, bool show_mask, bool (*split_once)(void* ctx), void* split_ctx) {
     ID3D12Resource* alpha_res = r.alpha ? r.alpha : r.back;
     ID3D12Resource* ref_res = r.hudless ? r.hudless : r.back;
     if (direct_srv_ok(r.back) && direct_uav_ok(device, r.frame) && direct_uav_ok(device, r.stats) && direct_srv_ok(alpha_res) &&
         direct_srv_ok(ref_res)) {
+        const bool with_count = (source == 2 || source == 5);
+        if (split_once && with_count) {
+            // On RDNA4 (gfx1201), the very first in-game execution of kHudClear+kHudCount followed by
+            // kHudCompose in the same command list hangs the GPU (0x887A0006 / TDR 4101). Flush once
+            // between kHudCount and kHudCompose on the first call for a device; later frames run unsplit.
+            const auto first = run_direct_utility(
+                cmd, device, "HUD FIX count", {w2::kHudClear, w2::kHudCount},
+                {{r.back, kUav}, {r.frame, kUav}, {r.stats, kUav}, {r.alpha, kUav}, {r.hudless, kUav}},
+                [&](w2::Stage& st) {
+                    const w2::Image back = native::image(r.back), frame = native::image(r.frame),
+                                    stats = native::image(r.stats), ref = native::image(ref_res);
+                    auto run = [&](uint32_t mode, const w2::Image& t0, const w2::Image* t1, uint32_t width, uint32_t height) {
+                        w2::Dispatch d;
+                        d.t0 = t0;
+                        if (t1) d.t1 = *t1;
+                        d.u0 = frame;
+                        d.u1 = stats;
+                        d.constants = w2::hudfix_constants(mode, width, height, source, show_mask);
+                        st.record(VK_NULL_HANDLE, d);
+                    };
+                    run(w2::kHudClear, back, nullptr, 1, 1);
+                    run(w2::kHudCount, back, &ref, w, h);
+                    return true;
+                });
+            if (!first) goto fallback_bridge;
+            if (!*first || !split_once(split_ctx)) return false;
+            const auto second = run_direct_utility(
+                cmd, device, "HUD FIX compose", {w2::kHudCompose},
+                {{r.back, kUav}, {r.frame, kUav}, {r.stats, kUav}, {r.alpha, kUav}, {r.hudless, kUav}},
+                [&](w2::Stage& st) {
+                    w2::Dispatch d;
+                    d.t0 = native::image(r.back);
+                    d.t1 = native::image(ref_res);
+                    d.t2 = native::image(r.frame);
+                    d.t3 = native::image(alpha_res);
+                    d.u0 = native::image(r.frame);
+                    d.u1 = native::image(r.stats);
+                    d.constants = w2::hudfix_constants(w2::kHudCompose, w, h, source, show_mask);
+                    st.record(VK_NULL_HANDLE, d);
+                    return true;
+                });
+            if (second) return *second;
+            return false;
+        }
         const std::vector<w2::Mode> run_modes = (source == 2 || source == 5)
             ? std::vector<w2::Mode>{w2::kHudClear, w2::kHudCount, w2::kHudCompose}
             : std::vector<w2::Mode>{w2::kHudClear, w2::kHudCompose};
@@ -1769,6 +1813,7 @@ bool hudfix_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const Hu
             return *res;
         }
     }
+fallback_bridge:
     if (g_stage_retry.blocked()) return false;
     bool recorded = false;
     nr::dlssnr::with_d3d12_session([&](nr::pe::Session& session) {
@@ -1818,8 +1863,48 @@ bool hudfix_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const Hu
 }
 
 bool hudfix_select_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* frame,
-                         ID3D12Resource* hudless, ID3D12Resource* stats, ID3D12Resource* out, uint32_t w, uint32_t h) {
+                         ID3D12Resource* hudless, ID3D12Resource* stats, ID3D12Resource* out, uint32_t w, uint32_t h,
+                         bool (*split_once)(void* ctx), void* split_ctx) {
     if (direct_srv_ok(frame) && direct_srv_ok(hudless) && direct_uav_ok(device, stats) && direct_uav_ok(device, out)) {
+        if (split_once) {
+            // Same RDNA4 (gfx1201) cold-start split as hudfix_d3d12: flush once between kHudCount and kHudCompose.
+            const auto first = run_direct_utility(
+                cmd, device, "HUD FIX select count", {w2::kHudClear, w2::kHudCount},
+                {{frame, kUav}, {hudless, kUav}, {stats, kUav}, {out, kUav}},
+                [&](w2::Stage& st) {
+                    const w2::Image f = native::image(frame), hl = native::image(hudless),
+                                    s_img = native::image(stats), o = native::image(out);
+                    auto run = [&](uint32_t mode, uint32_t source, const w2::Image* t1, uint32_t width, uint32_t height) {
+                        w2::Dispatch d;
+                        d.t0 = f;
+                        if (t1) d.t1 = *t1;
+                        d.u0 = o;
+                        d.u1 = s_img;
+                        d.constants = w2::hudfix_constants(mode, width, height, source, false);
+                        st.record(VK_NULL_HANDLE, d);
+                    };
+                    run(w2::kHudClear, 2, nullptr, 1, 1);
+                    run(w2::kHudCount, 2, &hl, w, h);
+                    return true;
+                });
+            if (!first) goto fallback_bridge;
+            if (!*first || !split_once(split_ctx)) return false;
+            const auto second = run_direct_utility(
+                cmd, device, "HUD FIX select compose", {w2::kHudCompose},
+                {{frame, kUav}, {hudless, kUav}, {stats, kUav}, {out, kUav}},
+                [&](w2::Stage& st) {
+                    w2::Dispatch d;
+                    d.t0 = native::image(frame);
+                    d.t1 = native::image(hudless);
+                    d.u0 = native::image(out);
+                    d.u1 = native::image(stats);
+                    d.constants = w2::hudfix_constants(w2::kHudCompose, w, h, 6, false);
+                    st.record(VK_NULL_HANDLE, d);
+                    return true;
+                });
+            if (second) return *second;
+            return false;
+        }
         if (const auto res = run_direct_utility(
                 cmd, device, "HUD FIX select", {w2::kHudClear, w2::kHudCount, w2::kHudCompose},
                 {{frame, kUav}, {hudless, kUav}, {stats, kUav}, {out, kUav}},
@@ -1844,6 +1929,7 @@ bool hudfix_select_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, I
             return *res;
         }
     }
+fallback_bridge:
     if (g_stage_retry.blocked()) return false;
     bool recorded = false;
     nr::dlssnr::with_d3d12_session([&](nr::pe::Session& session) {

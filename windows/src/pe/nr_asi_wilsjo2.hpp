@@ -76,12 +76,13 @@ struct HudFixD3D12 {
     ID3D12Resource *back = nullptr, *hudless = nullptr, *frame = nullptr, *alpha = nullptr, *stats = nullptr;
 };
 bool hudfix_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const HudFixD3D12& r, uint32_t w, uint32_t h,
-                  uint32_t source, bool show_mask);
+                  uint32_t source, bool show_mask, bool (*split_once)(void* ctx) = nullptr, void* split_ctx = nullptr);
 // HUD FIX's chain capture before the layers: `out` = `hudless` where its HUD count against `frame` (into `stats`) is
 // within the limit, else `frame` (hudfix.comp HUD_COUNT, HUD_COMPOSE HudMode 5); every resource UNORDERED_ACCESS.
 // False when not recorded.
 bool hudfix_select_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* frame,
-                         ID3D12Resource* hudless, ID3D12Resource* stats, ID3D12Resource* out, uint32_t w, uint32_t h);
+                         ID3D12Resource* hudless, ID3D12Resource* stats, ID3D12Resource* out, uint32_t w, uint32_t h,
+                         bool (*split_once)(void* ctx) = nullptr, void* split_ctx = nullptr);
 // Frame generation's HUD-less frame with the Present layers' change (present_layers' fg_delta): `out` = `hudless` +
 // (`after` - `before`), HUD_COMPOSE with HudMode 0 and `zero` (an alpha of 0); every resource UNORDERED_ACCESS, `stats`
 // HUD FIX's R32_UINT texture (bound, not read in this mode). False when not recorded.
